@@ -88,6 +88,26 @@ class BigoUrlTests(unittest.TestCase):
 
 
 class BigoTransportTests(unittest.TestCase):
+    @patch("bigo._fetch_studio_payload")
+    def test_only_bounded_explicit_https_hls_alternatives(self, fetch):
+        primary = "https://cdn.example.invalid/primary.m3u8"
+        alt = "https://media.example.invalid/alternate.m3u8?fixture=1"
+        alt2 = "https://media.example.invalid/other.m3u8"
+        data = {"alive": 1, "hls_src": primary, "cdn_src": [
+            primary, "javascript:alert(1)", "https://user:pass@cdn.invalid/a.m3u8",
+            "https://cdn.invalid/a.flv", "http://cdn.invalid/a.m3u8",
+            "https://cdn.invalid:bad/a.m3u8", alt, alt, alt2,
+            "https://cdn.invalid/extra.m3u8",
+        ]}
+        fetch.return_value = {"code": 0, "data": data}
+        info = _fetch_bigo_info_sync("https://www.bigo.tv/fixture")
+        self.assertEqual(info.alternate_hls, (alt, alt2))
+        self.assertEqual(info.as_dict()["alternate_hls"], (alt, alt2))
+        for flag in ("needLogin", "passRoom", "isPaidShow"):
+            with self.subTest(flag=flag):
+                fetch.return_value = {"code": 0, "data": {**data, flag: True}}
+                self.assertEqual(_fetch_bigo_info_sync("https://www.bigo.tv/fixture").alternate_hls, ())
+
     def test_curl_is_https_only_tls12_and_does_not_follow_redirects(self):
         cmd = _curl_base()
         self.assertIn("--proto", cmd)

@@ -17,7 +17,7 @@ class BigoMainIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_monitor_hands_off_fresh_resolution_without_persisting_source(self):
         url = 'https://www.bigo.tv/fixture'
         ch = {'id': 'channel', 'url': url, 'platform': 'Bigo', 'is_live': False, 'monitoring': True}
-        info = {'alive': True, 'hls_src': 'https://cdn.invalid/live.m3u8?private=FIXTURE'}
+        info = {'alive': True, 'hls_src': 'https://cdn.invalid/live.m3u8?private=FIXTURE', 'alternate_hls': ('https://cdn.invalid/other.m3u8?private=FIXTURE',)}
         with patch.object(main, 'channels', {'channel': ch}), patch.object(main, 'recordings', {}), patch.object(main, 'HARDENED', False), patch('main._bigo_info', AsyncMock(return_value=info)), patch('main._start_recording_for_channel', AsyncMock(return_value=None)) as start:
             await main._check_one_channel('channel')
             resolved = start.call_args.kwargs['bigo_resolution']
@@ -52,7 +52,13 @@ class BigoMainIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_bigo_master_respects_quality_cap(self):
         await self._assert_real_bigo_hls_capture(protected=False, master=True, quality="480p", expected_size=(360, 640))
 
-    async def _assert_real_bigo_hls_capture(self, *, protected, master=False, quality="best", expected_size=(64, 64)):
+    async def test_real_bigo_separate_sources_choose_1080p(self):
+        await self._assert_real_bigo_hls_capture(protected=False, alternatives=True, expected_size=(1080, 1920))
+
+    async def test_real_bigo_separate_sources_respect_quality_cap(self):
+        await self._assert_real_bigo_hls_capture(protected=False, alternatives=True, quality="720p", expected_size=(360, 640))
+
+    async def _assert_real_bigo_hls_capture(self, *, protected, master=False, alternatives=False, quality="best", expected_size=(64, 64)):
         # Real native BIGO subprocess, HLS network reader, MPEG-TS media,
         # and ffmpeg remux. The local playlist is a synthetic test fixture.
         url = 'https://www.bigo.tv/fixture'
@@ -65,7 +71,7 @@ class BigoMainIntegrationTests(unittest.IsolatedAsyncioTestCase):
             media.mkdir()
             output = root / 'recordings'
             output.mkdir()
-            variants = [('low', '360x640'), ('high', '720x1280')] if master else [('fixture', '64x64')]
+            variants = [('low', '360x640'), ('high', '1080x1920' if alternatives else '720x1280')] if master or alternatives else [('fixture', '64x64')]
             for name, size in variants:
                 subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error',
                     '-f', 'lavfi', '-i', f'color=c=blue:s={size}:r=10',
@@ -91,8 +97,10 @@ class BigoMainIntegrationTests(unittest.IsolatedAsyncioTestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                source = f'http://127.0.0.1:{server.server_port}/fixture.m3u8'
-                resolved = main._bigo_resolution(url, '', '', {'alive': True, 'hls_src': source, 'site_id': 'fixture'})
+                base = f'http://127.0.0.1:{server.server_port}'
+                source = f'{base}/{"low" if alternatives else "fixture"}.m3u8'
+                other = f'{base}/high.m3u8?fixture=PRIVATE-ALT'
+                resolved = main._bigo_resolution(url, '', '', {'alive': True, 'hls_src': source, 'site_id': 'fixture', 'alternate_hls': (other,) if alternatives else ()})
                 ch = {'id': 'channel', 'url': url, 'platform': 'Bigo', 'display_name': 'Fixture', 'recording_id': 'rec', 'monitoring': False}
                 rec = {'id': 'rec', 'channel_id': 'channel', 'url': url, 'platform': 'Bigo', 'quality': quality, 'format': 'mp4', 'status': 'starting', 'created_at': time.time(), 'bytes': 0, 'log': [], 'viewer_samples': []}
                 with patch.object(main, 'channels', {'channel': ch}), patch.object(main, 'recordings', {'rec': rec}), patch.object(main, 'RECORDINGS_DIR', output), patch.object(main, 'HARDENED', False), patch.dict(main.settings, {'proxy': '', 'auto_retry': False, 'auto_convert_mp4': False, 'webhook_url': ''}), patch('main._save_state'), patch('main._bigo_info', AsyncMock(side_effect=AssertionError('Duplicate lookup'))) as lookup:
@@ -105,6 +113,7 @@ class BigoMainIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 result = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height', '-of', 'json', rec['filepath']], check=True, capture_output=True, timeout=15)
                 self.assertIn({'codec_name': 'h264', 'codec_type': 'video', 'width': expected_size[0], 'height': expected_size[1]}, json.loads(result.stdout)['streams'])
                 self.assertNotIn(source, json.dumps(rec))
+                self.assertNotIn('PRIVATE-ALT', json.dumps(rec))
                 self.assertIsNone(ch['recording_id'])
             finally:
                 server.shutdown()

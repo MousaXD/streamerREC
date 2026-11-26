@@ -96,6 +96,7 @@ class BigoInfo:
     hls_src: str = ""
     room_id: str = ""
     concurrent_view_count: int | None = None
+    alternate_hls: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +108,7 @@ class BigoInfo:
             "hls_src": self.hls_src,
             "room_id": self.room_id,
             "concurrent_view_count": self.concurrent_view_count,
+            "alternate_hls": self.alternate_hls,
         }
 
 
@@ -509,6 +511,33 @@ def _fetch_bigo_info_sync(url: str, proxy: str = "") -> BigoInfo:
     if alive and not hls_src:
         raise BigoError("BIGO reports a live room but withheld the HLS stream URL")
 
+    # Some room responses advertise separate CDN playback URLs rather than
+    # a multivariant playlist. Consider only explicitly returned HLS sources,
+    # never synthesize CDN URLs or attempt alternatives for withheld playback.
+    alternate_hls = []
+    advertised = data.get("cdn_src")
+    restricted = any(data.get(key) not in (None, False, 0, "0", "") for key in ("passRoom", "isPaidShow"))
+    if alive and hls_src and not needs_login(data) and not restricted and isinstance(advertised, list):
+        for candidate in advertised[:16]:
+            if not isinstance(candidate, str):
+                continue
+            candidate = candidate.strip()
+            if not candidate or candidate == hls_src or candidate in alternate_hls:
+                continue
+            try:
+                parsed = urlparse(candidate)
+                if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                        or parsed.password is not None or not parsed.path.lower().endswith(".m3u8")
+                        or len(candidate) > 4096 or any(ord(c) < 32 for c in candidate)):
+                    continue
+                # Validate explicit port syntax before handing it to the proxy.
+                _ = parsed.port
+            except ValueError:
+                continue
+            alternate_hls.append(candidate)
+            if len(alternate_hls) == 2:
+                break
+
     # Accept only explicitly named concurrent counts, not cumulative views,
     # room popularity or engagement. BIGO may omit these entirely.
     count = None
@@ -526,6 +555,7 @@ def _fetch_bigo_info_sync(url: str, proxy: str = "") -> BigoInfo:
         hls_src=hls_src,
         room_id=room_id,
         concurrent_view_count=count,
+        alternate_hls=tuple(alternate_hls),
     )
 
 

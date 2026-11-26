@@ -1411,6 +1411,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             "--output", str(bigo_output),
             "--quality", quality,
         ]
+        for alternative in bigo_info.get("alternate_hls", ())[:2]:
+            cmd += ["--alternate-url", alternative]
         if proxy:
             cmd += ["--proxy", proxy]
         if cookie_path:

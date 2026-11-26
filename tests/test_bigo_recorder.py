@@ -8,6 +8,9 @@ from bigo_recorder import (
     _ProtectedResponse,
     _rank_variants,
     _open_stream,
+    _open_best_source,
+    _SourceSample,
+    _select_sample,
 )
 from unittest.mock import Mock, patch
 
@@ -21,6 +24,30 @@ class DummyResponse:
 
 
 class BigoRecorderTests(unittest.TestCase):
+    def test_separate_sources_skip_failed_candidate_and_keep_probe_bytes(self):
+        reader = Mock()
+        reader.read.return_value = b"remaining"
+        sample = _SourceSample(reader, b"initial", 720, 1280, 2000000)
+        with patch("bigo_recorder._open_stream", side_effect=[OSError("private URL"), reader]), patch("bigo_recorder._sample_source", return_value=sample):
+            selected = _open_best_source(Mock(), ["https://example.invalid/a.m3u8", "https://example.invalid/b.m3u8"], "best")
+        self.assertIs(selected, sample)
+        self.assertEqual(selected.read(3), b"ini")
+        self.assertEqual(selected.read(10), b"tial")
+        self.assertEqual(selected.read(10), b"remaining")
+
+    def test_cross_source_quality_ranking(self):
+        low = _SourceSample(Mock(), b"x", 360, 640, 700000)
+        high = _SourceSample(Mock(), b"x", 1080, 1920, 3000000)
+        unknown = _SourceSample(Mock(), b"x")
+        same = _SourceSample(Mock(), b"x", 1920, 1080, 5000000)
+        samples = [unknown, high, low, same]
+        self.assertIs(_select_sample(samples, "best"), same)
+        self.assertIs(_select_sample(samples, "1080p"), same)
+        self.assertIs(_select_sample(samples, "720p"), low)
+        self.assertIs(_select_sample(samples, "worst"), low)
+        self.assertIs(_select_sample(samples, "240p"), low)
+        self.assertIs(_select_sample([unknown], "best"), unknown)
+
     def test_quality_ranking_prefers_resolution_then_bitrate(self):
         streams = dict.fromkeys(("360p|500k", "720p|2000k", "720p|3000k", "1080p|4000k", "540p|1000k"))
         self.assertEqual(_rank_variants(streams, "best")[0], "1080p|4000k")

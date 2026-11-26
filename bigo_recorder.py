@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 from http.cookiejar import MozillaCookieJar
+import json
 import re
 import ssl
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -189,7 +191,120 @@ def _open_stream(session: Streamlink, url: str, quality: str):
     raise BigoError("No advertised BIGO rendition could be opened") from error
 
 
-def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", quality: str = "best") -> int:
+@dataclass
+class _SourceSample:
+    reader: object
+    prefix: bytes
+    width: int = 0
+    height: int = 0
+    bitrate: int = 0
+
+    @property
+    def resolution(self):
+        return min(self.width, self.height)
+
+    def read(self, size):
+        # Do not discard the initial media bytes used for quality detection.
+        if self.prefix:
+            chunk, self.prefix = self.prefix[:size], self.prefix[size:]
+            return chunk
+        return self.reader.read(size)
+
+    def close(self):
+        self.reader.close()
+
+
+def _sample_source(reader) -> _SourceSample:
+    prefix = reader.read(512 * 1024)
+    if not prefix:
+        raise BigoError("BIGO source returned no media")
+    sample = _SourceSample(reader, prefix)
+    try:
+        # Inspect only the buffered media. No URL, cookies or additional
+        # input protocols are passed to ffprobe.
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "pipe",
+             "-probesize", "524288", "-analyzeduration", "2000000",
+             "-select_streams", "v:0", "-show_entries",
+             "stream=width,height,bit_rate:format=bit_rate", "-of", "json", "pipe:0"],
+            input=prefix, capture_output=True, timeout=5, check=True,
+        )
+        info = json.loads(result.stdout)
+        video = (info.get("streams") or [{}])[0]
+        sample.width = max(0, int(video.get("width") or 0))
+        sample.height = max(0, int(video.get("height") or 0))
+        for value in (video.get("bit_rate"), info.get("format", {}).get("bit_rate")):
+            try:
+                sample.bitrate = max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+            if sample.bitrate:
+                break
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        # Keep an otherwise playable source as a fallback if the short
+        # sample does not establish its dimensions.
+        pass
+    return sample
+
+
+def _select_sample(samples: list[_SourceSample], quality: str) -> _SourceSample:
+    known = [s for s in samples if s.resolution]
+    if not known:
+        return samples[0]
+    if quality == "worst":
+        return min(known, key=lambda s: (s.resolution, s.bitrate))
+    cap = re.fullmatch(r"(\d+)p?", quality)
+    if cap:
+        allowed = [s for s in known if s.resolution <= int(cap[1])]
+        if not allowed:
+            return min(known, key=lambda s: (s.resolution, -s.bitrate))
+        known = allowed
+    return max(known, key=lambda s: (s.resolution, s.bitrate))
+
+
+def _open_best_source(session: Streamlink, urls: list[str], quality: str):
+    urls = list(dict.fromkeys(urls))[:3]
+    if len(urls) == 1:
+        return _open_stream(session, urls[0], quality)
+    samples = []
+    selected = None
+    try:
+        for index, url in enumerate(urls, 1):
+            reader = None
+            try:
+                reader = _open_stream(session, url, quality)
+                sample = _sample_source(reader)
+                samples.append(sample)
+                reader = None  # the sample now owns it
+                label = f"{sample.width}x{sample.height}" if sample.resolution else "resolution unverified"
+                print(f"[BIGO] Advertised source {index}/{len(urls)}: {label}", flush=True)
+            except Exception as exc:
+                # URLs can contain playback credentials. Never log exceptions
+                # from alternate sources verbatim.
+                print(f"[BIGO] Advertised source {index} unavailable ({type(exc).__name__})", flush=True)
+            finally:
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        pass
+        if not samples:
+            raise BigoError("No advertised BIGO HLS source could be opened")
+        selected = _select_sample(samples, quality)
+        label = f"{selected.width}x{selected.height}" if selected.resolution else "resolution unverified"
+        print(f"[BIGO] Selected source: {label} ({len(samples)} playable sources sampled)", flush=True)
+        return selected
+    finally:
+        for sample in samples:
+            if sample is not selected:
+                try:
+                    sample.close()
+                except Exception:
+                    pass
+
+
+def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", quality: str = "best",
+           alternate_urls: tuple[str, ...] = ()) -> int:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise BigoError("BIGO media URL must be a valid HTTP or HTTPS URL")
@@ -222,7 +337,12 @@ def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", qual
     if proxy:
         session.set_option("http-proxy", proxy)
 
-    reader = _open_stream(session, url, quality)
+    urls = [url]
+    for alternative in alternate_urls[:2]:
+        parsed = urlparse(alternative)
+        if parsed.scheme in ("http", "https") and parsed.hostname and parsed.username is None and parsed.password is None:
+            urls.append(alternative)
+    reader = _open_best_source(session, urls, quality)
 
     total = 0
     last_report = time.monotonic()
@@ -256,10 +376,11 @@ def main() -> int:
     parser.add_argument("--proxy", default="")
     parser.add_argument("--cookies-file", default="")
     parser.add_argument("--quality", default="best")
+    parser.add_argument("--alternate-url", action="append", default=[])
     args = parser.parse_args()
 
     try:
-        return record(args.url, Path(args.output), args.proxy, args.cookies_file, args.quality)
+        return record(args.url, Path(args.output), args.proxy, args.cookies_file, args.quality, tuple(args.alternate_url))
     except Exception as exc:
         print(f"[BIGO] recorder error: {exc}", file=sys.stderr, flush=True)
         return 1
