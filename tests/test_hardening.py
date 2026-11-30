@@ -30,8 +30,30 @@ class DestinationPolicyTests(unittest.TestCase):
     def test_tiktok_profile_normalizes_to_live_only(self):
         self.assertEqual(approved_url('https://www.tiktok.com/@abc'), 'https://www.tiktok.com/@abc/live')
         self.assertEqual(approved_url('https://www.tiktok.com/@abc/live?x=1'), 'https://www.tiktok.com/@abc/live')
+        self.assertEqual(approved_url('https://WWW.TIKTOK。COM./@abc'), 'https://www.tiktok.com/@abc/live')
         with self.assertRaises(ValueError):
             approved_url('https://www.tiktok.com/@abc/video/123')
+        with self.assertRaises(ValueError):
+            approved_url('https://www.tiktok。com/@abc/video/123')
+
+    def test_special_purpose_ip_literals_are_denied(self):
+        for host in ('192.0.0.9', '192.88.99.1', '2001:20::1', '3fff::1',
+                     '64:ff9b::a00:1', '64:ff9b:1::a00:1', '5f00::1'):
+            with self.subTest(host=host):
+                self.assertFalse(allowed_host(host))
+                authority = f'[{host}]' if ':' in host else host
+                with self.assertRaises(ValueError):
+                    approved_url(f'https://{authority}/')
+
+    def test_ambiguous_authorities_are_denied(self):
+        for url in ('https://[v1.example]/', 'https://example.com../',
+                    'https://prefix[2606:4700:4700::1111]/',
+                    'https://[2606:4700:4700::1111]suffix/'):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                approved_url(url)
+        self.assertEqual(approved_url('https://example.com./live'), 'https://example.com./live')
+        self.assertEqual(approved_url('https://[2606:4700:4700::1111]:443/'),
+                         'https://[2606:4700:4700::1111]:443/')
 
     def test_hardened_disallows_custom_network_and_cli_options(self):
         with patch.object(main, 'HARDENED', True):

@@ -26,3 +26,6 @@
 !engagement.py
 !euler_events.py
 !local_signer_events.py
+# Keep nested development worktrees out even if a later allowlist expands.
+.agent-worktrees
+**/.agent-worktrees
