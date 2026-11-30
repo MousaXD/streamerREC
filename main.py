@@ -772,6 +772,7 @@ def _load_state():
                 if recovered:
                     path, size = recovered
                     rec.update(filepath=str(path), filename=path.name, bytes=size)
+                    rec["capture_stage_review"] = rec["capture_journal"]
                 else:
                     rec.pop("filepath", None)
                     rec.pop("filename", None)
@@ -2238,6 +2239,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 rec["filepath"] = str(target)
                 rec["filename"] = target.name
                 rec["bytes"] = target.stat().st_size
+                # Preserve the recorded namespace across a crash between
+                # publication and cleanup. It is diagnostic evidence only.
+                rec["capture_stage_review"] = journal
                 rec.pop("capture_path", None)
                 rec.pop("capture_identity", None)
                 rec.pop("capture_journal", None)
@@ -2262,6 +2266,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     rec["filepath"] = str(original_path)
                     rec["filename"] = original_path.name
                     rec["bytes"] = original_path.stat().st_size
+                    rec["capture_stage_review"] = journal
                     # This is now the final indexed path, not an interrupted
                     # capture. Backup restore may later legitimately change
                     # its inode, just like any published recording.
@@ -2292,6 +2297,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             rec.pop("capture_journal", None)
         try:
             workspace.rmdir()  # Never recursively remove unknown leftovers.
+            rec.pop("capture_stage_review", None)
         except OSError:
             pass
 
@@ -2468,7 +2474,7 @@ def _prune_channel_recordings(ch_id: str):
     kept = 0
     changed = False
     for rid, r in ch_recs:
-        if r.get("is_favorite") or r.get("backup") or "capture_recovery_review" in r or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
+        if r.get("is_favorite") or r.get("backup") or "capture_recovery_review" in r or "capture_stage_review" in r or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
             continue  # Backup-managed media and metadata require explicit removal.
         kept += 1
         if kept > max_s:
@@ -2494,7 +2500,7 @@ async def _run_retention_cleanup():
     for rec_id, rec in list(recordings.items()):
         if rec.get("status") not in ("completed", "error"):
             continue
-        if rec.get("is_favorite") or rec.get("backup") or "capture_recovery_review" in rec or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
+        if rec.get("is_favorite") or rec.get("backup") or "capture_recovery_review" in rec or "capture_stage_review" in rec or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
             continue  # Never prune backup-managed metadata or unsynced media.
         if rec.get("created_at", time.time()) > cutoff:
             continue
@@ -3109,7 +3115,7 @@ def _recording_display_name(rec):
 
 def _public_recording(rec: dict) -> dict:
     r = dict(rec)
-    for key in ("log", "pid", "_viewer_probe_at", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review"):
+    for key in ("log", "pid", "_viewer_probe_at", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review", "capture_stage_review"):
         r.pop(key, None)
     r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
@@ -4382,7 +4388,7 @@ async def delete_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
-    if "capture_recovery_review" in rec:
+    if "capture_recovery_review" in rec or "capture_stage_review" in rec:
         raise HTTPException(409, "Capture requires manual review; the recording index is protected")
     if rec_id in _backup_busy or rec.get("backup") or settings.get("backup_destination"):
         raise HTTPException(409, "Use verified local removal in Backup; the recording index is protected")
@@ -5362,6 +5368,214 @@ async def capture_review():
         items.extend(rows[:remaining])
         truncated = truncated or limited or len(rows) > remaining
     return {"items": items, "total": len(items), "truncated": truncated}
+
+
+def _storage_totals(sizes):
+    sizes = list(sizes)
+    return {"count": len(sizes), "known_bytes": sum(size for size in sizes if size is not None),
+            "unknown_sizes": sum(size is None for size in sizes)}
+
+
+def _storage_size(value):
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def _storage_indexed_totals():
+    local, remote = [], []
+    truncated = False
+    for index, rec in enumerate(recordings.values()):
+        if index >= _STORAGE_MAX_INDEXED:
+            truncated = True
+            break
+        if rec.get("status") not in FINISHED:
+            continue
+        # Even compatibility mode must not inspect an arbitrary indexed path.
+        # A missing local path is distinct from a path we cannot verify.
+        found = False
+        if rec.get("filepath"):
+            try:
+                path = Path(rec["filepath"])
+                root = RECORDINGS_DIR.resolve()
+                if (not path.is_absolute() or not path.is_relative_to(root) or path == root
+                        or path.relative_to(root).parts[0] in ("cookies", "avatars")
+                        or path.suffix.lower() not in MEDIA_SUFFIXES or path.parent.resolve() != path.parent):
+                    raise ValueError("Unverified indexed path")
+                info = path.lstat()
+                local.append(_storage_size(info.st_size) if stat.S_ISREG(info.st_mode) else None)
+                found = True
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError, RuntimeError):
+                local.append(None)
+                found = True
+        if not found and isinstance(rec.get("backup"), dict):
+            # Receipt length, not a fresh remote verification or quota.
+            remote.append(_storage_size(rec["backup"].get("bytes")))
+    return _storage_totals(local), _storage_totals(remote), truncated
+
+
+_STORAGE_MAX_WORKSPACES = 100
+_STORAGE_MAX_ROWS = 100
+_STORAGE_MAX_ENTRIES = 128
+_STORAGE_MAX_INDEXED = 2000
+
+
+def _storage_workspace_rows(rid, rec, journal, kind):
+    """Bounded stat-only scan of a recorded workspace, not an orphan finder."""
+    def row(name, reason, size=None):
+        return {"kind": kind, "filename": name, "reason": reason, "bytes": size}
+
+    if isinstance(journal, dict) and "legacy_path" in journal:
+        rows, limited = _review_capture_artifacts(rid, journal)
+        return [{"kind": kind, **item} for item in rows], limited
+    workspace = _capture_workspace(journal, rid)
+    if workspace is None:
+        return [row(None, "workspace_unverified")], False
+    rows = []
+    scanned = 0
+    limited = False
+    indexed = rec.get("filepath")
+    stem = journal["stem"]
+
+    def scan(directory, expected, *, parent_fd=None, name=None, nested=False):
+        nonlocal scanned, limited
+        fd = None
+        try:
+            # On POSIX pin the verified directory; nested scans open only a
+            # known remux child relative to that descriptor, without links.
+            if not IS_WINDOWS:
+                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(name, flags, dir_fd=parent_fd) if parent_fd is not None else os.open(directory, flags)
+                info = os.fstat(fd)
+                if not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != expected:
+                    raise OSError("Workspace changed")
+            elif directory.resolve(strict=True) != directory or not stat.S_ISDIR(directory.lstat().st_mode):
+                raise OSError("Workspace changed")
+            with os.scandir(fd if fd is not None else directory) as entries:
+                for entry in entries:
+                    if scanned >= _STORAGE_MAX_ENTRIES or len(rows) >= _STORAGE_MAX_ROWS:
+                        limited = True
+                        break
+                    scanned += 1
+                    basename = entry.name
+                    if not nested and re.fullmatch(r"\.remux-[A-Za-z0-9_-]{1,64}", basename):
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                            if stat.S_ISDIR(info.st_mode):
+                                scan(directory / basename, [info.st_dev, info.st_ino], parent_fd=fd, name=basename, nested=True)
+                            else:
+                                rows.append(row(None, "media_unverified"))
+                        except OSError:
+                            rows.append(row(None, "media_unverified"))
+                        continue
+                    if (not basename.startswith(stem + ".") or not re.fullmatch(r"[\w.-]{1,255}", basename)
+                            or Path(basename).suffix.lower() not in MEDIA_SUFFIXES):
+                        # Do not expose arbitrary names or sidecar contents.
+                        if basename == ".capture-opened.json":
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                                size = _storage_size(info.st_size) if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
+                            except OSError:
+                                size = None
+                            rows.append(row(None, "ownership_evidence", size))
+                        else:
+                            rows.append(row(None, "unrecognized_artifact"))
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                            rows.append(row(basename, "media_unverified"))
+                            continue
+                        reason = ("indexed_media" if str(directory / basename) == indexed else
+                                  "active_capture" if kind == "active_capture" else "staged_media_unverified")
+                        rows.append(row(basename, reason, _storage_size(info.st_size)))
+                    except OSError:
+                        rows.append(row(basename, "media_unverified"))
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    try:
+        scan(workspace, journal["workspace_identity"])
+        if _capture_workspace(journal, rid) != workspace:
+            raise OSError("Workspace changed")
+    except OSError:
+        return [row(None, "workspace_unverified")], limited
+    if not rows and kind == "recovery_review":
+        rows.append(row(None, "scan_limited" if limited else "missing_media"))
+    return rows, limited
+
+
+def _validated_worker_status(raw):
+    # The bridge is a separate trust boundary. Copy only bounded typed
+    # diagnostics, never forward arbitrary worker error strings or fields.
+    try:
+        if type(raw["protocol_version"]) is not int or raw["protocol_version"] != 1:
+            return None
+        fingerprint = raw["source_fingerprint"]
+        if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            return None
+        busy = {key: raw["busy"][key] for key in ("transfer", "transcription", "playback")}
+        if any(type(value) is not bool for value in busy.values()):
+            return None
+        stage = raw["staging"]
+        if stage["state"] not in ("available", "missing", "unavailable") or type(stage["truncated"]) is not bool:
+            return None
+        numbers = {key: stage[key] for key in ("scanned", "token_files", "token_bytes", "workspaces", "workspace_files", "workspace_bytes", "unrecognized")}
+        if any(_storage_size(value) is None for value in numbers.values()):
+            return None
+        if numbers["scanned"] > 256 or any(numbers[key] > numbers["scanned"] for key in ("token_files", "workspaces", "workspace_files", "unrecognized")):
+            return None
+        return {"protocol_version": 1, "source_fingerprint": fingerprint, "busy": busy,
+                "staging": {"state": stage["state"], "truncated": stage["truncated"], **numbers}}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+@app.get("/api/operations/storage-review")
+async def storage_review():
+    """Observed logical sizes only; no adoption, cleanup or reclaim estimate."""
+    local, remote, indexed_truncated = _storage_indexed_totals()
+    items, seen = [], set()
+    workspaces = 0
+    truncated = False
+    for rid, rec in recordings.items():
+        for key, kind in (("capture_journal", "active_capture"), ("capture_recovery_review", "recovery_review"),
+                          ("capture_stage_review", "retained_capture")):
+            journal = rec.get(key)
+            if not journal:
+                continue
+            # One workspace can appear in both an active journal and review.
+            # Dedup only references belonging to the same recording.
+            reference = journal.get("workspace") if isinstance(journal, dict) else None
+            marker = (rid, reference) if isinstance(reference, str) else (rid, key)
+            if marker in seen:
+                continue
+            if workspaces >= _STORAGE_MAX_WORKSPACES or len(items) >= _STORAGE_MAX_ROWS:
+                truncated = True
+                break
+            seen.add(marker)
+            workspaces += 1
+            rows, limited = _storage_workspace_rows(rid, rec, journal, kind)
+            remaining = _STORAGE_MAX_ROWS - len(items)
+            items.extend(rows[:remaining])
+            truncated = truncated or limited or len(rows) > remaining
+        if workspaces >= _STORAGE_MAX_WORKSPACES or len(items) >= _STORAGE_MAX_ROWS:
+            # A conservative partial flag when the scan budget is exhausted.
+            truncated = True
+            break
+    worker = None
+    if BACKUP_SOCKET.exists():
+        try:
+            worker = _validated_worker_status(await call_backup("worker_status", timeout=5))
+        except (RuntimeError, OSError, ValueError):
+            pass
+    totals = _storage_totals(item["bytes"] for item in items)
+    return {"indexed_local": local, "backup_only": remote, "items": items, "total": totals["count"],
+            "known_bytes": totals["known_bytes"], "unknown_sizes": totals["unknown_sizes"], "truncated": truncated,
+            "scope": {"capture_workspaces": workspaces, "indexed_truncated": indexed_truncated,
+                      "backup_staging": worker["staging"]["state"] if worker else "unavailable"},
+            "worker": worker}
 
 
 @app.get("/api/disk")
