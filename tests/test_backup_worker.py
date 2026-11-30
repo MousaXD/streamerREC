@@ -10,6 +10,122 @@ from unittest.mock import patch
 HAS_WORKER=importlib.util.find_spec('backup_worker') is not None
 if HAS_WORKER:
     from backup_worker import BackupWorker
+    import backup_worker
+
+
+@unittest.skipUnless(HAS_WORKER and hasattr(os,'O_NOFOLLOW') and hasattr(os,'O_DIRECTORY'),
+                     'Host worker staging inventory requires Unix directory descriptors')
+class WorkerDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        fixture=tempfile.TemporaryDirectory(prefix='streamrec-worker-status-')
+        self.addCleanup(fixture.cleanup)
+        self.base=Path(fixture.name).resolve()
+        self.source=self.base/'recordings';self.source.mkdir()
+        self.control=self.base/'control';self.control.mkdir()
+        self.stage=self.control/'staging'
+        self.worker=BackupWorker(self.source,self.control)
+
+    def test_missing_and_unsafe_stage_never_created_or_followed(self):
+        result=self.worker.staging_inventory()
+        self.assertEqual(result['state'],'missing')
+        self.assertEqual(result['scanned'],0)
+        self.assertFalse(self.stage.exists())
+        external=self.base/'external';external.mkdir()
+        (external/('a'*32+'.media')).write_bytes(b'private fixture')
+        self.stage.symlink_to(external,target_is_directory=True)
+        result=self.worker.staging_inventory()
+        self.assertEqual(result['state'],'unavailable')
+        self.assertEqual(result['token_files'],0)
+        self.assertTrue(self.stage.is_symlink())
+
+    def test_inventory_aggregates_only_metadata_without_names_or_content(self):
+        import time
+        self.stage.mkdir()
+        token=self.stage/('a'*32+'.media')
+        token.write_bytes(b'1234')
+        os.utime(token,(time.time()-999999,time.time()-999999))
+        workspace=self.stage/'.restore-fixture';workspace.mkdir(mode=0o700)
+        (workspace/'download.media').write_bytes(b'12345')
+        (workspace/'partial.media').write_bytes(b'12')
+        nested=workspace/'nested';nested.mkdir()
+        (nested/'not-scanned').write_bytes(b'123456789')
+        (workspace/'link').symlink_to(token)
+        external=self.base/'external';external.write_bytes(b'private fixture')
+        os.link(external,self.stage/('b'*32+'.media'))
+        (self.stage/'unrecognized-private-name').write_bytes(b'unknown')
+        os.mkfifo(self.stage/('d'*32+'.media'))
+        public_workspace=self.stage/'.restore-not-private';public_workspace.mkdir(mode=0o755)
+        public_workspace.chmod(0o755)
+        (public_workspace/'not-scanned').write_bytes(b'123456789')
+        with patch('backup_worker.digest',side_effect=AssertionError('must not hash staged media')),patch.object(Path,'open',side_effect=AssertionError('must not read staged media')):
+            result=self.worker.staging_inventory()
+        self.assertEqual(result,{'state':'available','scanned':10,'truncated':False,
+                                 'token_files':1,'token_bytes':4,'workspaces':1,
+                                 'workspace_files':2,'workspace_bytes':7,'unrecognized':6})
+        self.assertNotIn('a'*32,json.dumps(result))
+        self.assertNotIn('private',json.dumps(result))
+        self.assertTrue(token.exists())
+        self.assertTrue(external.exists())
+
+    def test_inventory_cap_includes_nested_entries(self):
+        self.stage.mkdir()
+        workspace=self.stage/'.restore-fixture';workspace.mkdir(mode=0o700)
+        for i in range(10):
+            (workspace/f'fixture-{i}').write_bytes(b'x')
+        with patch('backup_worker.STAGING_SCAN_LIMIT',4):
+            result=self.worker.staging_inventory()
+        self.assertEqual(result['state'],'available')
+        self.assertTrue(result['truncated'])
+        self.assertEqual(result['scanned'],4)
+        self.assertEqual(result['workspaces'],1)
+        self.assertEqual(result['workspace_files'],3)
+        self.assertEqual(result['workspace_bytes'],3)
+
+    def test_worker_status_during_concurrent_activity_and_legacy_ping(self):
+        import hashlib
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer,Handler
+        expected=hashlib.sha256()
+        for name in ('backup_worker.py','offline_transcription.py','recording_library.py','transcript_tools.py'):
+            payload=(Path(backup_worker.__file__).resolve().parent/name).read_bytes()
+            expected.update(name.encode('ascii')+b'\0'+len(payload).to_bytes(8,'big')+payload)
+        release=threading.Event()
+        entered=threading.Event()
+        def blocked(*args):
+            entered.set();release.wait(5)
+            return {'data':'fixture'}
+        self.worker.read_range=blocked
+        sock=self.control/'status.sock'
+        with BoundedBackupServer(str(sock),Handler) as server:
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            def send(req):
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                    client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+                    with client.makefile('rb') as stream:return json.loads(stream.readline())
+            results=[]
+            playback=threading.Thread(target=lambda:results.append(send({'op':'read_range','ref':{},'offset':0,'count':1})),daemon=True)
+            server.transfer_lock.acquire()
+            self.worker.transcription_lock.acquire()
+            playback.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                with patch('backup_worker._source_fingerprint',side_effect=AssertionError('must use import-time fingerprint')):
+                    result=send({'op':'worker_status'})
+                self.assertEqual(result['protocol_version'],1)
+                self.assertEqual(result['source_fingerprint'],expected.hexdigest())
+                self.assertEqual(result['busy'],{'transfer':True,'transcription':True,'playback':True})
+                self.assertEqual(result['staging']['state'],'missing')
+                self.assertEqual(send({'op':'ping'}),{'ok':True,'busy':True,'transfer':None})
+            finally:
+                release.set();playback.join(5)
+                server.transfer_lock.release();self.worker.transcription_lock.release()
+                try:
+                    self.assertEqual(send({'op':'worker_status'})['busy'],{'transfer':False,'transcription':False,'playback':False})
+                finally:
+                    server.shutdown();thread.join(5)
+            self.assertEqual(results,[{'ok':True,'data':'fixture'}])
 
 @unittest.skipUnless(HAS_WORKER and shutil.which('rclone'),'Host worker integration requires rclone and host source')
 class WorkerTests(unittest.TestCase):
@@ -48,6 +164,8 @@ class WorkerTests(unittest.TestCase):
         self.worker.execute({'op':'restore','ref':ref,'token':token})
         path=self.control/'staging'/(token+'.media')
         self.assertLess(path.stat().st_mtime,time.time()-86400)
+        inventory=self.worker.staging_inventory()
+        self.assertEqual((inventory['token_files'],inventory['token_bytes']),(1,self.media.stat().st_size))
         errors=[]
         def other_request():
             try:
@@ -60,6 +178,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(),self.media.read_bytes())
         self.worker.execute({'op':'discard_stage','token':token})
         self.assertFalse(path.exists())
+        self.assertEqual(self.worker.staging_inventory()['token_files'],0)
 
     def test_restore_racing_token_preserved_and_partial_workspace_cleaned(self):
         ref=self.sync();token='c'*32

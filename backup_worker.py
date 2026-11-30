@@ -23,6 +23,35 @@ MAX_REQUEST = 16 * 1024 * 1024
 SAFE_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}\Z')
 SAFE_PART = re.compile(r'[a-zA-Z0-9_.-]{1,180}\Z')
 DIGEST = re.compile(r'[0-9a-f]{32}\Z')
+WORKER_PROTOCOL_VERSION = 1
+STAGING_SCAN_LIMIT = 256
+STAGE_TOKEN = re.compile(r'[0-9a-f]{32}\.media\Z')
+STAGE_WORKSPACE = re.compile(r'\.restore-[a-zA-Z0-9_-]{1,64}\Z')
+_WORKER_SOURCES = ('backup_worker.py', 'offline_transcription.py',
+                   'recording_library.py', 'transcript_tools.py')
+
+
+def _source_fingerprint():
+    """Identify the fixed worker source set at import, not mutable Git HEAD."""
+    root = Path(__file__).resolve().parent
+    checksum = hashlib.sha256()
+    try:
+        for name in _WORKER_SOURCES:
+            with (root/name).open('rb') as stream:
+                payload = stream.read(1024*1024+1)
+            if not 0 < len(payload) <= 1024*1024:
+                return None
+            checksum.update(name.encode('ascii')+b'\0')
+            checksum.update(len(payload).to_bytes(8,'big'))
+            checksum.update(payload)
+    except OSError:
+        return None
+    return checksum.hexdigest()
+
+
+# Do not re-read changed files on each diagnostic request: a running worker
+# continues to execute imported code until it is deliberately restarted.
+WORKER_SOURCE_FINGERPRINT = _source_fingerprint()
 
 
 def digest(path):
@@ -427,6 +456,95 @@ class BackupWorker:
             raise ValueError('Unsafe restore staging directory')
         return stage
 
+    def staging_inventory(self):
+        """Bounded, aggregate stat-only inventory. Never infer orphan ownership.
+
+        A token's mtime may be the original media timestamp. A workspace or
+        token may be active, abandoned or unrecognized: no cleanup decision
+        can be made from these counts alone.
+        """
+        result = {'state':'unavailable','scanned':0,'truncated':False,
+                  'token_files':0,'token_bytes':0,'workspaces':0,
+                  'workspace_files':0,'workspace_bytes':0,'unrecognized':0}
+        # The worker is a Unix-socket host service. Fail closed on a platform
+        # without descriptor-relative, no-follow directory inspection.
+        if not hasattr(os,'O_DIRECTORY') or not hasattr(os,'O_NOFOLLOW'):
+            return result
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        control_fd = stage_fd = None
+
+        def identity(info):
+            return info.st_dev,info.st_ino
+
+        def visit(fd, *, workspace=False):
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if result['scanned'] >= STAGING_SCAN_LIMIT:
+                        result['truncated'] = True
+                        return
+                    result['scanned'] += 1
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        result['unrecognized'] += 1
+                        continue
+                    if workspace:
+                        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                            result['workspace_files'] += 1
+                            result['workspace_bytes'] += info.st_size
+                        else:
+                            result['unrecognized'] += 1
+                    elif STAGE_TOKEN.fullmatch(entry.name) and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        result['token_files'] += 1
+                        result['token_bytes'] += info.st_size
+                    elif (STAGE_WORKSPACE.fullmatch(entry.name) and stat.S_ISDIR(info.st_mode)
+                          and info.st_uid == os.getuid() and not stat.S_IMODE(info.st_mode)&0o077):
+                        result['workspaces'] += 1
+                        if result['scanned'] >= STAGING_SCAN_LIMIT:
+                            result['truncated'] = True
+                            return
+                        child = None
+                        try:
+                            child = os.open(entry.name,flags,dir_fd=fd)
+                            if identity(os.fstat(child)) != identity(info):
+                                raise OSError('Workspace changed')
+                            visit(child,workspace=True)
+                        except OSError:
+                            result['unrecognized'] += 1
+                            result['truncated'] = True
+                        finally:
+                            if child is not None:
+                                os.close(child)
+                        if result['truncated']:
+                            return
+                    else:
+                        result['unrecognized'] += 1
+
+        try:
+            control_fd = os.open(self.control,flags)
+            try:
+                stage_fd = os.open('staging',flags,dir_fd=control_fd)
+            except FileNotFoundError:
+                if identity(self.control.lstat()) != identity(os.fstat(control_fd)):
+                    raise OSError('Control directory changed')
+                result['state'] = 'missing'
+                return result
+            before = os.fstat(stage_fd)
+            visit(stage_fd)
+            if (identity(os.stat('staging',dir_fd=control_fd,follow_symlinks=False)) != identity(before)
+                    or identity(self.control.lstat()) != identity(os.fstat(control_fd))):
+                raise OSError('Staging directory changed')
+            result['state'] = 'available'
+        except (OSError,TypeError,NotImplementedError):
+            # A partial snapshot of a replaced directory is not authoritative.
+            result.update(state='unavailable',truncated=True,scanned=0,token_files=0,
+                          token_bytes=0,workspaces=0,workspace_files=0,workspace_bytes=0,
+                          unrecognized=0)
+        finally:
+            if stage_fd is not None: os.close(stage_fd)
+            if control_fd is not None: os.close(control_fd)
+        return result
+
     def restore(self, ref, token):
         if not isinstance(token,str) or not DIGEST.fullmatch(token):
             raise ValueError('Invalid restore token')
@@ -561,7 +679,29 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
     def __init__(self, *args, **kwargs):
         self.slots = threading.BoundedSemaphore(8)
         self.transfer_lock = threading.Lock()
+        self.playback_activity_lock = threading.Lock()
+        self.playback_active = 0
         super().__init__(*args, **kwargs)
+
+    def worker_status(self):
+        inventory = self.worker.staging_inventory()
+        with self.playback_activity_lock:
+            playback = self.playback_active > 0
+        return {'protocol_version':WORKER_PROTOCOL_VERSION,
+                'source_fingerprint':WORKER_SOURCE_FINGERPRINT,
+                'busy':{'transfer':self.transfer_lock.locked(),
+                        'transcription':self.worker.transcription_lock.locked(),
+                        'playback':playback},
+                'staging':inventory}
+
+    def read_range(self, req):
+        with self.playback_activity_lock:
+            self.playback_active += 1
+        try:
+            return self.worker.read_range(req['ref'],req['offset'],req['count'])
+        finally:
+            with self.playback_activity_lock:
+                self.playback_active -= 1
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -589,6 +729,8 @@ class Handler(socketserver.StreamRequestHandler):
             if not isinstance(req,dict): raise ValueError('Invalid backup request')
             if req.get('op')=='ping':
                 result={'busy':self.server.transfer_lock.locked(),'transfer':self.server.worker.progress()}
+            elif req.get('op')=='worker_status':
+                result=self.server.worker_status()
             elif req.get('op')=='browse':
                 result=self.server.worker.browse(req.get('path'),show_hidden=req.get('show_hidden') is True)
             elif req.get('op')=='destinations':
@@ -596,7 +738,7 @@ class Handler(socketserver.StreamRequestHandler):
             elif req.get('op') in ('transcription_status','transcribe'):
                 result=self.server.worker.execute(req)
             elif req.get('op')=='read_range':
-                result=self.server.worker.read_range(req['ref'],req['offset'],req['count'])
+                result=self.server.read_range(req)
             else:
                 if not self.server.transfer_lock.acquire(blocking=False):
                     raise RuntimeError('Backup transfer already running; retry after current file')
