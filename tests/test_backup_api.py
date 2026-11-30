@@ -181,6 +181,23 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):main._restore_backup_file(stage,self.root/'bad.mp4',self.ref)
         self.assertFalse((self.root/'bad.mp4').exists())
 
+    async def test_failed_worker_restore_never_discards_unowned_stage(self):
+        self.rec['backup']=self.ref
+        self.media.unlink()
+        with patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',AsyncMock(side_effect=RuntimeError('Stage occupied'))) as call:
+            with self.assertRaisesRegex(RuntimeError,'Stage occupied'):
+                await main._backup_one(self.rec,'gdrive:fixture','restore')
+        self.assertEqual([c.args[0] for c in call.await_args_list],['restore'])
+
+    async def test_restore_rejects_symlink_stage_and_destination(self):
+        stage=self.root/'stage.media';stage.symlink_to(self.media)
+        with self.assertRaises(RuntimeError):main._restore_backup_file(stage,self.root/'new.mp4',self.ref)
+        self.assertTrue(self.media.exists())
+        stage.unlink();stage.write_bytes(self.media.read_bytes())
+        dest=self.root/'dangling.mp4';dest.symlink_to(self.root/'missing')
+        with self.assertRaises(RuntimeError):main._restore_backup_file(stage,dest,self.ref)
+        self.assertTrue(dest.is_symlink())
+
     async def test_metadata_excludes_credentials_and_old_account_is_preserved(self):
         self.rec.update(url='https://www.tiktok.com/@creator/live?token=secret',log=['secret'],ch_password='secret',capture_path='/secret')
         meta=main._backup_metadata(self.rec);self.assertNotIn('secret',json.dumps(meta));self.assertEqual(meta['account_username'],'creator')

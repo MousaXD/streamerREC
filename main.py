@@ -3323,7 +3323,7 @@ def _restore_backup_file(staged, target, ref):
     import hashlib
     import tempfile
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
+    if target.exists() or target.is_symlink():
         raise RuntimeError("Local file already exists; not overwriting")
     if shutil.disk_usage(target.parent).free < ref["bytes"]:
         raise RuntimeError("Not enough local space to restore")
@@ -3332,13 +3332,33 @@ def _restore_backup_file(staged, target, ref):
     try:
         h = hashlib.md5(usedforsecurity=False)
         size = 0
-        with os.fdopen(fd, "wb") as out, staged.open("rb") as src:
-            for block in iter(lambda: src.read(1024 * 1024), b""):
-                h.update(block); size += len(block); out.write(block)
+        with os.fdopen(fd, "wb") as out:
+            before = staged.lstat()
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != ref["bytes"]:
+                raise RuntimeError("Invalid restored media stage")
+            source_fd = os.open(staged, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(source_fd, "rb") as src:
+                opened = os.fstat(src.fileno())
+                signature = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or signature(opened) != signature(before):
+                    raise RuntimeError("Restored media stage changed")
+                for block in iter(lambda: src.read(1024 * 1024), b""):
+                    h.update(block); size += len(block)
+                    if size > ref["bytes"]:
+                        raise RuntimeError("Restored media exceeds expected size")
+                    out.write(block)
+                if signature(os.fstat(src.fileno())) != signature(before) or signature(staged.lstat()) != signature(before):
+                    raise RuntimeError("Restored media stage changed")
             out.flush(); os.fsync(out.fileno())
         if size != ref["bytes"] or h.hexdigest() != ref["md5"]:
             raise RuntimeError("Restored media failed local verification")
         os.link(tmp, target)  # atomic, never overwrites an existing file
+        if not IS_WINDOWS:
+            dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -3395,8 +3415,10 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             raise RuntimeError("Local path already occupied")
         if not _space_available(2 * ref["bytes"]):
             raise RuntimeError("Not enough space above recording reserve for restore staging and output")
+        stage_owned = False
         try:
             await call_backup("restore", timeout=7500, ref=ref, token=token)
+            stage_owned = True
             if recordings.get(rid) is not rec or not _backup_eligible(rec):
                 raise RuntimeError("Recording changed during restore")
             await asyncio.to_thread(_restore_backup_file, BACKUP_SOCKET.parent / "staging" / (token + ".media"), target, ref)
@@ -3404,12 +3426,14 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             rec.pop("local_removed_at", None)
             rec.pop("backup_error", None)
             ref["verified_at"] = time.time()
-            _save_state_sync()
+            if not _save_state_sync(durable=True):
+                raise RuntimeError("Restored media retained; metadata commit failed")
         finally:
-            try:
-                await call_backup("discard_stage", timeout=30, token=token)
-            except RuntimeError:
-                pass
+            if stage_owned:
+                try:
+                    await call_backup("discard_stage", timeout=30, token=token)
+                except RuntimeError:
+                    pass
         return
     if action in ("sync", "evict") and local:
         metadata = _backup_metadata(rec)
