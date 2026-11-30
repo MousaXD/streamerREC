@@ -22,6 +22,21 @@ class SubtitleTests(unittest.TestCase):
             with self.assertRaises((ValueError,UnicodeError)):parse_subtitles(payload)
         with self.assertRaises(ValueError):parse_subtitles(SRT.encode(),1)
         with self.assertRaises(ValueError):validate_cues([{'start':0,'end':float('inf'),'text':'x'}])
+        with self.assertRaises(ValueError):validate_cues([{'start':0,'end':10**1000,'text':'x'}])
+
+    def test_rounded_timestamps_are_idempotent_and_tiny_cues_rejected(self):
+        cues=validate_cues([{'start':1.0004,'end':2,'text':'first'},
+                            {'start':1.0001,'end':3,'text':'second'}])
+        self.assertEqual(validate_cues(cues),cues)
+        self.assertEqual([c['start'] for c in cues],[1.,1.])
+        with self.assertRaises(ValueError):
+            validate_cues([{'start':1.0001,'end':1.0004,'text':'tiny'}])
+
+    def test_long_vtt_header_and_cue_limit(self):
+        payload=b'WEBVTT\n'+b'x\n'*50000+b'\n00:01.000 --> 00:02.000\nfixture\n'
+        self.assertEqual(parse_subtitles(payload)[0]['text'],'fixture')
+        with patch('transcript_tools.MAX_CUES',2),self.assertRaisesRegex(ValueError,'Too many subtitle cues'):
+            parse_subtitles(b'00:01.000 --> 00:02.000\nfixture\n\n'*3)
 
 class TranscriptApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_import_search_recovery_and_private_metadata(self):

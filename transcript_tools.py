@@ -1,5 +1,4 @@
 """Bounded SRT/WebVTT import, validation and export; no external services."""
-import math
 import re
 
 MAX_TRANSCRIPT_BYTES = 1024 * 1024
@@ -24,9 +23,11 @@ def validate_cues(cues, duration=None):
             raise ValueError("Invalid subtitle cue")
         start,end,text=cue['start'],cue['end'],cue['text']
         if (type(start) not in (float,int) or type(end) not in (float,int)
-                or not math.isfinite(start) or not math.isfinite(end)
-                or not 0<=start<end<=100*365*86400 or start<previous
-                or round(start,3)>=round(end,3) or duration is not None and end>duration+2):
+                or not 0<=start<end<=100*365*86400
+                or duration is not None and end>duration+2):
+            raise ValueError("Invalid subtitle timestamps")
+        start,end=round(start,3),round(end,3)
+        if start<previous or start>=end:
             raise ValueError("Invalid subtitle timestamps")
         if (not isinstance(text,str) or not text.strip() or len(text)>4000
                 or any(ord(c)<32 and c not in '\n\t' for c in text) or '\x7f' in text):
@@ -35,7 +36,7 @@ def validate_cues(cues, duration=None):
         if size>MAX_TRANSCRIPT_BYTES:
             raise ValueError("Subtitle data exceeds 1 MiB")
         previous=start
-        result.append({'start':round(start,3),'end':round(end,3),'text':text})
+        result.append({'start':start,'end':end,'text':text})
     return result
 
 
@@ -47,8 +48,10 @@ def parse_subtitles(data, duration=None):
     if lines and lines[0].startswith('WEBVTT'):
         lines=lines[1:]
         # The header may contain metadata; do not interpret it.
-        while lines and lines[0].strip() and '-->' not in lines[0]:
-            lines=lines[1:]
+        first=0
+        while first<len(lines) and lines[first].strip() and '-->' not in lines[first]:
+            first+=1
+        lines=lines[first:]
     blocks=re.split(r'\n[ \t]*\n','\n'.join(lines).strip())
     cues=[]
     for block in blocks:
@@ -65,6 +68,8 @@ def parse_subtitles(data, duration=None):
         # The application treats captions as text, not markup or script.
         if caption:
             cues.append({'start':_seconds(start),'end':_seconds(end),'text':caption})
+            if len(cues)>MAX_CUES:
+                raise ValueError("Too many subtitle cues")
     if not cues:
         raise ValueError("No subtitle cues found")
     return validate_cues(cues,duration)

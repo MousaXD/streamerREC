@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -15,6 +16,8 @@ class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix='streamrec-backup-test-');self.addCleanup(self.tmp.cleanup);self.base=Path(self.tmp.name).resolve()
         p=patch('backup_worker.Path.home',return_value=self.base);p.start();self.addCleanup(p.stop)
+        config=self.base/'rclone.conf';config.touch(mode=0o600)
+        p=patch.dict(os.environ,{'RCLONE_CONFIG':str(config)});p.start();self.addCleanup(p.stop)
         self.source=self.base/'recordings';self.source.mkdir();self.control=self.base/'control';self.control.mkdir();self.dest=self.base/'destination';self.dest.mkdir()
         self.media=self.source/'sample.mp4';self.media.write_bytes(b'fixture media'*1024);self.worker=BackupWorker(self.source,self.control)
         self.meta={'id':'r1','platform':'TikTok','account_username':'creator','viewer_samples':[{'seconds':1,'viewers':9}]}
@@ -35,6 +38,89 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.worker.destination(p)
         ref=self.sync();self.dest.rename(self.base/'old');self.dest.mkdir()
         with self.assertRaises(RuntimeError):self.worker.verify(ref)
+
+    def test_restore_historical_mtime_survives_other_requests(self):
+        import threading
+        import time
+        old=time.time()-7*86400
+        os.utime(self.media,(old,old))
+        ref=self.sync();token='b'*32
+        self.worker.execute({'op':'restore','ref':ref,'token':token})
+        path=self.control/'staging'/(token+'.media')
+        self.assertLess(path.stat().st_mtime,time.time()-86400)
+        errors=[]
+        def other_request():
+            try:
+                self.worker.execute({'op':'transcription_status'})
+                self.worker.execute({'op':'verify','ref':ref})
+            except Exception as exc:errors.append(exc)
+        thread=threading.Thread(target=other_request);thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive());self.assertFalse(errors)
+        self.assertEqual(path.read_bytes(),self.media.read_bytes())
+        self.worker.execute({'op':'discard_stage','token':token})
+        self.assertFalse(path.exists())
+
+    def test_restore_racing_token_preserved_and_partial_workspace_cleaned(self):
+        ref=self.sync();token='c'*32
+        stage=self.control/'staging';path=stage/(token+'.media')
+        real_run=self.worker.run
+        def race(*args,**kwargs):
+            result=real_run(*args,**kwargs)
+            if args[0]=='copyto':
+                self.assertNotEqual(Path(args[-1]),path)
+                path.write_bytes(b'unrelated fixture')
+            return result
+        with patch.object(self.worker,'run',side_effect=race),self.assertRaises(FileExistsError):
+            self.worker.execute({'op':'restore','ref':ref,'token':token})
+        self.assertEqual(path.read_bytes(),b'unrelated fixture')
+        self.assertEqual(list(stage.iterdir()),[path])
+
+    def test_restore_failed_transfer_never_publishes(self):
+        ref=self.sync();token='d'*32
+        real_run=self.worker.run
+        def fail(*args,**kwargs):
+            if args[0]=='copyto':
+                Path(args[-1]).write_bytes(b'partial fixture')
+                raise RuntimeError('synthetic interruption')
+            return real_run(*args,**kwargs)
+        with patch.object(self.worker,'run',side_effect=fail),self.assertRaisesRegex(RuntimeError,'synthetic interruption'):
+            self.worker.execute({'op':'restore','ref':ref,'token':token})
+        self.assertEqual(list((self.control/'staging').iterdir()),[])
+        self.assertTrue(self.worker.verify(ref))
+        self.worker.execute({'op':'restore','ref':ref,'token':token})
+        self.assertEqual((self.control/'staging'/(token+'.media')).read_bytes(),self.media.read_bytes())
+
+    def test_restore_and_discard_reject_symlink_staging(self):
+        ref=self.sync();token='e'*32
+        stage=self.control/'staging'
+        foreign=self.dest/(token+'.media');foreign.write_bytes(b'foreign')
+        stage.symlink_to(self.dest,target_is_directory=True)
+        for op in ('restore','discard_stage'):
+            with self.assertRaises(ValueError):
+                self.worker.execute({'op':op,'ref':ref,'token':token})
+        self.assertEqual(foreign.read_bytes(),b'foreign')
+
+    def test_existing_dangling_token_is_never_replaced_or_discarded(self):
+        ref=self.sync();token='f'*32
+        stage=self.control/'staging';stage.mkdir()
+        path=stage/(token+'.media');path.symlink_to(self.base/'missing')
+        with self.assertRaises(RuntimeError):
+            self.worker.execute({'op':'restore','ref':ref,'token':token})
+        with self.assertRaises(ValueError):
+            self.worker.execute({'op':'discard_stage','token':token})
+        self.assertTrue(path.is_symlink())
+
+    def test_long_media_name_still_recoverable_and_metadata_limit(self):
+        self.media=self.source/('x'*150+'.mp4');self.media.write_bytes(b'fixture')
+        ref=self.sync()
+        self.assertTrue(ref['media'].endswith('.mp4'))
+        recovered=self.worker.catalog_record(str(self.dest),ref['metadata'])
+        self.assertEqual(recovered['recording'],self.meta)
+        self.meta['stream_title']='x'*1024
+        with patch('backup_worker.MAX_REQUEST',128),self.assertRaises(ValueError):
+            self.worker.execute({'op':'sync_metadata','ref':ref,'metadata':self.meta})
+        self.assertTrue(self.worker.verify(ref))
 
     def test_browse_only_visible_writable_directories_in_allowed_locations(self):
         nested=self.dest/'Folder with spaces';nested.mkdir()

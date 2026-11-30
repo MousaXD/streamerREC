@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socketserver
+import stat
 import subprocess
 import shutil
 import tempfile
@@ -223,7 +224,12 @@ class BackupWorker:
 
     @staticmethod
     def metadata_payload(ref, metadata):
-        return json.dumps({'schema':1,'media':ref['media'],'md5':ref['md5'],'bytes':ref['bytes'],'recording':metadata},ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
+        if not isinstance(metadata,dict):
+            raise ValueError('Invalid recording metadata')
+        payload=json.dumps({'schema':1,'media':ref['media'],'md5':ref['md5'],'bytes':ref['bytes'],'recording':metadata},ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+        if len(payload)>MAX_REQUEST:
+            raise ValueError('Metadata is too large')
+        return payload
 
     def verify(self, ref):
         target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
@@ -290,7 +296,8 @@ class BackupWorker:
         if target.startswith('/'):
             path=Path(obj)
             if path.stat().st_size>MAX_REQUEST: raise ValueError('Metadata is too large')
-            payload=path.read_bytes()
+            with path.open('rb') as stream:
+                payload=stream.read(MAX_REQUEST+1)
         else:
             # Limit the provider response to the largest supported metadata document.
             proc=subprocess.run([self.executable,'--retries','1','--low-level-retries','1','--contimeout','10s','--timeout','60s','cat','--count',str(MAX_REQUEST+1),'--',obj],capture_output=True,timeout=120)
@@ -410,12 +417,63 @@ class BackupWorker:
             raise RuntimeError('Backup changed during playback')
         return {'data':base64.b64encode(data).decode('ascii')}
 
-    def execute(self, req):
+    def stage_directory(self, *, create=False):
         stage=self.control/'staging'
-        if stage.is_dir():
-            for f in stage.iterdir():
-                if re.fullmatch(r'[0-9a-f]{32}\.media',f.name) and f.is_file() and not f.is_symlink() and time.time()-f.stat().st_mtime>86400:
-                    f.unlink(missing_ok=True)
+        if create:
+            stage.mkdir(mode=0o755,exist_ok=True)
+        if not stage.exists() and not stage.is_symlink():
+            return None
+        if stage.resolve()!=stage or not stat.S_ISDIR(stage.lstat().st_mode):
+            raise ValueError('Unsafe restore staging directory')
+        return stage
+
+    def restore(self, ref, token):
+        if not isinstance(token,str) or not DIGEST.fullmatch(token):
+            raise ValueError('Invalid restore token')
+        if not self.verify(ref):
+            raise RuntimeError('Backup could not be verified')
+        stage=self.stage_directory(create=True)
+        stage_info=stage.lstat()
+        stage.chmod(0o755)
+        path=stage/(token+'.media')
+        if path.exists() or path.is_symlink():
+            raise RuntimeError('Restore already exists')
+        if shutil.disk_usage(stage).free<ref['bytes']:
+            raise RuntimeError('Not enough temporary space for restore')
+        # Never send rclone directly to the published token. On failure,
+        # cleanup is confined to this fresh private workspace.
+        with tempfile.TemporaryDirectory(prefix='.restore-',dir=stage) as folder:
+            private=Path(folder)/'download.media'
+            target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
+            self.run('copyto','--immutable','--checksum','--',self.target_file(target,ref['media']),str(private),timeout=7200)
+            before=private.lstat()
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1 or before.st_size!=ref['bytes'] or digest(private)!=ref['md5']:
+                raise RuntimeError('Restored file did not match backup checksum')
+            after=private.lstat()
+            if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+                raise RuntimeError('Restored file changed during verification')
+            current_stage=self.stage_directory()
+            if current_stage is None:
+                raise RuntimeError('Restore staging directory changed')
+            current_info=current_stage.lstat()
+            if (current_info.st_dev,current_info.st_ino)!=(stage_info.st_dev,stage_info.st_ino):
+                raise RuntimeError('Restore staging directory changed')
+            private.chmod(0o644)
+            with private.open('rb') as stream:
+                os.fsync(stream.fileno())
+            # link is atomic and refuses existing files, including symlinks.
+            # Do not unlink a public name on failure: it may belong to someone else.
+            os.link(private,path,follow_symlinks=False)
+            if os.name!='nt':
+                fd=os.open(stage,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
+                try:os.fsync(fd)
+                finally:os.close(fd)
+        return {'restored':True}
+
+    def execute(self, req):
+        # Do not age-reap token files by mtime: rclone preserves historical
+        # timestamps and another request may be consuming a fresh restore.
+        # The caller explicitly discards its token when done.
         op=req.get('op')
         if op=='destinations': return {'remotes':self.remotes()}
         if op=='browse': return self.browse(req.get('path'), show_hidden=req.get('show_hidden') is True)
@@ -457,24 +515,18 @@ class BackupWorker:
             payload=self.metadata_payload({**ref,'md5':md5,'bytes':before[0]},req['metadata'])
             return {'verified':signature(source)==before and before[0]==ref['bytes'] and md5==ref['md5'] and hashlib.md5(payload,usedforsecurity=False).hexdigest()==ref['metadata_md5']}
         if op=='restore':
-            ref=req['ref']; token=req['token']
-            if not isinstance(token,str) or not DIGEST.fullmatch(token): raise ValueError('Invalid restore token')
-            if not self.verify(ref): raise RuntimeError('Backup could not be verified')
-            stage=self.control/'staging'; stage.mkdir(mode=0o755,exist_ok=True); stage.chmod(0o755)
-            path=stage/(token+'.media')
-            if path.exists(): raise RuntimeError('Restore already exists')
-            if shutil.disk_usage(stage).free<ref['bytes']: raise RuntimeError('Not enough temporary space for restore')
-            try:
-                self.run('copyto','--immutable','--checksum','--',self.target_file(self.checked_destination(ref['destination'],ref.get('destination_identity')),ref['media']),str(path),timeout=7200)
-                if path.stat().st_size!=ref['bytes'] or digest(path)!=ref['md5']: raise RuntimeError('Restored file did not match backup checksum')
-                path.chmod(0o644)
-                return {'restored':True}
-            except BaseException:
-                path.unlink(missing_ok=True);raise
+            return self.restore(req['ref'],req['token'])
         if op=='discard_stage':
             token=req['token']
             if not isinstance(token,str) or not DIGEST.fullmatch(token): raise ValueError('Invalid restore token')
-            (self.control/'staging'/(token+'.media')).unlink(missing_ok=True)
+            stage=self.stage_directory()
+            if stage is not None:
+                path=stage/(token+'.media')
+                try: info=path.lstat()
+                except FileNotFoundError: return {}
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:
+                    raise ValueError('Unsafe staged file')
+                path.unlink()
             return {}
         if op=='sync':
             source=self.source(req['source']); before=signature(source); prior=req.get('prior') or {}
@@ -485,9 +537,12 @@ class BackupWorker:
             target=self.checked_destination(req['destination'],req.get('destination_identity')); identity=self.identity(target); meta=req['metadata']; rid=meta['id']
             if not isinstance(rid,str) or not SAFE_ID.fullmatch(rid): raise ValueError('Invalid recording ID')
             base='StreamRec/'+component(meta.get('platform'))+'/'+component(meta.get('account_username') or meta.get('account_display_name'))+'/'+rid+'/'+md5
-            media=base+'/'+component(source.name)
+            name=component(source.name)
+            if Path(name).suffix.lower()!=source.suffix.lower():
+                name=component(source.stem)[:100-len(source.suffix)]+source.suffix
+            media=base+'/'+name
             # Immutable, content-addressed media and independently versioned metadata.
-            payload=json.dumps({'schema':1,'media':media,'md5':md5,'bytes':before[0],'recording':meta},ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
+            payload=self.metadata_payload({'media':media,'md5':md5,'bytes':before[0]},meta)
             meta_md5=hashlib.md5(payload,usedforsecurity=False).hexdigest(); metadata=base+'/recording-'+meta_md5+'.json'
             self.copy_verified(source,target,media,md5,before[0])
             if signature(source)!=before: raise RuntimeError('Recording changed during upload')
