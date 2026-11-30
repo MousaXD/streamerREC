@@ -30,7 +30,7 @@ input,select{font-family:inherit;color:var(--text)}
 ::-webkit-scrollbar-thumb{background:var(--line2);border-radius:5px}
 ::-webkit-scrollbar-track{background:transparent}
 
-.shell{height:100vh;display:flex;flex-direction:column}
+.shell{height:100vh;height:100dvh;display:flex;flex-direction:column}
 
 /* ── Header ── */
 header{height:56px;flex-shrink:0;background:var(--panel);border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 18px;gap:16px}
@@ -78,7 +78,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
 .scroll{flex:1;overflow-y:auto;padding:18px}
 
 /* ── Channel cards ── */
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:12px}
 .empty{grid-column:1/-1;display:flex;flex-direction:column;align-items:center;gap:10px;padding:80px 20px;color:var(--mut)}
 .empty svg{width:44px;height:44px;opacity:.35}
 .empty b{font-size:15px;color:var(--dim)}
@@ -119,7 +119,11 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
 .library-header{display:flex;align-items:center;gap:14px;justify-content:space-between;margin-bottom:18px;flex-wrap:wrap}.library-header h1{font-size:23px;letter-spacing:-.025em;margin:0 0 4px}.library-header p{color:var(--dim);font-size:12px;line-height:1.5}.library-totals{display:flex;align-items:center;gap:18px}.library-total{display:grid;gap:3px;text-align:right}.library-total b{font-size:17px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}.library-total span{font-size:11px;color:var(--mut)}.library-platform{margin-bottom:22px}.library-platform-head{display:flex;align-items:baseline;gap:12px;margin:0 0 9px;flex-wrap:wrap}.library-platform-head h2{font-size:15px;letter-spacing:-.01em}.library-platform-head span{font-size:11px;color:var(--dim)}.library-list{border:1px solid var(--line);background:var(--card);border-radius:12px;overflow:hidden}.library-account{width:100%;display:grid;grid-template-columns:minmax(130px,1fr) minmax(70px,110px) minmax(88px,140px) minmax(60px,100px) 18px;align-items:center;gap:16px;padding:15px 17px;text-align:left;border-bottom:1px solid var(--line);transition:.15s}.library-account:last-child{border-bottom:none}.library-account:hover,.library-account:focus-visible{background:var(--panel2);outline-offset:-2px}.library-account-id{display:flex;align-items:center;gap:12px;min-width:0}.library-icon{width:40px;height:40px;border-radius:10px;border:1px solid var(--line2);background:var(--panel2);display:grid;place-items:center;font-size:19px;flex-shrink:0}.library-account-name{min-width:0;display:grid;gap:4px}.library-account-name b,.library-account-name small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.library-account-name b{font-size:14px}.library-account-name small{font-size:11px;color:var(--mut)}.library-metric{display:grid;gap:4px;text-align:right}.library-metric b{font-size:14px;font-weight:650;font-variant-numeric:tabular-nums;white-space:nowrap}.library-metric small{font-size:10px;color:var(--mut)}.library-arrow{color:var(--dim);font-size:23px}.library-sub{font-size:11px;color:var(--dim);line-height:1.5;margin-top:6px}.library-status{font-size:10px;color:var(--ok);font-weight:500}.library-detail-head{padding:12px 0 16px}.library-detail-head h2{font-size:20px;letter-spacing:-.02em}.library-detail-head p{color:var(--dim);font-size:12px;margin-top:5px}.library-empty{padding:28px;border:1px dashed var(--line2);border-radius:12px;text-align:center;color:var(--dim);font-size:13px;line-height:1.6}.library-date{grid-column:1/-1;color:var(--dim);font-size:12px;font-weight:650;margin-top:6px}.rec-grid[hidden]{display:none!important}@media(max-width:720px){.library-account{grid-template-columns:minmax(100px,1fr) minmax(56px,auto) minmax(70px,auto) 12px;gap:9px;padding:12px}.library-account .library-size{display:none}.library-metric b{font-size:12px}.library-icon{width:32px;height:32px;font-size:16px}.library-account-id{gap:8px}.library-totals{gap:13px}.library-total{text-align:left}.library-total b{font-size:15px}}
 
 /* ── Recordings ── */
-.rec-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
+.rec-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:12px}
+.library-pages{display:flex;justify-content:center;align-items:center;gap:10px;margin:0;padding:8px 12px;border-top:1px solid var(--line);background:var(--panel);flex-shrink:0}
+.library-pages span{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;text-align:center}
+.library-pages .btn{justify-content:center;min-width:42px}
+.search input:focus-visible,.sel:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .rec-card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
 .rec-thumb{position:relative;width:100%;aspect-ratio:16/9;background:var(--panel2);display:grid;place-items:center;color:var(--mut);cursor:pointer}.rec-thumb:focus-visible{outline-offset:-3px}
 .rec-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:var(--panel2)}.rec-thumb img[hidden]{display:none}.rec-labels{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}.rec-labels span{font-size:11px;padding:3px 6px;border:1px solid var(--line2);border-radius:5px;color:var(--mut)}.rec-thumb svg{width:34px;height:34px;opacity:.4}
@@ -180,14 +184,25 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
 
 /* ── Mobile ── */
 @media(max-width:720px){
-  header{padding:0 12px;gap:8px}
+  header{height:auto;min-height:56px;padding:8px 12px;gap:8px;flex-wrap:wrap}
+  header nav{order:3;width:100%;margin:0;justify-content:stretch}
+  header nav .nav-btn{flex:1;padding:9px 4px;min-width:0}
   .brand small{display:none}
   .slots{display:none}
   .user-chip #hdName{display:none}
   .set-wrap{flex-direction:column}
   .set-nav{width:100%;flex-direction:row;overflow-x:auto;border-right:none;border-bottom:1px solid var(--line);padding:8px 10px}
   .set-nav button{white-space:nowrap;flex-shrink:0}
-  .toolbar{padding:10px 12px;flex-wrap:wrap}
+  .toolbar{padding:8px 12px;flex-wrap:wrap;gap:8px}
+  .toolbar .tb-spacer{display:none}
+  .toolbar .search{flex:1 1 140px;max-width:none;min-width:0}
+  #view-recordings .toolbar .sel{min-width:0;max-width:100%}
+  #libraryTools .sel{flex:1 1 100px}
+  .rec-act{flex-wrap:wrap;padding:8px 10px}
+  .rec-act .ibtn{width:40px;height:40px}
+  .library-pages .btn{height:40px;padding:0 10px}
+  .library-account{min-width:0}
+  .library-account .library-metric b{white-space:normal}
   .scroll{padding:12px}
   .set-body{padding:16px 14px}
 }
@@ -201,7 +216,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
     StreamRec
   </div>
   <nav>
-    <button class="nav-btn active" id="tab-channels" onclick="switchView('channels')">Channels<span class="dot" id="liveDot"></span></button>
+    <button class="nav-btn active" id="tab-channels" aria-current="page" onclick="switchView('channels')">Channels<span class="dot" id="liveDot"></span></button>
     <button class="nav-btn" id="tab-recordings" onclick="switchView('recordings')">Recordings</button>
     <button class="nav-btn" id="tab-settings" onclick="switchView('settings')">Settings</button>
   </nav>
@@ -252,7 +267,8 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
       <div class="tb-spacer"></div>
       <select class="sel" id="recSort" aria-label="Sort library" onchange="renderRecordings()"><option value="recent">Newest</option><option value="duration">Total duration</option><option value="count">Most recordings</option><option value="name">Account name</option><option value="peak">Peak viewers</option><option value="played">Recently played</option><option value="broadcast">Group by broadcast</option></select><span style="font-size:12px;color:var(--mut)" id="recCount" role="status"></span>
     </div>
-    <div class="toolbar" id="libraryTools" hidden><select class="sel" id="libraryCollection" aria-label="Collection" onchange="renderRecordings()"><option value="">All collections</option></select><select class="sel" id="libraryTag" aria-label="Tag" onchange="renderRecordings()"><option value="">All tags</option></select><label><input type="checkbox" id="libraryThumbnails" onchange="renderRecordings()"> Thumbnails</label></div><div class="scroll" id="libraryScroll"><div id="libraryHead"></div><div id="libraryGroups"></div><div class="rec-grid" id="recGrid" hidden></div></div>
+    <div class="toolbar" id="libraryTools" hidden><select class="sel" id="libraryCollection" aria-label="Collection" onchange="renderRecordings()"><option value="">All collections</option></select><select class="sel" id="libraryTag" aria-label="Tag" onchange="renderRecordings()"><option value="">All tags</option></select><label><input type="checkbox" id="libraryThumbnails" onchange="renderRecordings()"> Thumbnails</label><button class="btn btn-ghost" id="libraryClear" onclick="clearLibraryFilters()" hidden>Clear filters</button></div><div class="scroll" id="libraryScroll"><div id="libraryHead"></div><div id="libraryGroups"></div><div class="rec-grid" id="recGrid" hidden></div></div>
+    <nav id="libraryPages" class="library-pages" aria-label="Recording pages" hidden><button type="button" class="btn btn-ghost" id="libraryPrev" onclick="changeLibraryPage(-1)" aria-label="Previous recording page">Previous</button><span id="libraryPageInfo" role="status" aria-atomic="true"></span><button type="button" class="btn btn-ghost" id="libraryNext" onclick="changeLibraryPage(1)" aria-label="Next recording page">Next</button></nav>
   </div>
 
   <!-- SETTINGS -->
@@ -581,9 +597,9 @@ if(localStorage.streamrecTheme==='light')document.documentElement.classList.add(
 
 /* views */
 function switchView(v){
-  document.querySelectorAll('.nav-btn').forEach(b=>b.classList.remove('active'));
+  document.querySelectorAll('.nav-btn').forEach(b=>{b.classList.remove('active');b.removeAttribute('aria-current')});
   document.querySelectorAll('.view').forEach(x=>x.classList.remove('active'));
-  $('tab-'+v)?.classList.add('active');$('view-'+v)?.classList.add('active');
+  $('tab-'+v)?.classList.add('active');$('tab-'+v)?.setAttribute('aria-current','page');$('view-'+v)?.classList.add('active');
   if(v==='settings')loadSettingsUI();
   if(v==='recordings')openLibraryRoot();
 }
@@ -696,10 +712,15 @@ async function refreshLog(){
 }
 
 /* Account-first recordings library */
+const LIBRARY_PAGE_SIZE=48;
+let libraryPage=0,libraryFilterKey='';
+function changeLibraryPage(delta){libraryPage=Math.max(0,libraryPage+delta);renderRecordings();$('libraryScroll').scrollTop=0;const preferred=$(delta>0?'libraryNext':'libraryPrev');if(preferred.disabled)$(delta>0?'libraryPrev':'libraryNext').focus({preventScroll:true})}
+function updateLibraryPages(total){const pages=Math.max(1,Math.ceil(total/LIBRARY_PAGE_SIZE));if(libraryPage>=pages){libraryPage=pages-1;$('libraryScroll').scrollTop=0}const start=libraryPage*LIBRARY_PAGE_SIZE,end=Math.min(start+LIBRARY_PAGE_SIZE,total);$('libraryPages').hidden=pages===1;$('libraryPrev').disabled=libraryPage===0;$('libraryNext').disabled=libraryPage>=pages-1;const text=total?`${start+1}–${end} of ${total} · Page ${libraryPage+1}/${pages}`:'';if($('libraryPageInfo').textContent!==text)$('libraryPageInfo').textContent=text;return {start,end}}
+function clearLibraryFilters(){resetLibraryFilters();$('rq').value='';renderRecordings();$('rq').focus()}
 function libraryTime(seconds){const n=Math.max(0,Math.round(Number(seconds)||0));const h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;return h?h+'h '+m+'m':m?m+'m '+s+'s':s+'s'}
 function totalTime(a){return (a.unknown_durations?'≥ ':'')+libraryTime(a.duration_seconds)}
 function libraryTotals(rows){return rows.reduce((t,a)=>({recordings:t.recordings+a.recordings,live_recordings:t.live_recordings+a.live_recordings,clips:t.clips+a.clips,duration_seconds:t.duration_seconds+a.duration_seconds,unknown_durations:t.unknown_durations+a.unknown_durations,bytes:t.bytes+a.bytes,local_bytes:t.local_bytes+(a.local_bytes??a.bytes),backup_only:t.backup_only+(a.backup_only||0)}),{recordings:0,live_recordings:0,clips:0,duration_seconds:0,unknown_durations:0,bytes:0,local_bytes:0,backup_only:0})}
-function resetLibraryFilters(){$('libraryDay').value='';$('libraryCollection').value='';$('libraryTag').value=''}
+function resetLibraryFilters(){$('libraryDay').value='';$('libraryCollection').value='';$('libraryTag').value='';libraryPage=0;libraryFilterKey=''}
 function openLibraryRoot(){resetLibraryFilters();librarySelected=null;libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
 function openLibraryAll(){resetLibraryFilters();librarySelected='all';libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
 function openLibraryAccount(id){if(!/^[a-f0-9]{24}$/.test(id))return;resetLibraryFilters();librarySelected=id;libraryAccount=libraryAccounts.find(a=>a.id===id)||null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
@@ -742,7 +763,8 @@ function openCreatorComparison(){
 function labelOptions(id,field){
   const select=$(id),old=select.value;
   const labels=[...new Set((Array.isArray(recs)?recs:[]).flatMap(r=>Array.isArray(r[field])?r[field]:[]))].sort((a,b)=>a.localeCompare(b));
-  select.replaceChildren(new Option(field==='tags'?'All tags':'All collections',''),...labels.map(v=>new Option(v,v)));
+  if(select.options.length===labels.length+1&&labels.every((v,i)=>select.options[i+1].value===v))return;
+  const options=document.createDocumentFragment();options.append(new Option(field==='tags'?'All tags':'All collections',''));for(const v of labels)options.append(new Option(v,v));select.replaceChildren(options);
   if(labels.includes(old))select.value=old;
 }
 function closeLabels(){labelsId=null;$('labelTags').value='';$('labelCollections').value='';$('labelsOv').classList.remove('open')}
@@ -771,25 +793,30 @@ function renderRecordings(){
   resetThumbnails();const q=($('rq').value||'').toLowerCase(),detail=!!librarySelected;$('libraryTools').hidden=!detail;
   $('creatorCompare').hidden=detail;$('creatorCompare').disabled=!libraryLoaded;$('libraryBack').hidden=!detail;$('libraryAll').hidden=librarySelected==='all';$('libraryDay').hidden=!detail;$('rq').placeholder=detail?'Search recordings…':'Search accounts…';$('rq').setAttribute('aria-label',detail?'Search recordings':'Search accounts');$('libraryGroups').hidden=detail;$('recGrid').hidden=!detail;
   const sort=$('recSort');for(const option of sort.options){option.hidden=detail&&['count','name'].includes(option.value)||!detail&&['played','broadcast'].includes(option.value);if(option.value==='duration')option.textContent=detail?'Longest':'Total duration'}
-  if(!detail){$('recGrid').innerHTML='';renderLibraryAccounts(q);return}
+  if(!detail){$('libraryPages').hidden=true;$('libraryPageInfo').textContent='';$('recGrid').innerHTML='';labelOptions('libraryCollection','collections');labelOptions('libraryTag','tags');renderLibraryAccounts(q);return}
   const a=libraryAccount;
   $('libraryHead').innerHTML=a?`<div class="library-header library-detail-head"><div><h2>${esc(a.name)}</h2><p>${esc(a.platform)} · ${a.live_recordings} recorded lives${a.clips?' · '+a.clips+' clips':''} · ${totalTime(a)} total</p>${a.unknown_durations?'<p>Some file durations are not yet available.</p>':''}</div><div class="library-totals"><div class="library-total"><b>${fmtB(a.local_bytes??a.bytes)}</b><span>Local storage${a.backup_only?' · '+a.backup_only+' backup only':''}</span></div><div class="library-total"><b>${fmtViews(a.peak_viewers)}</b><span>Peak viewers</span></div></div></div>` :librarySelected==='all'?'<div class="library-detail-head"><h2>All recordings</h2><p>Search across creators and platforms, or choose a recording date.</p></div>':'<div class="library-detail-head"><h2>Loading account…</h2></div>';
-  if(!libraryDetailLoaded){$('recCount').textContent='';$('recGrid').innerHTML=libraryError?`<div class="empty"><b>${esc(libraryError)}</b><button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></div>`:'<div class="empty"><b>Loading recordings…</b></div>';return}
-  labelOptions('libraryCollection','collections');labelOptions('libraryTag','tags');const collection=$('libraryCollection').value,tag=$('libraryTag').value,day=$('libraryDay').value;const list=(Array.isArray(recs)?recs:[]).filter(r=>{const d=new Date((r.created_at||0)*1000);const date=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');return (!day||day===date)&&(!collection||(r.collections||[]).includes(collection))&&(!tag||(r.tags||[]).includes(tag))&&(!q||[r.filename,r.channel_display_name,r.account_username,r.platform,r.stream_title,...(r.tags||[]),...(r.collections||[])].join(' ').toLowerCase().includes(q))});
+  if(!libraryDetailLoaded){$('libraryPages').hidden=true;$('libraryClear').hidden=true;$('recCount').textContent='';$('recGrid').innerHTML=libraryError?`<div class="empty"><b>${esc(libraryError)}</b><button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></div>`:'<div class="empty"><b>Loading recordings…</b></div>';return}
+  labelOptions('libraryCollection','collections');labelOptions('libraryTag','tags');const collection=$('libraryCollection').value,tag=$('libraryTag').value,day=$('libraryDay').value;
+  $('libraryClear').hidden=!(q||collection||tag||day);
+  const filterKey=JSON.stringify([librarySelected,q,collection,tag,day,sort.value]);if(filterKey!==libraryFilterKey){libraryFilterKey=filterKey;libraryPage=0;$('libraryScroll').scrollTop=0}
+  let list=(Array.isArray(recs)?recs:[]).filter(r=>{if(day){const d=new Date((r.created_at||0)*1000);const date=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');if(day!==date)return false}return (!collection||(r.collections||[]).includes(collection))&&(!tag||(r.tags||[]).includes(tag))&&(!q||[r.filename,r.channel_display_name,r.account_username,r.platform,r.stream_title,...(r.tags||[]),...(r.collections||[])].join(' ').toLowerCase().includes(q))});
   if(sort.value==='peak')list.sort((a,b)=>(b.viewer_summary?.peak_viewers??-1)-(a.viewer_summary?.peak_viewers??-1)||b.created_at-a.created_at);
   else if(sort.value==='played')list.sort((a,b)=>(b.last_played_at||0)-(a.last_played_at||0)||b.created_at-a.created_at);
   else if(sort.value==='duration')list.sort((a,b)=>(b.duration_seconds??-1)-(a.duration_seconds??-1)||b.created_at-a.created_at);
   const grouped=sort.value==='broadcast',groupCounts=new Map();
-  if(grouped){const groups=new Map();for(const r of list){const key=r.broadcast_key||'single:'+r.id;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(r)}list.splice(0,list.length,...[...groups.values()].flat());for(const [key,rows] of groups)groupCounts.set(key,rows.length)}
+  if(grouped){const groups=new Map();for(const r of list){const key=r.broadcast_key||'single:'+r.id;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(r)}list=[...groups.values()].flat();for(const [key,rows] of groups)groupCounts.set(key,rows.length)}
+  const {start,end}=updateLibraryPages(list.length);
   let previousGroup=null;
-  $('recCount').textContent=list.length+' recordings';
-  $('recGrid').innerHTML=list.length?list.map(r=>{
+  const countText=list.length+' recordings';if($('recCount').textContent!==countText)$('recCount').textContent=countText;
+  const grid=$('recGrid'),active=document.activeElement,focusedCard=grid.contains(active)?active.closest('.rec-card'):null,focusedId=focusedCard?.dataset.recordingId,focusedTitle=focusedCard?active.getAttribute('title'):null;
+  grid.innerHTML=list.length?list.slice(start,end).map(r=>{
     const size=r.bytes?fmtB(r.bytes):'—';
     const dur=Number.isFinite(r.duration_seconds)?fmtClock(r.duration_seconds):'—';
     const group=r.broadcast_key||'single:'+r.id;
     const heading=grouped&&previousGroup!==group?`<div class="library-date">${esc(r.channel_display_name||r.account_username||'Recording')} · ${r.broadcast_key?'Identified broadcast · '+groupCounts.get(group)+' file(s)':r.is_clip?'Clip':'Broadcast not identified'}</div>`:'';
     previousGroup=group;
-    return heading+`<div class="rec-card">
+    return heading+`<div class="rec-card" data-recording-id="${esc(r.id)}">
     <button type="button" class="rec-thumb" onclick="openPlayer('${r.id}')" aria-label="Open player for ${esc(r.filename||r.id)}" title="Open player and viewer timeline">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/><path d="M10 12l4 3-4 3z"/></svg>
       ${$('libraryThumbnails').checked&&r.local_available!==false?`<img hidden alt="" data-src="/api/recordings/${encodeURIComponent(r.id)}/thumbnail">`:''}
@@ -811,6 +838,7 @@ function renderRecordings(){
       <button class="ibtn" title="${r.backup?'Manage backup / remove local copy':'Backup or delete'}" style="color:var(--acc)" onclick="delRec('${r.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/></svg></button>
     </div></div>`;
   }).join(''):'<div class="empty"><b>'+(q||day||collection||tag?'No recordings match your filters.':'No saved recordings')+'</b><span>'+(q||day||collection||tag?'Change your filters to see more recordings.':'Finished recordings for this account will appear here.')+'</span></div>';
+  if(focusedId&&focusedTitle){const card=[...grid.querySelectorAll('.rec-card')].find(c=>c.dataset.recordingId===focusedId);if(card)[...card.querySelectorAll('button[title]')].find(b=>b.title===focusedTitle)?.focus({preventScroll:true})}
   observeThumbnails();
   if(libraryError)$('recGrid').insertAdjacentHTML('afterbegin','<p class="error-note">'+esc(libraryError)+' <button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></p>');
 }
@@ -1243,7 +1271,7 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){authGeneration++;libraryRequest++;libraryController?.abort();libraryController=null;closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;closeLabels();closeCreatorComparison();resetThumbnails();backupGeneration++;backupData=null;backupLoading=false;$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];backupCatalogData=null;$('backupCatalogRows').textContent='';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer();channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;renderChannels();renderRecordings()}
+function clearAccountViews(){authGeneration++;libraryRequest++;libraryController?.abort();libraryController=null;closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;closeLabels();closeCreatorComparison();resetThumbnails();backupGeneration++;backupData=null;backupLoading=false;$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];backupCatalogData=null;$('backupCatalogRows').textContent='';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer();channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}
