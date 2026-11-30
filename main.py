@@ -42,7 +42,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, Up
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
-from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED, query_library, LIBRARY_PAGE_SIZE
+from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED, query_library, LIBRARY_PAGE_SIZE, MAX_LIBRARY_PAGE_SIZE
 from media_metadata import probe_media, validate_media_metadata
 from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
 from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
@@ -1644,8 +1644,9 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *, 
     output = output_dir / (source.stem + suffix)
     try:
         async with _proc_semaphore:
-            if not _capture_file_matches(source, identity):
-                return None
+            info = _capture_file_info(source)
+            if info is None or info[0] != identity or not _space_available(info[1]):
+                raise OSError("Remux source changed or free space is insufficient")
             cmd = ["ffmpeg", "-n", "-protocol_whitelist", "file", "-i", str(source), "-c", "copy"]
             if faststart:
                 cmd += ["-movflags", "+faststart"]
@@ -1790,6 +1791,13 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     # Provider resolution can await. Recheck just before synchronous capture
     # preparation and spawn; once spawn is invoked, let that attempt finish.
     if defer_start():
+        return
+    if not _space_available():
+        rec.update(status="error", ended_at=time.time(), error="Free disk space below recording reserve")
+        if ch.get("recording_id") == rec_id:
+            ch["recording_id"] = None
+            ch["live_check_message"] = rec["error"]
+        _save_state()
         return
     username     = ch.get("display_name") or ch.get("username") or rec_id
     safe_plat    = re.sub(r'[^\w\-]', '_', platform_raw)
@@ -3145,6 +3153,58 @@ async def list_library():
     return {"accounts": accounts}
 
 
+_ACCOUNT_TOTAL_FIELDS = ("recordings", "live_recordings", "clips", "duration_seconds",
+                         "unknown_durations", "bytes", "local_bytes", "backup_only")
+
+
+def _account_totals(accounts):
+    totals = dict.fromkeys(_ACCOUNT_TOTAL_FIELDS, 0)
+    for account in accounts:
+        for field in totals:
+            totals[field] += account[field]
+    totals["duration_seconds"] = round(totals["duration_seconds"], 3)
+    return totals
+
+
+@app.get("/api/library/accounts/page")
+async def library_accounts_page(page: int = 0, page_size: int = LIBRARY_PAGE_SIZE,
+                                q: str = "", sort: str = "recent"):
+    """Return one account page, with totals across the entire filtered scope."""
+    if (type(page) is not int or page < 0 or type(page_size) is not int
+            or not 1 <= page_size <= MAX_LIBRARY_PAGE_SIZE):
+        raise HTTPException(400, "Invalid library page")
+    if not isinstance(q, str) or len(q) > 256:
+        raise HTTPException(400, "Invalid library filter")
+    if sort not in ("recent", "duration", "count", "name", "peak"):
+        raise HTTPException(400, "Invalid account library sort")
+
+    accounts, _ = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
+    needle = q.lower()
+    rows = [a for a in accounts if not needle or any(
+        needle in str(a.get(field) or "").lower() for field in ("name", "handle", "platform"))]
+
+    def sort_key(a):
+        name = a["name"].casefold()
+        metric = {"recent": -(a["latest_at"] or 0), "duration": -a["duration_seconds"],
+                  "count": -a["recordings"], "name": name,
+                  "peak": -(a["peak_viewers"] if a["peak_viewers"] is not None else -1)}[sort]
+        # A stable identity breaks ties, including identical display names.
+        return (a["platform"].casefold(), a["platform"], metric, name, a["id"])
+
+    rows.sort(key=sort_key)
+    by_platform = {}
+    for account in rows:
+        by_platform.setdefault(account["platform"], []).append(account)
+    total = len(rows)
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, pages - 1)
+    return {"accounts": rows[page * page_size:(page + 1) * page_size],
+            "total": total, "page": page, "page_size": page_size, "pages": pages,
+            "totals": _account_totals(rows),
+            "platforms": [{"platform": platform, "total": len(group), "totals": _account_totals(group)}
+                          for platform, group in by_platform.items()]}
+
+
 @app.get("/api/library/all")
 async def all_library_recordings():
     return {"recordings": sorted((_public_recording(r) for r in recordings.values() if _backup_eligible(r)), key=lambda r:r.get("created_at",0), reverse=True)}
@@ -3516,6 +3576,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             stage_owned = True
             if recordings.get(rid) is not rec or not _backup_eligible(rec):
                 raise RuntimeError("Recording changed during restore")
+            if not _space_available(ref["bytes"]):
+                raise RuntimeError("Not enough space above recording reserve for restore output")
             await asyncio.to_thread(_restore_backup_file, BACKUP_SOCKET.parent / "staging" / (token + ".media"), target, ref)
             ref["signature"] = _backup_signature(target)
             rec.pop("local_removed_at", None)
@@ -4787,6 +4849,9 @@ async def start_transcription(rec_id: str, req: TranscriptionRequest):
         raise HTTPException(409,"Recording is busy")
     if any(r.get("status") in ("recording","starting") for r in recordings.values()):
         raise HTTPException(409,"Wait for active recordings to finish before starting transcription")
+    duration=media_duration(rec.get("duration_seconds"))
+    if not _library_media_path(rec) or duration is None or duration>4*3600 or not _space_available(256*1024*1024):
+        raise HTTPException(409,"Local media up to four hours and sufficient free space are required")
     previous=rec.get("transcript_status")
     rec["transcript_status"]="running"
     if not _save_state_sync(durable=True):
@@ -4846,6 +4911,8 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
 
     try:
         async with _proc_semaphore:
+            if not _space_available(src_path.stat().st_size):
+                raise HTTPException(507, "Insufficient space for clip")
             # Fast stream-copy cut without re-encoding
             proc = await asyncio.create_subprocess_exec(
                 "ffmpeg", "-nostdin", "-n", "-protocol_whitelist", "file",

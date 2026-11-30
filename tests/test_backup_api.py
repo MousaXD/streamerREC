@@ -189,6 +189,17 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
                 await main._backup_one(self.rec,'gdrive:fixture','restore')
         self.assertEqual([c.args[0] for c in call.await_args_list],['restore'])
 
+    async def test_restore_rechecks_reserve_after_staging(self):
+        self.rec['backup']=self.ref
+        self.media.unlink()
+        with patch.object(main,'_space_available',side_effect=[True,False]) as space,patch.object(main,'call_backup',AsyncMock(return_value={})) as call,patch.object(main,'_restore_backup_file') as restore:
+            with self.assertRaisesRegex(RuntimeError,'reserve for restore output'):
+                await main._backup_one(self.rec,'gdrive:fixture','restore')
+        self.assertEqual([c.args[0] for c in call.await_args_list],['restore','discard_stage'])
+        self.assertEqual([c.args[0] for c in space.call_args_list],[2*self.ref['bytes'],self.ref['bytes']])
+        restore.assert_not_called()
+        self.assertFalse(self.media.exists())
+
     async def test_capture_review_index_survives_retention_and_explicit_delete(self):
         self.rec['capture_recovery_review']={'legacy_path':str(self.media)}
         self.channel['max_streams']=1

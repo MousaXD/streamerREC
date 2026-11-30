@@ -41,7 +41,7 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
             p.start(); self.addCleanup(p.stop)
         for p in [patch.dict(main.settings, {'auto_retry':False,'auto_convert_mp4':False,'webhook_url':'','proxy':''}),
                   patch.object(main, '_save_state'), patch.object(main, '_measure_recording_duration', AsyncMock()),
-                  patch.object(main, '_space_available', return_value=False), patch.object(main, '_send_webhook', AsyncMock()),
+                  patch.object(main, '_space_available', side_effect=lambda extra=0: extra == 0), patch.object(main, '_send_webhook', AsyncMock()),
                   patch.object(main, 'datetime')]:
             value = p.start(); self.addCleanup(p.stop)
         main.datetime.now.return_value = datetime(2026,1,1,12,0,0,tzinfo=timezone.utc)
@@ -116,10 +116,21 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('-n',cmd);self.assertNotIn('-y',cmd)
             out=Path(cmd[-1]);out.write_bytes(b'unrelated');conflicts.append(out)
             return FixtureProcess(code=1)
-        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn):
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn),patch.object(main,'_space_available',return_value=True):
             result=await main._remux_owned_capture(original,identity,workspace,'.mp4','1')
         self.assertIsNone(result);self.assertEqual(original.read_bytes(),b'owned')
         self.assertEqual(conflicts[0].read_bytes(),b'unrelated')
+
+    async def test_remux_rechecks_space_without_discarding_source(self):
+        workspace=self.media_root/'workspace';workspace.mkdir()
+        original=workspace/'fixture.ts';original.write_bytes(b'owned')
+        identity=main._capture_file_info(original)[0]
+        with patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn:
+            result=await main._remux_owned_capture(original,identity,workspace,'.mp4','1')
+            spawn.assert_not_awaited()
+        self.assertIsNone(result)
+        self.assertEqual(original.read_bytes(),b'owned')
+        self.assertEqual(list(workspace.iterdir()),[original])
 
     async def test_stdout_path_without_owned_media_is_not_adopted(self):
         rec=self.record('spoof'); unrelated=self.media_root/'other.mp4';unrelated.write_bytes(b'foreign')

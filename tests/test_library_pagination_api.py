@@ -56,6 +56,53 @@ class LibraryPaginationApiTests(unittest.IsolatedAsyncioTestCase):
             await main.library_page(account_id='0'*24)
         self.assertEqual(error.exception.status_code,404)
 
+    async def test_root_pages_keep_global_totals_and_legacy_summary_rows(self):
+        self.channels['empty']={'platform':'Bigo','url':'https://www.bigo.tv/empty','display_name':'Empty'}
+        legacy=await main.list_library()
+        first=await main.library_accounts_page(page_size=1)
+        second=await main.library_accounts_page(page_size=1,page=1)
+        last=await main.library_accounts_page(page_size=1,page=999)
+        self.assertEqual([first['accounts'][0],second['accounts'][0],last['accounts'][0]],legacy['accounts'])
+        self.assertEqual((last['total'],last['pages'],last['page'],last['page_size']),(3,3,2,1))
+        self.assertEqual(first['totals'],second['totals'])
+        self.assertEqual(first['platforms'],last['platforms'])
+        self.assertEqual(first['totals'],{'recordings':8,'live_recordings':8,'clips':0,'duration_seconds':29.0,
+                                        'unknown_durations':0,'bytes':56,'local_bytes':49,'backup_only':1})
+        self.assertEqual([(p['platform'],p['total'],p['totals']['recordings']) for p in first['platforms']],
+                         [('Bigo',1,0),('TikTok',2,8)])
+        self.assertEqual(set(legacy),{'accounts'})
+
+    async def test_root_search_is_global_and_empty_clamps(self):
+        self.channels['b']['username']='second_handle'
+        for q in ('TWO','SECOND_HANDLE'):
+            result=await main.library_accounts_page(q=q,page=100,page_size=1)
+            self.assertEqual((result['total'],result['page'],result['pages']),(1,0,1))
+            self.assertEqual(result['accounts'][0]['name'],'Two')
+            self.assertEqual(result['totals']['recordings'],2)
+        result=await main.library_accounts_page(q='tIkToK',sort='count',page_size=1,page=1)
+        self.assertEqual(result['accounts'][0]['name'],'Two')
+        self.assertEqual(result['totals']['recordings'],8)
+        empty=await main.library_accounts_page(q='no match',page=99)
+        self.assertEqual((empty['accounts'],empty['platforms'],empty['total'],empty['page'],empty['pages']),([],[],0,0,1))
+        self.assertTrue(all(value==0 for value in empty['totals'].values()))
+
+    async def test_root_sort_ties_are_stable_under_input_reordering(self):
+        for i in range(4):
+            self.channels[f'tie{i}']={'platform':'TikTok','url':f'https://www.tiktok.com/@tie{i}/live',
+                                     'display_name':'Tie'}
+        for sort in ('recent','duration','count','name','peak'):
+            with self.subTest(sort=sort):
+                first=await main.library_accounts_page(q='tie',sort=sort,page_size=2)
+                second=await main.library_accounts_page(q='tie',sort=sort,page_size=2,page=1)
+                ids=[a['id'] for a in first['accounts']+second['accounts']]
+                self.assertEqual(ids,sorted(ids))
+                with patch.object(main,'channels',dict(reversed(list(self.channels.items())))):
+                    self.assertEqual(await main.library_accounts_page(q='tie',sort=sort,page_size=2),first)
+        for kwargs in ({'page':-1},{'page_size':0},{'page_size':101},{'sort':'played'},{'q':'x'*257}):
+            with self.subTest(kwargs=kwargs),self.assertRaises(main.HTTPException) as error:
+                await main.library_accounts_page(**kwargs)
+            self.assertEqual(error.exception.status_code,400)
+
 
 class SignerRefusalApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_refusal_latches_even_after_toggle_and_is_distinct_from_upstream(self):

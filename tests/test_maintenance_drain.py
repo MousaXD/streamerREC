@@ -127,3 +127,60 @@ class MaintenanceDrainTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main,'probe_live',AsyncMock()) as probe:
             await main._check_one_channel('c')
         probe.assert_not_awaited()
+
+    async def test_capture_rechecks_disk_reserve_after_provider_resolution(self):
+        rec={'id':'r','status':'starting','channel_id':'c','url':self.channels['c']['url'],'platform':'Bigo','log':[]}
+        self.records['r']=rec;self.channels['c']['recording_id']='r'
+        async def resolve(*args,**kwargs):
+            main._space_available.return_value=False
+            return {'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'}
+        with patch.object(main,'_bigo_info',side_effect=resolve),patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn:
+            await main._run_recording('r')
+            spawn.assert_not_awaited()
+        self.assertEqual(rec['status'],'error')
+        self.assertIn('disk space',rec['error'])
+        self.assertIsNone(self.channels['c']['recording_id'])
+        self.assertFalse(list(self.root.rglob('.capture-*')))
+
+    async def test_transcription_rechecks_disk_and_local_media_after_worker_status(self):
+        media=self.root/'fixture.mp4';media.write_bytes(b'fixture')
+        rec={'id':'r','status':'completed','filepath':str(media),'duration_seconds':10}
+        self.records['r']=rec
+        async def status():
+            main._space_available.return_value=False
+            return {'configured':True,'busy':False}
+        with patch.object(main,'transcription_status',side_effect=status),patch.object(main,'_run_transcription',AsyncMock()) as run:
+            with self.assertRaises(main.HTTPException) as error:
+                await main.start_transcription('r',main.TranscriptionRequest())
+            self.assertEqual(error.exception.status_code,409)
+            run.assert_not_awaited()
+        self.assertNotIn('transcript_status',rec)
+        main._space_available.return_value=True
+        async def removed():
+            media.unlink()
+            return {'configured':True,'busy':False}
+        with patch.object(main,'transcription_status',side_effect=removed),patch.object(main,'_run_transcription',AsyncMock()) as run:
+            with self.assertRaises(main.HTTPException) as error:
+                await main.start_transcription('r',main.TranscriptionRequest())
+            self.assertEqual(error.exception.status_code,409)
+            run.assert_not_awaited()
+        self.assertNotIn('transcript_status',rec)
+
+    async def test_queued_clip_rechecks_space_before_spawning(self):
+        media=self.root/'fixture.mp4';media.write_bytes(b'fixture')
+        self.records['r']={'id':'r','status':'completed','filepath':str(media),'duration_seconds':10}
+        semaphore=asyncio.Semaphore(0)
+        with patch.object(main,'_proc_semaphore',semaphore),patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn:
+            task=asyncio.create_task(main.cut_recording('r',main.CutRecordingRequest(start_time=1,end_time=2)))
+            await asyncio.sleep(0)
+            self.assertIn('r',main._clip_busy)
+            await self.control(True)
+            self.assertFalse(main._maintenance_status()['ready'])
+            main._space_available.return_value=False
+            semaphore.release()
+            with self.assertRaises(main.HTTPException) as error: await task
+            self.assertEqual(error.exception.status_code,507)
+            spawn.assert_not_awaited()
+        self.assertEqual(media.read_bytes(),b'fixture')
+        self.assertFalse(main._clip_busy)
+        self.assertTrue(main._maintenance_status()['ready'])
