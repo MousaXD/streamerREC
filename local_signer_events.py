@@ -1,0 +1,118 @@
+"""Client of the isolated, authenticated local engagement broker.
+
+The broker receives public TikTok guest events. StreamRec receives only
+validated counts and ephemeral deduplication IDs, never session cookies.
+"""
+import asyncio
+import json
+import re
+import time
+from pathlib import Path
+
+from engagement import MAX_COUNT, METRICS
+from euler_events import Accumulator, read_key as read_private_key, _number, MAX_FRAME
+
+KEY_FILE = Path('/backup-control/local-signer.key')
+ENDPOINT = 'http://local-signer:18081/v1/engagement'
+FIELDS = {'room_id','msg_id','timestamp','metric','count','group_id'}
+
+
+def read_key(path=KEY_FILE):
+    key=read_private_key(path)
+    return key if key and re.fullmatch(r'[0-9a-f]{64}',key) else None
+
+
+class SignerAccumulator(Accumulator):
+    def frame(self,raw,now):
+        rows=json.loads(raw)
+        if not isinstance(rows,list) or len(rows)>8192:
+            raise ValueError('Invalid broker batch')
+        for row in rows:
+            if not isinstance(row,dict) or set(row)!=FIELDS:
+                raise ValueError('Invalid broker event')
+            if row['room_id']!=self.room:
+                raise ValueError('Room changed')
+            msg,group,metric,count=row['msg_id'],row['group_id'],row['metric'],row['count']
+            if (not isinstance(msg,str) or not re.fullmatch(r'[1-9][0-9]{0,29}',msg)
+                or metric not in METRICS or type(count) is not int or not 0<count<=MAX_COUNT):
+                raise ValueError('Invalid broker count')
+            if metric=='gifts':
+                if not isinstance(group,str) or not re.fullmatch(r'[1-9][0-9]{0,29}',group):
+                    raise ValueError('Missing gift streak identity')
+            elif group is not None or (metric in ('comments','shares','follows') and count!=1):
+                raise ValueError('Invalid broker event units')
+            stamp=_number(row['timestamp'],10**15)
+            if stamp is None:
+                continue
+            if stamp>=10**12:
+                stamp/=1000
+            self.accept_count(metric,count,msg,stamp,now,group)
+
+
+async def collect(handle,room,media_start,key,current,save,status,seen):
+    """One bounded public-room connection, no direct or external fallback.
+
+    curl handles HTTP framing. The local bearer key is passed on stdin, not
+    argv, environment, logs, or the URL. The endpoint is fixed.
+    """
+    if (not re.fullmatch(r'[A-Za-z0-9_.]{1,64}',handle)
+        or not re.fullmatch(r'[1-9][0-9]{0,29}',str(room))
+        or not re.fullmatch(r'[0-9a-f]{64}',key)):
+        raise ValueError('Invalid local broker configuration')
+    status('connecting')
+    proc=await asyncio.create_subprocess_exec(
+        'curl','-q','--silent','--fail','--no-buffer','--noproxy','*',
+        '--proto','=http','--connect-timeout','5','--speed-time','70',
+        '--speed-limit','1','--header','@-','--header','Content-Type: application/json',
+        '--data-binary',json.dumps({'uniqueId':handle,'roomId':str(room)}),
+        '--',ENDPOINT,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,limit=MAX_FRAME+1)
+    try:
+        proc.stdin.write(('Authorization: Bearer '+key+'\n').encode('ascii'))
+        await proc.stdin.drain()
+        proc.stdin.close()
+        status('waiting_for_room_events')
+        acc=None
+        last_frame=time.monotonic()
+        while current() is not None:
+            try:
+                raw=await asyncio.wait_for(proc.stdout.readline(),timeout=5)
+            except asyncio.TimeoutError:
+                if time.monotonic()-last_frame>75:
+                    raise RuntimeError('Local broker timed out')
+            else:
+                if not raw:
+                    if await proc.wait()!=0:
+                        raise RuntimeError('Local broker connection refused or unavailable')
+                    return
+                if len(raw)>MAX_FRAME:
+                    raise ValueError('Broker batch exceeds limit')
+                now=time.time()
+                last_frame=time.monotonic()
+                if acc is None:
+                    # Do not treat connection setup or the initial partial window
+                    # as measured time.
+                    acc=SignerAccumulator(room,media_start,now,seen)
+                acc.frame(raw,now)
+                if acc.verified:
+                    status('receiving')
+            state=current()
+            if state is None:
+                return
+            if acc:
+                elapsed,previous=state
+                rows=acc.drain(elapsed,previous)
+                if rows:
+                    save(rows)
+                acc.prune(time.time())
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(),timeout=3)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()

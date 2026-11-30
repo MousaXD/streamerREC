@@ -1,0 +1,60 @@
+# Separate compose project; does not recreate or stop recording services.
+services:
+  local-signer:
+    image: streamerrec-streamrec:latest
+    pull_policy: never
+    container_name: streamrec-local-signer
+    init: true
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "999:999"
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - ./.local-signer:/signer:ro
+    environment:
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+      TTL_SESSION_FILE: /tmp/no-session
+      HTTP_PROXY: http://egress:3128
+      HTTPS_PROXY: http://egress:3128
+      http_proxy: http://egress:3128
+      https_proxy: http://egress:3128
+      NO_PROXY: localhost,127.0.0.1,::1
+      no_proxy: localhost,127.0.0.1,::1
+      MAX_CONCURRENT_SIGNS: "1"
+      MAX_CONCURRENT_DISCOVERY: "2"
+      MAX_CONCURRENT_REQUESTS: "4"
+      MAX_ACTIVE_RELAYS: "1"
+      MAX_RELAYS_PER_CUSTOMER: "1"
+      CONNECT_REQUESTS_PER_MINUTE: "4"
+      UNIQUE_CREATORS_PER_MINUTE: "2"
+      ROOM_CACHE_CAPACITY: "32"
+      REQUEST_TIMEOUT_MS: "10000"
+      TTL_EVENT_PROXY: egress:3128
+      RUST_LOG: warn
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        unset TTL_SESSION_COOKIE
+        export API_KEYS="$$(cat /signer/broker.key)=streamrec-local"
+        exec /signer/ttl-live-api --bundle /signer/webmssdk.js --bind 0.0.0.0:18081
+    dns: [127.0.0.1]
+    networks:
+      isolated:
+        aliases: [local-signer]
+    healthcheck:
+      test: [CMD, curl, -fsS, --noproxy, "*", --max-time, "3", http://127.0.0.1:18081/readyz]
+      interval: 15s
+      timeout: 5s
+      retries: 2
+      start_period: 20s
+networks:
+  isolated:
+    external: true
+    name: streamerrec_isolated

@@ -58,7 +58,7 @@ def recover_record(payload, root):
     if 'engagement_windows' in raw:
         record['engagement_windows']=validate_windows(raw['engagement_windows'],duration=media_duration(record.get('duration_seconds')))
         source=raw.get('engagement_source','trusted_local_collector')
-        if source not in ('trusted_local_collector','euler_stream'):raise ValueError('Invalid engagement source')
+        if source not in ('trusted_local_collector','euler_stream','local_signer'):raise ValueError('Invalid engagement source')
         if 'engagement_source' in raw:record['engagement_source']=source
     if 'transcript' in raw:
         if raw.get('transcript_source') not in ('imported','local_whisper'):raise ValueError('Invalid transcript source')

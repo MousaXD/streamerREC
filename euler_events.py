@@ -122,24 +122,32 @@ class Accumulator:
                     metric,count='shares',_number(payload.get('shareCount'))
             if metric is None or count is None:
                 continue
-            ids=[('msg',msg)]
-            if group:
-                ids.append(('gift',group))
-            if any(i in self.seen for i in ids):
-                continue
-            if len(self.seen)>=MAX_SEEN:
-                # Stop rather than forgetting recent deduplication state.
-                raise ValueError('Event deduplication capacity reached')
-            for i in ids:
-                self.seen[i]=now
-            start=int((stamp-self.media_start)//WINDOW)*WINDOW
-            if start<self.committed_end or self.media_start+start<self.connected_at:
-                continue  # partial connection interval not measured
-            row=self.buckets.setdefault(start,{m:None for m in METRICS})
-            total=(row[metric] or 0)+count
-            if total>MAX_COUNT:
-                raise ValueError('Invalid event volume')
-            row[metric]=total
+            self.accept_count(metric,count,msg,stamp,now,group)
+
+    def accept_count(self,metric,count,msg,stamp,now,group=None):
+        """Shared count accumulator; caller validates the event schema and room."""
+        if metric not in METRICS or type(count) is not int or not 0<count<=MAX_COUNT:
+            return
+        if stamp<self.connected_at-1 or stamp<now-30 or stamp>now+2 or stamp<self.media_start:
+            return
+        self.verified=True
+        ids=[('msg',msg)]
+        if group:
+            ids.append(('gift',group))
+        if any(i in self.seen for i in ids):
+            return
+        if len(self.seen)+len(ids)>MAX_SEEN:
+            raise ValueError('Event deduplication capacity reached')
+        for i in ids:
+            self.seen[i]=now
+        start=int((stamp-self.media_start)//WINDOW)*WINDOW
+        if start<self.committed_end or self.media_start+start<self.connected_at:
+            return
+        row=self.buckets.setdefault(start,{m:None for m in METRICS})
+        total=(row[metric] or 0)+count
+        if total>MAX_COUNT:
+            raise ValueError('Invalid event volume')
+        row[metric]=total
 
     def drain(self, elapsed, previous_end):
         rows=[]

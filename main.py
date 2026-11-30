@@ -11,6 +11,7 @@ from highlight_suggestions import suggestions as suggest_highlights
 from transcript_tools import MAX_TRANSCRIPT_BYTES, parse_subtitles, validate_cues, render_vtt
 from engagement import MAX_WINDOWS as MAX_ENGAGEMENT_WINDOWS, validate_windows, summarize as summarize_engagement, clip_windows
 import euler_events
+import local_signer_events
 from collections import OrderedDict
 import logging
 import os
@@ -109,6 +110,7 @@ async def lifespan(app: FastAPI):
     task = asyncio.create_task(_supervised_monitor())
     viewer_task = asyncio.create_task(_viewer_monitor())
     euler_task = asyncio.create_task(_euler_monitor())
+    signer_task = asyncio.create_task(_local_signer_monitor())
     duration_task = asyncio.create_task(_library_duration_worker())
     backup_monitor_task = asyncio.create_task(_backup_monitor())
     yield
@@ -122,8 +124,9 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(backup_monitor_task, return_exceptions=True)
     viewer_task.cancel()
     euler_task.cancel()
+    signer_task.cancel()
     duration_task.cancel()
-    await asyncio.gather(viewer_task, euler_task, duration_task, return_exceptions=True)
+    await asyncio.gather(viewer_task, euler_task, signer_task, duration_task, return_exceptions=True)
     task.cancel()
     try:
         await asyncio.wait_for(task, timeout=5)
@@ -417,6 +420,7 @@ settings: dict = {
     "minimum_free_gib": int(os.environ.get("STREAMREC_MIN_FREE_GIB", "0")),
     "engagement_input": False,
     "euler_enabled": False,
+    "signer_enabled": bool(local_signer_events.read_key()) if HARDENED else False,
 }
 
 # ── Cross-platform process helpers ────────────────────────────────────────────
@@ -2309,6 +2313,7 @@ class UpdateSettingsRequest(BaseModel):
     minimum_free_gib: Optional[int] = None
     engagement_input: Optional[bool] = None
     euler_enabled: Optional[bool] = None
+    signer_enabled: Optional[bool] = None
 
 class ReorderRequest(BaseModel):
     order: list[str]
@@ -3534,7 +3539,7 @@ _euler_states = {}
 
 
 def _euler_target(rec):
-    if not settings.get("euler_enabled") or rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
+    if settings.get("signer_enabled") or not settings.get("euler_enabled") or rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
         return False
     if platform_key(rec.get("url") or "")!="tiktok" or not rec.get("last_media_at") or not 0<=time.time()-rec["last_media_at"]<=60:
         return False
@@ -3615,6 +3620,98 @@ async def _euler_monitor():
         await asyncio.gather(*tasks.values(),return_exceptions=True)
 
 
+_signer_states = {}
+
+
+def _signer_target(rec):
+    if not HARDENED or not settings.get("signer_enabled") or rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
+        return False
+    if platform_key(rec.get("url") or "")!="tiktok" or not rec.get("last_media_at") or not 0<=time.time()-rec["last_media_at"]<=60:
+        return False
+    if rec.get("engagement_windows") and rec.get("engagement_source")!="local_signer":
+        return False
+    return any(c.get("recording_id")==rec.get("id") and c.get("url")==rec.get("url") for c in channels.values())
+
+
+async def _signer_one(rec,key,seen):
+    rid,room,started=rec["id"],rec["viewer_room_id"],rec["media_started_at"]
+    handle=euler_events.re.fullmatch(r"/@([A-Za-z0-9_.]{1,64})(?:/live)?/?",urlparse(rec["url"]).path)
+    if not handle:
+        return
+    def current():
+        if not _signer_target(rec) or recordings.get(rid) is not rec or rec.get("viewer_room_id")!=room or rec.get("media_started_at")!=started:
+            return None
+        if local_signer_events.read_key()!=key:
+            return None
+        old=rec.get("engagement_windows",[])
+        if len(old)>=MAX_ENGAGEMENT_WINDOWS:
+            return None
+        return min(time.time(),rec["last_media_at"])-started,old[-1]["end"] if old else 0
+    def save(rows):
+        state=current()
+        if state is None:
+            return
+        old=rec.get("engagement_windows",[])
+        rows=validate_windows(rows,duration=state[0],expected_room=room)
+        if len(old)+len(rows)>MAX_ENGAGEMENT_WINDOWS or (old and rows[0]["start"]<old[-1]["end"]):
+            raise RuntimeError("Engagement interval limit reached")
+        rec["engagement_windows"]=old+rows
+        rec["engagement_source"]="local_signer"
+        if not _save_state_sync(durable=True):
+            raise RuntimeError("Engagement persistence failed")
+    def status(value):
+        _signer_states[rid]=value
+    try:
+        await local_signer_events.collect(handle.group(1),room,started,key,current,save,status,seen)
+        status("disconnected")
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        status("unavailable")
+        logger.warning("Local signer engagement connection unavailable")
+
+
+async def _local_signer_monitor():
+    # One concurrent guest connection. A completed/failed attempt is not
+    # automatically repeated for the same recording; explicit toggle or a new
+    # recording permits another attempt. Never rotate guest identities.
+    tasks={}
+    attempted=set()
+    seen={}
+    try:
+        while True:
+            key=local_signer_events.read_key() if HARDENED and settings.get("signer_enabled") else None
+            for rid,task in list(tasks.items()):
+                if task.done():
+                    await asyncio.gather(task,return_exceptions=True)
+                    tasks.pop(rid,None)
+                elif not key or not _signer_target(recordings.get(rid,{})):
+                    task.cancel()
+            active={rid for rid,r in recordings.items() if r.get("status")=="recording"}
+            for rid in set(attempted)|set(seen)|set(_signer_states):
+                if rid not in active and rid not in tasks:
+                    attempted.discard(rid);seen.pop(rid,None);_signer_states.pop(rid,None)
+            if not settings.get("signer_enabled") and not tasks:
+                attempted.clear()
+                _signer_states.clear()
+            if key and not tasks:
+                for rid,rec in list(recordings.items()):
+                    if rid not in attempted and _signer_target(rec):
+                        attempted.add(rid)
+                        tasks[rid]=asyncio.create_task(_signer_one(rec,key,seen.setdefault(rid,{})))
+                        break
+            await asyncio.sleep(5)
+    finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(),return_exceptions=True)
+
+
+@app.get("/api/engagement/signer/status")
+async def signer_status():
+    return {"configured":bool(local_signer_events.read_key()) if HARDENED else False,"enabled":bool(settings.get("signer_enabled")),"states":dict(_signer_states)}
+
+
 @app.get("/api/engagement/euler/status")
 async def euler_status():
     return {"configured":bool(euler_events.read_key()),"enabled":bool(settings.get("euler_enabled")),"states":dict(_euler_states)}
@@ -3645,8 +3742,8 @@ async def ingest_engagement(rec_id: str, req: EngagementInput):
         raise HTTPException(409,"Recording must be active with a verified room identity")
     if not any(c.get("recording_id")==rec_id and c.get("url")==rec.get("url") for c in channels.values()):
         raise HTTPException(409,"Recording is no longer assigned to that creator")
-    if rec.get("engagement_source")=="euler_stream" or (settings.get("euler_enabled") and euler_events.read_key()):
-        raise HTTPException(409,"Euler collection is enabled; use only one event source")
+    if rec.get("engagement_source") in ("euler_stream","local_signer") or (settings.get("euler_enabled") and euler_events.read_key()) or settings.get("signer_enabled"):
+        raise HTTPException(409,"Automatic engagement collection is enabled; use only one event source")
     now=time.time()
     last_media=rec.get("last_media_at")
     if not last_media or not 0<=now-last_media<=60:
@@ -3704,7 +3801,7 @@ async def recording_viewers(rec_id: str):
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
-            "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id)} if platform_key(rec.get("url") or "")=="tiktok" else None,
+            "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id), "signer_enabled":bool(settings.get("signer_enabled")), "signer_configured":bool(local_signer_events.read_key()) if HARDENED else False, "signer_status":_signer_states.get(rec_id)} if platform_key(rec.get("url") or "")=="tiktok" else None,
             "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,
             "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec)),
             "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),
