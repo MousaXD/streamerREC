@@ -189,6 +189,20 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
                 await main._backup_one(self.rec,'gdrive:fixture','restore')
         self.assertEqual([c.args[0] for c in call.await_args_list],['restore'])
 
+    async def test_capture_review_index_survives_retention_and_explicit_delete(self):
+        self.rec['capture_recovery_review']={'legacy_path':str(self.media)}
+        self.channel['max_streams']=1
+        main.recordings['newer']={'id':'newer','channel_id':'c1','status':'completed','created_at':200}
+        main.settings.update(backup_destination='',retention_days=1)
+        with patch.object(main,'_save_state'):
+            main._prune_channel_recordings('c1')
+            await main._run_retention_cleanup()
+            with self.assertRaises(main.HTTPException) as exc:
+                await main.delete_recording('r1')
+        self.assertEqual(exc.exception.status_code,409)
+        self.assertIn('r1',main.recordings)
+        self.assertTrue(self.media.exists())
+
     async def test_restore_rejects_symlink_stage_and_destination(self):
         stage=self.root/'stage.media';stage.symlink_to(self.media)
         with self.assertRaises(RuntimeError):main._restore_backup_file(stage,self.root/'new.mp4',self.ref)

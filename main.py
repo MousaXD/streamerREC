@@ -2427,7 +2427,7 @@ def _prune_channel_recordings(ch_id: str):
     kept = 0
     changed = False
     for rid, r in ch_recs:
-        if r.get("is_favorite") or r.get("backup") or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
+        if r.get("is_favorite") or r.get("backup") or "capture_recovery_review" in r or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
             continue  # Backup-managed media and metadata require explicit removal.
         kept += 1
         if kept > max_s:
@@ -2451,7 +2451,7 @@ async def _run_retention_cleanup():
     for rec_id, rec in list(recordings.items()):
         if rec.get("status") not in ("completed", "error"):
             continue
-        if rec.get("is_favorite") or rec.get("backup") or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
+        if rec.get("is_favorite") or rec.get("backup") or "capture_recovery_review" in rec or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
             continue  # Never prune backup-managed metadata or unsynced media.
         if rec.get("created_at", time.time()) > cutoff:
             continue
@@ -4316,6 +4316,8 @@ async def delete_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    if "capture_recovery_review" in rec:
+        raise HTTPException(409, "Capture requires manual review; the recording index is protected")
     if rec_id in _backup_busy or rec.get("backup") or settings.get("backup_destination"):
         raise HTTPException(409, "Use verified local removal in Backup; the recording index is protected")
     if rec.get("status") in ("starting", "recording") or _recording_finalizing(rec_id, rec):
