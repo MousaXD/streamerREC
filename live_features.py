@@ -72,6 +72,44 @@ def add_viewer_sample(rec: dict, count, observed_at: float, *, source: str | Non
     return True
 
 
+def add_like_sample(rec: dict, total, observed_at, room_id: str) -> bool:
+    """Store actual room totals independently of concurrent viewer availability."""
+    total = viewer_count(total)
+    start = rec.get('media_started_at')
+    if (total is None or not room_id or not start or not isinstance(observed_at, (int, float))
+            or not math.isfinite(observed_at) or observed_at < start):
+        return False
+    seconds = round(observed_at - start, 3)
+    samples = rec.setdefault('like_samples', [])
+    if len(samples) >= MAX_SAMPLES * 2 or (samples and seconds <= samples[-1]['seconds']):
+        return False
+    samples.append({'seconds': seconds, 'total': total, 'room_id': room_id})
+    return True
+
+
+def like_analytics(samples: list, interval: float) -> dict:
+    """Rates are interval averages, not individual event timestamps.
+
+    The first total is a baseline, a reset starts a new baseline, and long
+    missing intervals are not attributed to a particular moment.
+    """
+    windows = []
+    for a, b in zip(samples, samples[1:]):
+        elapsed = b['seconds'] - a['seconds']
+        delta = b['total'] - a['total']
+        if a['room_id'] != b['room_id'] or not 0 < elapsed <= interval * 2 or delta < 0:
+            continue
+        windows.append({'start': a['seconds'], 'end': b['seconds'], 'likes': delta,
+                        'per_second': delta / elapsed, 'per_minute': delta * 60 / elapsed})
+    covered = sum(w['end'] - w['start'] for w in windows)
+    likes = sum(w['likes'] for w in windows)
+    peak = max(windows, key=lambda w: w['per_minute'], default=None)
+    return {'observations': len(samples), 'windows': windows, 'covered_seconds': covered,
+            'observed_likes': likes if windows else None,
+            'average_per_minute': likes * 60 / covered if covered else None,
+            'peak': peak, 'latest_total': samples[-1]['total'] if samples else None}
+
+
 def viewer_summary(samples: list) -> dict:
     if not samples:
         return {'samples': 0, 'peak_viewers': None, 'peak_seconds': None, 'average_viewers': None, 'top_moments': []}

@@ -33,7 +33,8 @@ from network_policy import approved_url
 from recording_library import build_library, probe_duration, media_duration, MEDIA_SUFFIXES, FINISHED
 from tiktok_viewers import probe_tiktok_viewers
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
-    viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status)
+    viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status,
+    add_like_sample, like_analytics)
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
@@ -1078,7 +1079,9 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
         return {"is_live": live, "viewer_count": count,
                 "observed_at": time.time(), "live_check_status": status, "live_check_message": message,
                 "capture_engine": "yt-dlp" if live else None, "viewer_source": "yt-dlp",
-                "room_id": str(data.get("id") or "") if live and platform_key(url) == "tiktok" else ""}
+                "room_id": str(data.get("id") or "") if live and platform_key(url) == "tiktok" else "",
+                "like_total": direct.get("like_total") if direct and live and direct.get("room_id") == str(data.get("id") or "") else None,
+                "like_observed_at": direct.get("like_observed_at") if direct else None}
 
 
 def _remember_capture_engine(ch: dict, info: dict):
@@ -1170,6 +1173,9 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
     if rec.get("viewer_room_id") and room != rec["viewer_room_id"]:
         record_miss("room_changed" if room else "room_unverified", observed_at)
         return
+    if info.get("is_live") and platform_key(url) == "tiktok" and room:
+        if add_like_sample(rec, info.get("like_total"), info.get("like_observed_at"), room):
+            rec["viewer_room_id"] = room
     if count is None:
         reason = "count_unavailable" if info.get("is_live") else (
             "offline" if info.get("live_check_status") == "offline" else "provider_unverified")
@@ -2605,6 +2611,7 @@ def _public_recording(rec: dict) -> dict:
     for key in ("log", "pid", "_viewer_probe_at", "duration_checked"):
         r.pop(key, None)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
+    r.pop("like_samples", None)
     r["duration_seconds"] = media_duration(rec.get("duration_seconds"))
     if ch_id := rec.get("channel_id"):
         ch = channels.get(ch_id, {})
@@ -2664,6 +2671,7 @@ async def recording_viewers(rec_id: str):
             "elapsed_seconds": elapsed, "media_duration_seconds": duration,
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
+            "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
             "filename": rec.get("filename"), "playable": playable}
 
 
@@ -2939,6 +2947,7 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
             "stopping": False,
             "auto": False,
             "viewer_samples": clip_samples(rec.get("viewer_samples", []), req.start_time, req.end_time),
+            "like_samples": clip_samples(rec.get("like_samples", []), req.start_time, req.end_time),
             "viewer_target_interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
             "clip_duration_seconds": duration,
             "is_clip": True,

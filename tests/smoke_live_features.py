@@ -42,7 +42,7 @@ url=sys.argv[-1];root=pathlib.Path(os.environ['FIXTURE_ROOT'])
 if 'webcast.tiktok.com/webcast/room/info' in url:
     with (root/'counter').open('a+') as f:
         fcntl.flock(f,fcntl.LOCK_EX);f.seek(0);n=int(f.read() or 0)+1;f.seek(0);f.truncate();f.write(str(n));f.flush()
-    print(json.dumps({'status_code':0,'data':{'id_str':'123456789','status':4 if (root/'ended').exists() else 2,'user_count':n*20,'total_user':999999}}))
+    print(json.dumps({'status_code':0,'data':{'id_str':'123456789','status':4 if (root/'ended').exists() else 2,'user_count':n*20,'like_count':n*40,'total_user':999999}}))
 elif 'www.tiktok.com/@fixture' in url:
     data={'__DEFAULT_SCOPE__':{'webapp.user-detail':{'userInfo':{'user':{'uniqueId':'fixture','roomId':'123456789'}}}}}
     print('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'+json.dumps(data)+'</script>')
@@ -113,6 +113,8 @@ else: sys.exit(1)
         assert d['summary']['samples']>=2,d
         assert all(p.get('source')=='tiktok-room-info' for p in d['samples']),d
         assert d['viewer_attempts']>=d['summary']['samples']
+        assert d['likes']['observations']>=2 and d['likes']['observed_likes']>0,d
+        assert d['likes']['peak']['per_minute']>0,d
         assert 0<d['summary']['peak_viewers']<999999,d
         assert d['summary']['peak_seconds']>0 and d['playable']
         media,headers=req('/api/preview/'+rid,206,headers={'Range':'bytes=0-127'},raw=True)
@@ -127,7 +129,8 @@ else: sys.exit(1)
         token=req('/api/account/login',method='POST',body={'username':'fixture','password':password},auth=False)['token']
         restored=req('/api/recordings/'+rid+'/viewers'); assert restored['samples']==d['samples']
         assert restored['summary']==d['summary'] and restored['playable']
-        print('Recording and viewer timeline survived restart; session disconnect persisted: PASS',flush=True)
+        assert restored['likes']==d['likes']
+        print('Recording, viewer and like rate timelines survived restart; session disconnect persisted: PASS',flush=True)
     except BaseException:
         stop();log.seek(0);print(log.read()[-5000:],file=sys.stderr);raise
     finally:

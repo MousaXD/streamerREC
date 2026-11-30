@@ -107,10 +107,11 @@ def room_id_from_page(body: bytes, handle: str) -> str | None:
     return None
 
 
-def _result(status: str, *, room_id=None, count=None, field=None, live=False, check='unknown') -> dict:
+def _result(status: str, *, room_id=None, count=None, field=None, likes=None, live=False, check='unknown') -> dict:
     return {'is_live': live, 'viewer_count': count, 'observed_at': time.time(),
             'live_check_status': check, 'viewer_status': status,
-            'viewer_source': _SOURCE, 'viewer_field': field, 'room_id': room_id}
+            'viewer_source': _SOURCE, 'viewer_field': field, 'room_id': room_id,
+            'like_total': likes, 'like_observed_at': time.time() if likes is not None else None}
 
 
 def parse_room_viewers(payload, room_id: str) -> dict:
@@ -133,12 +134,14 @@ def parse_room_viewers(payload, room_id: str) -> dict:
         return _result('offline', room_id=room_id, check='offline')
     if status not in (2, '2'):
         return _result('error', room_id=room_id)
+    # Room-level cumulative likes, never profile likes or individual gift values.
+    likes = viewer_count(data.get('like_count'))
     for field, raw in (('user_count', data.get('user_count')),
                        ('liveRoomStats.userCount', _at(data, 'liveRoomStats', 'userCount'))):
         count = viewer_count(raw)
         if count is not None:
-            return _result('ok', room_id=room_id, count=count, field=field, live=True, check='live')
-    return _result('missing', room_id=room_id, live=True, check='live')
+            return _result('ok', room_id=room_id, count=count, field=field, likes=likes, live=True, check='live')
+    return _result('missing', room_id=room_id, likes=likes, live=True, check='live')
 
 
 async def _get(url: str, proxy: str, cookie_path: str, referer: str) -> bytes:
