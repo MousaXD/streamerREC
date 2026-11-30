@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import stat
+import sys
 from pathlib import Path
 
 
@@ -30,7 +32,6 @@ def validate_media_metadata(value: dict) -> dict:
             limit = MAX_DURATION if key == 'duration_seconds' else 1000
             if type(item) not in (int, float) or not 0 < item < limit:
                 raise ValueError('Invalid media metadata number')
-            item = float(item)
         elif key == 'container':
             if not isinstance(item, str) or len(item) > 128 or not all(
                 _SLUG.fullmatch(token) for token in item.split(',')
@@ -107,22 +108,37 @@ def _parse_probe(payload):
 async def probe_media(path: Path) -> dict | None:
     """Probe a stable, regular local file; limit protocols, demuxers, time and output."""
     proc = None
+    fd = None
+    def signature(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     try:
         path = Path(path)
         before = path.lstat()
         if not stat.S_ISREG(before.st_mode) or not before.st_size:
             return None
         local = path.resolve(strict=True)
-        if local.lstat() != before:
+        if signature(local.lstat()) != signature(before):
             return None
+        # On Linux, give FFprobe only the already-opened regular file. This
+        # prevents it from reopening a replaced path or following a new link.
+        # Other hosts still use a resolved path and pre/post identity checks.
+        input_path = str(local)
+        subprocess_options = {}
+        if sys.platform.startswith('linux') and Path('/proc/self/fd').is_dir():
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or signature(opened) != signature(before):
+                return None
+            input_path = f'/proc/self/fd/{fd}'
+            subprocess_options['pass_fds'] = (fd,)
         proc = await asyncio.create_subprocess_exec(
             'ffprobe', '-hide_banner', '-v', 'error',
             '-protocol_whitelist', 'file',
             '-format_whitelist', 'mov,matroska,webm,mpegts,flv,mp3,aac,ogg,wav',
             '-show_entries', 'format=format_name,duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate:stream_disposition=attached_pic',
-            '-of', 'json', '-i', str(local),
+            '-of', 'json', '-i', input_path,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, **subprocess_options,
         )
 
         async def read_output():
@@ -142,9 +158,9 @@ async def probe_media(path: Path) -> dict | None:
             return None
         after = path.lstat()
         # atime can change during a probe. File identity/content indicators may not.
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
-        ) or not stat.S_ISREG(after.st_mode):
+        if signature(before) != signature(after) or not stat.S_ISREG(after.st_mode):
+            return None
+        if fd is not None and signature(os.fstat(fd)) != signature(before):
             return None
         return _parse_probe(json.loads(data))
     except (OSError, RuntimeError, ValueError, TypeError, OverflowError, asyncio.TimeoutError):
@@ -161,3 +177,5 @@ async def probe_media(path: Path) -> dict | None:
                 await asyncio.wait_for(proc.communicate(), timeout=3)
             except (OSError, ProcessLookupError, asyncio.TimeoutError):
                 pass
+        if fd is not None:
+            os.close(fd)
