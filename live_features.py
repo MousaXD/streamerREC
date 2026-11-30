@@ -72,7 +72,7 @@ def add_viewer_sample(rec: dict, count, observed_at: float, *, source: str | Non
     return True
 
 
-def add_like_sample(rec: dict, total, observed_at, room_id: str) -> bool:
+def add_like_sample(rec: dict, total, observed_at, room_id: str, *, field: str = 'like_count') -> bool:
     """Store actual room totals independently of concurrent viewer availability."""
     total = viewer_count(total)
     start = rec.get('media_started_at')
@@ -83,21 +83,22 @@ def add_like_sample(rec: dict, total, observed_at, room_id: str) -> bool:
     samples = rec.setdefault('like_samples', [])
     if len(samples) >= MAX_SAMPLES * 2 or (samples and seconds <= samples[-1]['seconds']):
         return False
-    samples.append({'seconds': seconds, 'total': total, 'room_id': room_id})
+    samples.append({'seconds': seconds, 'total': total, 'room_id': room_id, 'field': field})
     return True
 
 
 def like_analytics(samples: list, interval: float) -> dict:
     """Rates are interval averages, not individual event timestamps.
 
-    The first total is a baseline, a reset starts a new baseline, and long
+    The first total is a baseline; resets and source changes start new baselines. Long
     missing intervals are not attributed to a particular moment.
     """
     windows = []
     for a, b in zip(samples, samples[1:]):
         elapsed = b['seconds'] - a['seconds']
         delta = b['total'] - a['total']
-        if a['room_id'] != b['room_id'] or not 0 < elapsed <= interval * 2 or delta < 0:
+        if (a['room_id'] != b['room_id'] or a.get('field', 'like_count') != b.get('field', 'like_count')
+                or not 0 < elapsed <= interval * 2 or delta < 0):
             continue
         windows.append({'start': a['seconds'], 'end': b['seconds'], 'likes': delta,
                         'per_second': delta / elapsed, 'per_minute': delta * 60 / elapsed})

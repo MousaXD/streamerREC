@@ -429,7 +429,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
       <div class="stats-grid"><div class="stat-box"><b id="likesPeak">—</b><span id="likesPeakLabel">Peak likes/min</span></div><div class="stat-box"><b id="likesAverage">—</b><span id="likesAverageLabel">Average likes/min</span></div><div class="stat-box"><b id="likesObserved">—</b><span>Likes in measured intervals</span></div></div>
       <div class="chart-wrap"><div id="likesChart" class="viewer-empty"></div><div id="likesCoverage" class="chart-note"></div><div id="likesSelected" class="chart-note" aria-live="polite"></div></div>
       <div id="likesMoments" class="peak-list"></div>
-      <p class="chart-note">Rates are averages between actual cumulative room-like readings, not exact second-by-second events. The first reading is a baseline; long gaps and counter resets are excluded. Click a rate interval to seek to its start.</p>
+      <p class="chart-note">Rates are averages between actual cumulative room-like readings, not exact second-by-second events. The first reading is a baseline; long gaps, counter resets and counter-source changes are excluded. Click a rate interval to seek to its start.</p>
     </section>
     <div class="player-actions"><a class="btn btn-ghost" id="playerDownload" href="#" hidden>Download original</a><button class="btn btn-acc" id="jumpPeak" onclick="jumpToPeak()" disabled>Jump to peak</button></div>
   </div>

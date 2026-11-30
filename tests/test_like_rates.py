@@ -64,3 +64,24 @@ class LikeSamplerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec['viewer_samples'],[])
         self.assertEqual(response['likes']['peak']['per_minute'],560)
         self.assertNotIn('like_samples',main._public_recording(rec))
+
+
+class LikeCounterCompatibilityTests(unittest.TestCase):
+    def test_nested_count_is_room_scoped_and_primary_has_precedence(self):
+        def parse(**data):
+            return parse_room_viewers({'data':{'status':2,'id_str':'123',**data}},'123')
+        nested=parse(stats={'id_str':'123','like_count':'240','gift_uv_count':99})
+        self.assertEqual((nested['like_total'],nested['like_field']),(240,'stats.like_count'))
+        self.assertEqual(nested['like_observed_at'],nested['observed_at'])
+        self.assertEqual(parse(like_count=0,stats={'like_count':240})['like_total'],0)
+        self.assertIsNone(parse(stats={'id_str':'456','like_count':240})['like_total'])
+        self.assertIsNone(parse(stats={'gift_uv_count':240,'fan_ticket':999})['like_total'])
+
+    def test_switching_counter_fields_does_not_create_false_spikes(self):
+        rec={'media_started_at':100}
+        for t,n,field in [(0,100,'like_count'),(15,120,'like_count'),(30,8000,'stats.like_count'),(45,8030,'stats.like_count')]:
+            self.assertTrue(add_like_sample(rec,n,100+t,'123',field=field))
+        a=like_analytics(rec['like_samples'],15)
+        self.assertEqual([w['likes'] for w in a['windows']],[20,30])
+        self.assertEqual(a['peak']['per_minute'],120)
+        self.assertEqual(a['observed_likes'],50)

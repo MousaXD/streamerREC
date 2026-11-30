@@ -107,11 +107,13 @@ def room_id_from_page(body: bytes, handle: str) -> str | None:
     return None
 
 
-def _result(status: str, *, room_id=None, count=None, field=None, likes=None, live=False, check='unknown') -> dict:
-    return {'is_live': live, 'viewer_count': count, 'observed_at': time.time(),
+def _result(status: str, *, room_id=None, count=None, field=None, likes=None, like_field=None, live=False, check='unknown') -> dict:
+    observed_at = time.time()
+    return {'is_live': live, 'viewer_count': count, 'observed_at': observed_at,
             'live_check_status': check, 'viewer_status': status,
             'viewer_source': _SOURCE, 'viewer_field': field, 'room_id': room_id,
-            'like_total': likes, 'like_observed_at': time.time() if likes is not None else None}
+            'like_total': likes, 'like_field': like_field,
+            'like_observed_at': observed_at if likes is not None else None}
 
 
 def parse_room_viewers(payload, room_id: str) -> dict:
@@ -136,12 +138,21 @@ def parse_room_viewers(payload, room_id: str) -> dict:
         return _result('error', room_id=room_id)
     # Room-level cumulative likes, never profile likes or individual gift values.
     likes = viewer_count(data.get('like_count'))
+    like_field = 'like_count' if likes is not None else None
+    if likes is None:
+        stats = data.get('stats')
+        # Nested stats may carry an independent room identity. Never accept
+        # a contradictory ID even when the outer room is verified.
+        if isinstance(stats, dict) and all(_room_id(stats[k]) == room_id for k in ('id', 'id_str') if k in stats):
+            likes = viewer_count(stats.get('like_count'))
+            if likes is not None:
+                like_field = 'stats.like_count'
     for field, raw in (('user_count', data.get('user_count')),
                        ('liveRoomStats.userCount', _at(data, 'liveRoomStats', 'userCount'))):
         count = viewer_count(raw)
         if count is not None:
-            return _result('ok', room_id=room_id, count=count, field=field, likes=likes, live=True, check='live')
-    return _result('missing', room_id=room_id, likes=likes, live=True, check='live')
+            return _result('ok', room_id=room_id, count=count, field=field, likes=likes, like_field=like_field, live=True, check='live')
+    return _result('missing', room_id=room_id, likes=likes, like_field=like_field, live=True, check='live')
 
 
 async def _get(url: str, proxy: str, cookie_path: str, referer: str) -> bytes:

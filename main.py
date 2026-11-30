@@ -1081,6 +1081,7 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
                 "capture_engine": "yt-dlp" if live else None, "viewer_source": "yt-dlp",
                 "room_id": str(data.get("id") or "") if live and platform_key(url) == "tiktok" else "",
                 "like_total": direct.get("like_total") if direct and live and direct.get("room_id") == str(data.get("id") or "") else None,
+                "like_field": direct.get("like_field") if direct else None,
                 "like_observed_at": direct.get("like_observed_at") if direct else None}
 
 
@@ -1174,7 +1175,7 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
         record_miss("room_changed" if room else "room_unverified", observed_at)
         return
     if info.get("is_live") and platform_key(url) == "tiktok" and room:
-        if add_like_sample(rec, info.get("like_total"), info.get("like_observed_at"), room):
+        if add_like_sample(rec, info.get("like_total"), info.get("like_observed_at"), room, field=info.get("like_field") or "like_count"):
             rec["viewer_room_id"] = room
     if count is None:
         reason = "count_unavailable" if info.get("is_live") else (
