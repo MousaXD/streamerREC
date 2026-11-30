@@ -362,6 +362,9 @@ def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", qual
         # Exclusive creation also protects against a race after the preflight.
         # Never truncate an existing capture, including a symlink target.
         with output.open("xb", buffering=0) as destination:
+            # The parent accepts this exact marker only after exclusive open.
+            # It never contains the path, URL, cookies or other credentials.
+            print("[BIGO] capture-opened", flush=True)
             while True:
                 chunk = reader.read(256 * 1024)
                 if not chunk:

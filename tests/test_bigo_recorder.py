@@ -3,7 +3,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 
 from bigo import BigoError
 from bigo_recorder import (
@@ -55,11 +55,29 @@ class BigoRecorderTests(unittest.TestCase):
             def open_source(*args):
                 path.write_bytes(b'other recording')
                 return reader
-            with patch('bigo_recorder.Streamlink'),patch('bigo_recorder._open_best_source',side_effect=open_source):
+            with patch('bigo_recorder.Streamlink'),patch('bigo_recorder._open_best_source',side_effect=open_source),redirect_stdout(io.StringIO()) as logs:
                 with self.assertRaises(FileExistsError):record('https://example.invalid/live',path)
+            self.assertNotIn('[BIGO] capture-opened',logs.getvalue())
             self.assertEqual(path.read_bytes(),b'other recording')
             reader.close.assert_called_once()
             reader.read.assert_not_called()
+
+    def test_capture_opened_marker_requires_ownership_and_precedes_first_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'new.ts'
+            reader=Mock()
+            logs=io.StringIO()
+            chunks=iter((b'first media bytes',b''))
+            def read(*args):
+                self.assertTrue(path.is_file())
+                self.assertEqual(logs.getvalue().splitlines(),['[BIGO] capture-opened'])
+                return next(chunks)
+            reader.read.side_effect=read
+            with patch('bigo_recorder.Streamlink'),patch('bigo_recorder._open_best_source',return_value=reader),redirect_stdout(logs):
+                self.assertEqual(record('https://example.invalid/live',path),0)
+            self.assertEqual(path.read_bytes(),b'first media bytes')
+            self.assertEqual(logs.getvalue().count('[BIGO] capture-opened'),1)
+            reader.close.assert_called_once()
 
     def test_cli_does_not_log_signed_urls_in_exception_messages(self):
         with patch('sys.argv',['bigo_recorder','--url','https://example.invalid/live','--output','fixture.ts']),patch('bigo_recorder.record',side_effect=OSError('https://example.invalid/live?token=private-fixture')),redirect_stderr(io.StringIO()) as err:
