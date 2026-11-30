@@ -41,6 +41,9 @@ try {
       playerData.samples=[];playerData.summary={};renderViewerData();
       checks.refusalWithoutSamples=$('viewerChartBox').textContent.includes('before access was refused')&&$('statPeak').textContent==='—'&&$('statSamples').textContent==='0'&&!$('viewerChart');
       delete playerData.viewer_miss_reasons;renderViewerData();checks.ordinaryMissing=$('viewerRefusal').hidden&&!$('viewerRefusal').textContent&&$('viewerChartBox').textContent.includes('No concurrent viewer data collected');
+      playerData.engagement={signer_enabled:true,signer_configured:true,signer_status:'broker_refused',windows:[],summary:{}};renderEngagementData();checks.brokerRefused=$('engagementStatus').textContent.includes('local broker refused')&&$('engagementStatus').textContent.includes('upstream reason unknown');
+      const capture=card({id:'capture',display_name:'Fixture',rec_status:'recording',rec_bytes:100,rec_engine:'bigo',rec_last_media_at:Date.now()/1000-90});checks.captureHealth=capture.includes('BIGO capture')&&capture.includes('No recent growth observed')&&capture.includes('Not checked');
+      const stopping=card({id:'capture',display_name:'Fixture',rec_status:'recording',rec_bytes:100,rec_stopping:true});checks.stopping=stopping.includes('STOPPING')&&stopping.includes('waiting for capture to finish');
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}
