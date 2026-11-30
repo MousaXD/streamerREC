@@ -39,3 +39,31 @@ License (Copyright (c) 2024 Frank van Hoof), was **removed** once the v3 schemas
 the single schema source. `ttl-sign-core` no longer bundles or builds any protobuf schema.
 
 The note is kept because the file is still reachable in this repository's git history.
+
+## Locked registry dependencies in the dedicated StreamRec image
+
+The canonical build runs `scripts/collect_registry_notices.py` with networking
+disabled against the selected `ttl-live-api` locked Cargo normal/build graph.
+The runtime includes the resulting `registry-notices/INDEX.json` and verbatim
+selected package license/notice texts under `/usr/share/doc/ttl-live-api/`.
+The index lists crate/version, declared license, registry checksum, crate
+source link, available upstream commit, notice paths and content SHA-256;
+the exact monorepo source revision is recorded by the release image OCI labels.
+This is a bounded package inventory, not a determination of final linkage or
+all attribution obligations (including embedded source headers, OS packages,
+or corresponding-source obligations). No SDK or provider data is collected.
+
+The locked Linux x86-64 cache inspected on 2026-12-01 contained 183 selected
+registry packages and 304 conventionally named notice files (1,456,191
+bytes before the index). These include AWS-LC's native and Fiat license
+texts, QuickJS's native license and vendored wasi-libc notice, and the
+regex-syntax Unicode license. Eleven explicit crate-root gaps remain:
+nine `protoc-bin-vendored` 3.3.0 packages in the build-only graph publish
+MIT metadata but no standalone license text; `rquickjs-core` and
+`rquickjs-sys` 0.14.0 omit their own root MIT file, while the selected
+`rquickjs` 0.14.0 package contains a project MIT license and all three
+published manifests identify the same upstream commit. The index records
+these gaps without inventing replacement texts. Unknown missing root license
+files fail packaging. Independent review of the known gaps, actual license
+obligations, the modified AGPL schema and the source distribution remains
+required; neither metadata nor this bundled text inventory grants clearance.

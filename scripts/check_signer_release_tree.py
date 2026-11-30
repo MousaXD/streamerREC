@@ -26,7 +26,7 @@ def allowed(path: str, mode: str = '100644', kind: str = 'blob') -> bool:
         return False
     if len(parts) == 2:
         return parts[1] in ROOT_FILES
-    if path == 'signer/scripts/bench/counting_allocator.rs':
+    if path in ('signer/scripts/bench/counting_allocator.rs', 'signer/scripts/collect_registry_notices.py'):
         return True
     if len(parts) < 4 or parts[1] != 'crates':
         return False

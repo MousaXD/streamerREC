@@ -8,6 +8,7 @@
 !scripts/
 !scripts/bench/
 !scripts/bench/counting_allocator.rs
+!scripts/collect_registry_notices.py
 !THIRD_PARTY_NOTICES.md
 !LICENSE
 # Never include local build outputs, raw captures, credentials or provider SDK.

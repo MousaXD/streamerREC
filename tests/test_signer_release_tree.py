@@ -12,11 +12,13 @@ class SignerReleaseTreeTests(unittest.TestCase):
                      'signer/crates/ttl-live-native/examples/live',
                      'signer/crates/ttl-sign-core/src/cookie.rs',
                      'signer/scripts/bench/counting_allocator.rs',
+                     'signer/scripts/collect_registry_notices.py',
                      'signer/crates/ttl-live-proto/LICENSE.upstream'):
             self.assertTrue(policy.allowed(name), name)
         for name in ('signer/fixtures/events/chat.pb', 'signer/android/gradle/wrapper/gradle-wrapper.jar',
                      'signer/crates/x/target/a.rs', 'signer/crates/x/session.json',
-                     'signer/crates/x/fixtures/a.rs', 'signer/crates/x/webmssdk.js'):
+                     'signer/crates/x/fixtures/a.rs', 'signer/crates/x/webmssdk.js',
+                     'signer/scripts/other.py'):
             self.assertFalse(policy.allowed(name), name)
         self.assertFalse(policy.allowed('signer/crates/x/lib.rs', '120000'))
         self.assertFalse(policy.allowed('signer/crates/x/lib.rs', '160000', 'commit'))

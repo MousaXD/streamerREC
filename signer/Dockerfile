@@ -4,7 +4,7 @@
 FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake pkg-config clang libclang-dev \
+        build-essential cmake pkg-config clang libclang-dev python3 \
     && apt-get clean
 
 # The official Rust image may use the minimal rustup profile. Provision the
@@ -15,11 +15,13 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY scripts/bench/counting_allocator.rs ./scripts/bench/counting_allocator.rs
+COPY scripts/collect_registry_notices.py ./scripts/collect_registry_notices.py
 COPY THIRD_PARTY_NOTICES.md LICENSE ./
 # Registry dependencies are resolved against the committed lockfile; the
 # subsequent compilation cannot access any network, including the provider.
 RUN cargo fetch --locked
 RUN --network=none cargo build --locked --offline --release -p ttl-live-api --bin ttl-live-api
+RUN --network=none python3 scripts/collect_registry_notices.py --output /src/registry-notices
 
 
 # The runtime carries the broker, trust roots, healthcheck client and notices.
@@ -34,6 +36,7 @@ COPY --from=builder /src/target/release/ttl-live-api /usr/local/bin/ttl-live-api
 COPY --from=builder /src/THIRD_PARTY_NOTICES.md /usr/share/doc/ttl-live-api/THIRD_PARTY_NOTICES.md
 COPY --from=builder /src/LICENSE /usr/share/doc/ttl-live-api/LICENSE.MIT
 COPY --from=builder /src/crates/ttl-live-proto/LICENSE.upstream /usr/share/doc/ttl-live-api/LICENSE.protobuf
+COPY --from=builder /src/registry-notices /usr/share/doc/ttl-live-api/registry-notices
 
 ENV TTL_BUNDLE=/signer/webmssdk.js \
     HOME=/tmp \
