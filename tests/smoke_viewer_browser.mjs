@@ -1,0 +1,37 @@
+// Run with Node 22+ and Chrome; synthetic fixture, no production credentials or media.
+import {mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {pathToFileURL} from 'node:url';
+const dir = mkdtempSync(join(tmpdir(), 'streamrec-viewer-browser-'));
+try {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const test = `<script>
+    try {
+      playerId='fixture';
+      playerData={status:'completed',playable:false,elapsed_seconds:3435,interval_seconds:30,
+        samples:[390,620,883,1596,1757,2146,2400,3278].map((seconds,i)=>({seconds,viewers:[148,166,153,144,145,128,122,152][i]})),
+        summary:{peak_viewers:166,average_viewers:145,samples:8,peak_seconds:620,top_moments:[{seconds:620,viewers:166}]}};
+      $('playerOv').classList.add('open'); $('playerMedia').hidden=false; renderViewerData();
+      const svg=$('viewerChart'),rect=svg.getBoundingClientRect();
+      const x=(Number(svg.dataset.left)+Number(svg.dataset.plotW)*0.5)/svg.viewBox.baseVal.width;
+      svg.dispatchEvent(new MouseEvent('click',{clientX:rect.left+x*rect.width,clientY:rect.top+30}));
+      channelReceivedAt=performance.now();
+      const checks={videoHeight:$('playerMedia').getBoundingClientRect().height>=220,
+        sparse:$('viewerCoverage').textContent.includes('8 of ~115')&&$('viewerCoverage').textContent.includes('Sparse data'),
+        gap:$('viewerSelected').textContent.includes('No nearby viewer observation'),
+        noInterpolation:svg.querySelectorAll('polyline').length===0,
+        peak:$('statPeak').textContent==='166',
+        stale:visibleViewerCount({viewer_age_seconds:61,viewer_count:166})===null,
+        zero:visibleViewerCount({viewer_age_seconds:1,viewer_count:0})===0};
+      document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
+      document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
+    }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}
+  </script>`;
+  const path=join(dir,'fixture.html'); writeFileSync(path,html.replace('</body>',test+'</body>'));
+  const result=spawnSync(process.env.CHROME_BIN||'google-chrome',['--headless','--disable-gpu','--no-sandbox','--disable-background-networking','--no-first-run','--no-default-browser-check','--user-data-dir='+join(dir,'profile'),'--window-size=1069,915','--virtual-time-budget=2000','--dump-dom',pathToFileURL(path).href],{encoding:'utf8',timeout:20000,maxBuffer:8*1024*1024});
+  const checks=result.stdout?.match(/data-viewer-checks="([^"]*)"/)?.[1];
+  if(result.status!==0||!result.stdout?.includes('data-viewer-smoke="PASS"')) throw Error('Browser viewer fixture failed: '+(checks||result.error||result.stderr?.slice(-500)));
+  console.log('Browser viewer layout, sparse coverage, gaps, peak, stale and zero counts: PASS');
+} finally {rmSync(dir,{recursive:true,force:true});}

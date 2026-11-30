@@ -35,6 +35,19 @@ with tempfile.TemporaryDirectory(prefix='streamrec-e2e-') as td:
     engine=bin_dir/'yt-dlp'; engine.write_text(FIXTURE); engine.chmod(0o755)
     # Deliberately unavailable secondary; keep this test on the primary path.
     secondary=bin_dir/'streamlink';secondary.write_text('#!/bin/sh\nexit 1\n');secondary.chmod(0o755)
+    # A synthetic room endpoint exercises the fast viewer path, not a real platform.
+    curl=bin_dir/'curl'; curl.write_text('''#!/usr/local/bin/python
+import fcntl,json,os,pathlib,sys
+url=sys.argv[-1];root=pathlib.Path(os.environ['FIXTURE_ROOT'])
+if 'webcast.tiktok.com/webcast/room/info' in url:
+    with (root/'counter').open('a+') as f:
+        fcntl.flock(f,fcntl.LOCK_EX);f.seek(0);n=int(f.read() or 0)+1;f.seek(0);f.truncate();f.write(str(n));f.flush()
+    print(json.dumps({'status_code':0,'data':{'id_str':'123456789','status':4 if (root/'ended').exists() else 2,'user_count':n*20,'total_user':999999}}))
+elif 'www.tiktok.com/@fixture' in url:
+    data={'__DEFAULT_SCOPE__':{'webapp.user-detail':{'userInfo':{'user':{'uniqueId':'fixture','roomId':'123456789'}}}}}
+    print('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'+json.dumps(data)+'</script>')
+else: sys.exit(1)
+''');curl.chmod(0o755)
     env={**os.environ,'RECORDINGS_DIR':str(record),'FIXTURE_ROOT':str(root),'STREAMREC_HARDENED':'1','STREAMREC_EGRESS_PROXY':'http://fixture.invalid:3128','STATIC_DIR':'/app','PATH':str(bin_dir)+':'+os.environ['PATH']}
     log=(root/'server.log').open('w+')
     command=[sys.executable,'-c','import main,uvicorn;main.SAMPLE_INTERVAL=2;main.get_size_poll_interval=lambda:1;uvicorn.run(main.app,host="127.0.0.1",port=18765,log_level="warning")']
@@ -98,6 +111,8 @@ with tempfile.TemporaryDirectory(prefix='streamrec-e2e-') as td:
             time.sleep(.7)
         else: raise RuntimeError('Recording did not finish')
         assert d['summary']['samples']>=2,d
+        assert all(p.get('source')=='tiktok-room-info' for p in d['samples']),d
+        assert d['viewer_attempts']>=d['summary']['samples']
         assert 0<d['summary']['peak_viewers']<999999,d
         assert d['summary']['peak_seconds']>0 and d['playable']
         media,headers=req('/api/preview/'+rid,206,headers={'Range':'bytes=0-127'},raw=True)

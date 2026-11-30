@@ -1,0 +1,111 @@
+"""Regressions for recording viewer freshness, attribution and scheduling."""
+import asyncio
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import main
+
+URL = 'https://www.tiktok.com/@fixture/live'
+
+
+class ViewerReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.ch = {'url': URL, 'recording_id': 'r', 'viewer_count': 99,
+                   'viewer_checked_at': time.time() - 10, 'created_at': time.time() - 100}
+        self.rec = {'status': 'recording', 'url': URL, 'media_started_at': time.time() - 60,
+                    'last_media_at': time.time(), 'viewer_samples': []}
+        for name, value in [('channels', {'c': self.ch}), ('recordings', {'r': self.rec}),
+                            ('_viewer_slots', asyncio.Semaphore(2)), ('HARDENED', False)]:
+            p = patch.object(main, name, value); p.start(); self.addCleanup(p.stop)
+        p = patch.object(main, '_save_state'); self.save = p.start(); self.addCleanup(p.stop)
+
+    def observation(self, count, **kw):
+        return {'is_live': True, 'viewer_count': count, 'observed_at': time.time(),
+                'room_id': '123', 'viewer_source': 'tiktok-room-info', **kw}
+
+    async def test_missing_and_exception_are_diagnostics_not_zero(self):
+        with patch.object(main, 'probe_live', AsyncMock(side_effect=[self.observation(None), OSError()])):
+            await main._sample_recording_viewers('c', 'r')
+            await main._sample_recording_viewers('c', 'r')
+        self.assertEqual(self.rec['viewer_samples'], [])
+        self.assertIsNone(self.ch['viewer_count'])
+        self.assertEqual(self.rec['viewer_attempts'], 2)
+        self.assertEqual(self.rec['viewer_misses'], 2)
+        self.assertEqual(self.rec['viewer_miss_reasons'], {'count_unavailable': 1, 'provider_error': 1})
+
+    async def test_zero_source_and_room_are_preserved(self):
+        with patch.object(main, 'probe_live', AsyncMock(return_value=self.observation(0))):
+            await main._sample_recording_viewers('c', 'r')
+        self.assertEqual(self.rec['viewer_samples'][0]['viewers'], 0)
+        self.assertEqual(self.rec['viewer_samples'][0]['source'], 'tiktok-room-info')
+        self.assertEqual(self.rec['viewer_room_id'], '123')
+        self.assertTrue(self.ch['is_live'])
+        self.assertEqual(self.ch['viewer_count'], 0)
+
+    async def test_mismatched_room_and_stopped_capture(self):
+        self.rec['viewer_room_id'] = '456'
+        with patch.object(main, 'probe_live', AsyncMock(return_value=self.observation(10))) as probe:
+            await main._sample_recording_viewers('c', 'r')
+            self.rec['stopping'] = True
+            await main._sample_recording_viewers('c', 'r')
+        self.assertEqual(probe.await_count, 1)
+        self.assertEqual(self.rec['viewer_samples'], [])
+        self.assertEqual(self.rec['viewer_miss_reasons'], {'room_changed': 1})
+
+    async def test_stall_does_not_poll_or_attribute_count(self):
+        self.rec['last_media_at'] = time.time() - 90
+        with patch.object(main, 'probe_live', AsyncMock()) as probe:
+            await main._sample_recording_viewers('c', 'r')
+        probe.assert_not_awaited()
+        self.assertEqual(self.rec['viewer_miss_reasons'], {'media_stalled': 1})
+        self.assertIsNone(self.ch['viewer_count'])
+
+    async def test_queue_deadline(self):
+        with patch.object(main, '_viewer_slots', asyncio.Semaphore(0)), patch.object(main, '_VIEWER_QUEUE_TIMEOUT', .01), patch.object(main, 'probe_live', AsyncMock()) as probe:
+            await main._sample_recording_viewers('c', 'r')
+        probe.assert_not_awaited()
+        self.assertEqual(self.rec['viewer_miss_reasons'], {'queue_busy': 1})
+
+    async def test_slow_recording_does_not_block_other_channel(self):
+        slow = asyncio.Event(); fast_twice = asyncio.Event(); counts = {'slow': 0, 'fast': 0}
+        now = time.time()
+        channels = {k: {'url': f'https://www.tiktok.com/@{k}/live', 'recording_id': k} for k in counts}
+        records = {k: {'status': 'recording', 'url': channels[k]['url'], 'media_started_at': now-1,
+                       'last_media_at': now, 'viewer_samples': [], 'viewer_target_interval_seconds': .02} for k in counts}
+        async def probe(url, **kw):
+            key = 'slow' if '@slow/' in url else 'fast'; counts[key] += 1
+            if key == 'slow': await slow.wait()
+            if counts['fast'] >= 2: fast_twice.set()
+            return self.observation(12)
+        with patch.object(main, 'channels', channels), patch.object(main, 'recordings', records), patch.object(main, 'SAMPLE_INTERVAL', .02), patch.object(main, 'probe_live', side_effect=probe):
+            task = asyncio.create_task(main._viewer_monitor())
+            try:
+                await asyncio.wait_for(fast_twice.wait(), 1)
+                self.assertEqual(counts['slow'], 1)
+            finally:
+                task.cancel(); await asyncio.gather(task, return_exceptions=True)
+
+    async def test_finalizing_does_not_offer_unfinished_media(self):
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d) / 'fixture.mp4'; file.write_bytes(b'fixture')
+            self.rec.update(status='completed', filepath=str(file), duration_seconds=42, viewer_attempts=3, viewer_misses=2)
+            result = await main.recording_viewers('r')
+            self.assertEqual(result['status'], 'finalizing'); self.assertFalse(result['playable'])
+            self.ch['recording_id'] = None
+            result = await main.recording_viewers('r')
+            self.assertTrue(result['playable']); self.assertEqual(result['media_duration_seconds'], 42)
+            self.assertEqual(result['viewer_misses'], 2)
+
+    async def test_direct_count_avoids_extractor_process(self):
+        with patch.object(main, 'probe_tiktok_viewers', AsyncMock(return_value=self.observation(25))) as direct, patch.object(main.asyncio, 'create_subprocess_exec', AsyncMock()) as spawn:
+            result = await main.probe_live(URL, viewer_only=True, allow_fallback=False, room_id='123')
+        self.assertEqual(result['viewer_count'], 25)
+        direct.assert_awaited_once(); spawn.assert_not_awaited()
+
+    async def test_stale_count_expires_from_api(self):
+        self.ch.update(id='c', is_live=True, viewer_checked_at=time.time()-61)
+        result = (await main.list_channels())[0]
+        self.assertIsNone(result['viewer_count']); self.assertGreaterEqual(result['viewer_age_seconds'], 60)

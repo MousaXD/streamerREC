@@ -1,0 +1,154 @@
+import asyncio
+import json
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import tiktok_viewers as tv
+
+
+ROOM = '7210809319192726273'
+URL = 'https://www.tiktok.com/@fixture/live'
+
+
+def script(name, data):
+    return f'<script id="{name}" type="application/json">{json.dumps(data)}</script>'.encode()
+
+
+def profile(room_id=ROOM, handle='fixture'):
+    return script('__UNIVERSAL_DATA_FOR_REHYDRATION__', {
+        '__DEFAULT_SCOPE__': {'webapp.user-detail': {'userInfo': {'user': {
+            'uniqueId': handle, 'roomId': room_id}}}}})
+
+
+def room(**fields):
+    return {'status_code': 0, 'data': {'status': 2, 'id_str': ROOM, **fields}}
+
+
+class RoomParsingTests(unittest.TestCase):
+    def test_primary_count_zero_and_nested_fallback(self):
+        for fields, count, field in [
+            ({'user_count': 0, 'view_count': 9999}, 0, 'user_count'),
+            ({'user_count': '123', 'liveRoomStats': {'userCount': 45}}, 123, 'user_count'),
+            ({'liveRoomStats': {'userCount': '24'}}, 24, 'liveRoomStats.userCount'),
+            ({'user_count': False, 'liveRoomStats': {'userCount': 12}}, 12, 'liveRoomStats.userCount'),
+        ]:
+            with self.subTest(fields=fields):
+                out = tv.parse_room_viewers(room(**fields), ROOM)
+                self.assertEqual(out['viewer_count'], count)
+                self.assertEqual(out['viewer_field'], field)
+                self.assertEqual(out['viewer_status'], 'ok')
+                self.assertEqual(out['viewer_source'], 'tiktok-room-info')
+                self.assertEqual(out['room_id'], ROOM)
+                self.assertTrue(out['is_live'])
+
+    def test_missing_or_invalid_count_never_uses_totals_or_guesses(self):
+        for value in (None, True, -1, '1.2K', '1,000', 2.0, {}, [], float('inf')):
+            with self.subTest(value=value):
+                out = tv.parse_room_viewers(room(user_count=value, view_count=987,
+                    total_user_count=321, like_count=1234, popularity=12345), ROOM)
+                self.assertIsNone(out['viewer_count'])
+                self.assertEqual(out['viewer_status'], 'missing')
+                self.assertTrue(out['is_live'])
+
+    def test_wrong_room_error_status_and_ended_room_never_emit_count(self):
+        invalid = [None, {}, {'status_code': 1, 'data': room(user_count=80)['data']},
+                   room(id_str='99', user_count=80), room(id=99, user_count=80),
+                   room(status=True, user_count=80), room(status=2.0, user_count=80),
+                   room(status=4.0, user_count=80), room(status=0, user_count=80)]
+        for payload in invalid:
+            with self.subTest(payload=payload):
+                out = tv.parse_room_viewers(payload, ROOM)
+                self.assertIsNone(out['viewer_count'])
+                self.assertEqual(out['live_check_status'], 'unknown')
+        out = tv.parse_room_viewers(room(status=4, user_count=80), ROOM)
+        self.assertEqual(out['viewer_status'], 'offline')
+        self.assertIsNone(out['viewer_count'])
+        self.assertFalse(out['is_live'])
+
+    def test_discover_only_confirmed_handle_in_pinned_paths(self):
+        self.assertEqual(tv.room_id_from_page(profile(), 'FIXTURE'), ROOM)
+        self.assertIsNone(tv.room_id_from_page(profile(handle='different'), 'fixture'))
+        self.assertIsNone(tv.room_id_from_page(profile(room_id='0'), 'fixture'))
+        self.assertIsNone(tv.room_id_from_page(b'{"roomId":"123"}', 'fixture'))
+        self.assertIsNone(tv.room_id_from_page(script('unrelated', {'roomId': ROOM}), 'fixture'))
+        sigi = script('SIGI_STATE', {'UserModule': {'users': {
+            'a': {'uniqueId': 'other', 'roomId': '123'},
+            'b': {'uniqueId': 'fixture', 'roomId': ROOM}}}})
+        self.assertEqual(tv.room_id_from_page(sigi, 'fixture'), ROOM)
+        sigi = script('sigi-persisted-data', {'LiveRoom': {'liveRoomUserInfo': {'user': {
+            'uniqueId': 'fixture', 'roomId': ROOM}}}})
+        self.assertEqual(tv.room_id_from_page(sigi, 'fixture'), ROOM)
+
+
+class CountProbeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_confirmed_room_skips_discovery_and_passes_proxy_and_cookies(self):
+        with patch.object(tv, '_get', AsyncMock(return_value=json.dumps(room(user_count=42)).encode())) as get:
+            out = await tv.probe_tiktok_viewers(URL, 'http://proxy:3128', '/tmp/snapshot.txt', room_id=ROOM)
+        self.assertEqual(out['viewer_count'], 42)
+        get.assert_awaited_once_with(tv._ROOM_INFO + '?aid=1988&room_id=' + ROOM,
+                                    'http://proxy:3128', '/tmp/snapshot.txt', URL)
+
+    async def test_discovery_fallback_and_no_guess_for_missing_room(self):
+        with patch.object(tv, '_get', AsyncMock(side_effect=[b'<html/>', profile(), json.dumps(room(user_count=2)).encode()])) as get:
+            out = await tv.probe_tiktok_viewers(URL)
+        self.assertEqual(out['viewer_count'], 2)
+        self.assertEqual([c.args[0] for c in get.await_args_list], [URL.removesuffix('/live'), URL,
+            tv._ROOM_INFO + '?aid=1988&room_id=' + ROOM])
+        with patch.object(tv, '_get', AsyncMock(return_value=b'<html/>')) as get:
+            out = await tv.probe_tiktok_viewers(URL)
+        self.assertEqual(out['viewer_status'], 'unavailable')
+        self.assertIsNone(out['viewer_count'])
+        self.assertEqual(get.await_count, 2)
+
+    async def test_bad_urls_and_room_ids_never_fetch(self):
+        with patch.object(tv, '_get', AsyncMock()) as get:
+            for url, rid in [(URL, '0'), (URL, '1&room_id=2'), ('https://tiktok.com.evil/@fixture/live', ROOM),
+                             ('https://www.tiktok.com/@fixture/video/1', ROOM),
+                             ('https://www.tiktok.com@evil.test/@fixture/live', ROOM)]:
+                out = await tv.probe_tiktok_viewers(url, room_id=rid)
+                self.assertEqual(out['viewer_status'], 'error')
+            get.assert_not_awaited()
+
+    async def test_timeout_error_malformed_response_and_cancellation(self):
+        async def stalled(*args):
+            await asyncio.sleep(60)
+        with patch.object(tv, '_get', stalled):
+            out = await tv.probe_tiktok_viewers(URL, room_id=ROOM, timeout=0.01)
+        self.assertEqual(out['viewer_status'], 'timeout')
+        self.assertIsNone(out['viewer_count'])
+        with patch.object(tv, '_get', AsyncMock(return_value=b'<challenge/>')):
+            out = await tv.probe_tiktok_viewers(URL, room_id=ROOM)
+        self.assertEqual(out['viewer_status'], 'error')
+        with patch.object(tv, '_get', AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await tv.probe_tiktok_viewers(URL, room_id=ROOM)
+
+    async def test_curl_is_config_free_bounded_and_proxy_enforced(self):
+        proc = AsyncMock()
+        proc.stdout.read.side_effect = [b'{}', b'']
+        proc.wait.return_value = 0
+        proc.returncode = 0
+        with patch.object(tv.asyncio, 'create_subprocess_exec', AsyncMock(return_value=proc)) as start:
+            self.assertEqual(await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '/tmp/scoped.txt', URL), b'{}')
+        args = start.await_args.args
+        self.assertEqual(args[:2], ('curl', '-q'))
+        self.assertNotIn('--location', args)
+        self.assertEqual(args[args.index('--proto') + 1], '=https')
+        self.assertEqual(args[args.index('--noproxy') + 1], '')
+        self.assertEqual(args[args.index('--cookie') + 1], '/tmp/scoped.txt')
+        self.assertEqual(args[-2:], ('--', tv._ROOM_INFO))
+
+    async def test_transport_timeout_kills_and_drains_child(self):
+        proc = AsyncMock()
+        proc.kill = unittest.mock.Mock()
+        proc.returncode = None
+        proc.stdout.read.side_effect = asyncio.CancelledError
+        with patch.object(tv.asyncio, 'create_subprocess_exec', AsyncMock(return_value=proc)):
+            with self.assertRaises(asyncio.CancelledError):
+                await tv._get(tv._ROOM_INFO, '', '', URL)
+        proc.kill.assert_called_once()
+        proc.communicate.assert_awaited_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,25 +1,11 @@
-name: BIGO integration
+name: StreamRec integration
 
 on:
   push:
     branches:
+      - main
       - fix/native-bigo-support-2026-09-10
-    paths:
-      - "main.py"
-      - "bigo.py"
-      - "bigo_recorder.py"
-      - "requirements.txt"
-      - "Dockerfile"
-      - "tests/test_bigo*.py"
-      - ".github/workflows/bigo-ci.yml"
   pull_request:
-    paths:
-      - "main.py"
-      - "bigo.py"
-      - "bigo_recorder.py"
-      - "requirements.txt"
-      - "Dockerfile"
-      - "tests/test_bigo*.py"
 
 permissions:
   contents: read
@@ -47,6 +33,12 @@ jobs:
 
       - name: Docker build
         run: docker build -t streamerrec-bigo-audit .
+
+      - name: Offline full regression suite
+        run: docker run --rm --network none --mount type=bind,source="${{ github.workspace }}/tests",target=/app/tests,readonly --tmpfs /recordings:rw,mode=1777 -e RECORDINGS_DIR=/recordings --entrypoint python streamerrec-bigo-audit -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Offline viewer and media integration smoke
+        run: docker run --rm --network none --mount type=bind,source="${{ github.workspace }}/tests",target=/app/tests,readonly --tmpfs /recordings:rw,mode=1777 --entrypoint python streamerrec-bigo-audit tests/smoke_live_features.py
 
       - name: Container startup smoke
         shell: bash

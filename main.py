@@ -18,7 +18,7 @@ import tempfile
 import uuid
 import ipaddress
 import socket
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
 from recording_library import build_library, probe_duration, media_duration, MEDIA_SUFFIXES, FINISHED
+from tiktok_viewers import probe_tiktok_viewers
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
     viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status)
 from pydantic import BaseModel
@@ -286,6 +287,9 @@ if HARDENED:
 
 
 _proc_semaphore = asyncio.Semaphore(3 if PI_MODE else 6)
+# Viewer probes cannot queue behind multi-minute FFmpeg remuxes.
+_viewer_slots = asyncio.Semaphore(2 if PI_MODE else 4)
+_VIEWER_QUEUE_TIMEOUT = 8
 
 channels:   dict[str, dict] = {}
 recordings: dict[str, dict] = {}
@@ -354,14 +358,12 @@ def _schedule_save_state():
     _save_state_task = asyncio.get_running_loop().create_task(_debounced_save())
 
 async def _debounced_save():
-    """Wait for writes to settle, then flush once."""
+    """Flush within one coalescing window even during continuous writes."""
     global _save_state_pending
-    while True:
+    while _save_state_pending:
+        await asyncio.sleep(2)  # fixed window; new writes do not extend it
         _save_state_pending = False
-        await asyncio.sleep(2)  # coalesce window
-        if not _save_state_pending:
-            break                # no new writes arrived — safe to flush
-    _save_state_sync()
+        _save_state_sync()
 
 settings: dict = {
     "pi_mode":          PI_MODE,
@@ -595,7 +597,7 @@ def _save_state_sync():
     saved_channels = {}
     for cid, ch in list(channels.items()):
         c = dict(ch)
-        for k in ("recording_id", "is_live", "last_checked", "viewer_count", "viewer_checked_at", "live_check_status", "live_check_message", "capture_engine", "engine_checked_at"):
+        for k in ("recording_id", "is_live", "last_checked", "viewer_count", "viewer_checked_at", "viewer_source", "live_check_status", "live_check_message", "capture_engine", "engine_checked_at"):
             c.pop(k, None)
         # Strip sensitive credentials from disk-persisted state
         for k in ("ch_password",):
@@ -644,6 +646,7 @@ def _load_state():
             ch["last_checked"] = None
             ch.pop("viewer_count", None)
             ch.pop("viewer_checked_at", None)
+            ch.pop("viewer_source", None)
             ch.pop("live_check_status", None)
             ch.pop("live_check_message", None)
             ch.pop("capture_engine", None)
@@ -1011,32 +1014,43 @@ async def check_is_live(url: str, proxy: str = "", cookies_file: str = "") -> bo
     return (await probe_live(url, proxy, cookies_file))["is_live"]
 
 
-async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow_fallback: bool = True) -> dict:
+async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow_fallback: bool = True,
+                     viewer_only: bool = False, room_id: str | None = None) -> dict:
     """Use normal supported extractors; distinguish unknown from offline."""
     proxy = _effective_proxy(proxy)
     with _cookie_snapshot(url, cookies_file) as cookie_path:
         if is_bigo_url(url):
             info = await _bigo_info(url, proxy, cookie_path)
-            if info.get("alive") and not info.get("hls_src"):
+            if info.get("alive") and not info.get("hls_src") and not viewer_only:
                 raise BigoError("BIGO live room returned no HLS stream")
-            live = bool(info.get("alive") and info.get("hls_src"))
+            live = bool(info.get("alive") and (viewer_only or info.get("hls_src")))
             return {"is_live": live, "viewer_count": viewer_count(info.get("concurrent_view_count")) if live else None, "observed_at": time.time(),
-                    "stream_title": info.get("stream_title"), "_bigo_resolution": _bigo_resolution(url, proxy, cookie_path, info)}
+                    "viewer_source": "bigo-room", "room_id": str(info.get("room_id") or ""),
+                    "stream_title": info.get("stream_title"), "_bigo_resolution": None if viewer_only else _bigo_resolution(url, proxy, cookie_path, info)}
         if not HARDENED and re.search(r"chaturbate\.com", url, re.I):
             result = await _check_chaturbate_live(url, proxy=proxy)
             if result is not None:
                 return {"is_live": result, "viewer_count": None, "observed_at": time.time()}
+        direct = None
+        if viewer_only and platform_key(url) == "tiktok":
+            direct = await probe_tiktok_viewers(url, proxy, cookie_path, room_id=room_id, timeout=12)
+            if direct.get("viewer_count") is not None or direct.get("live_check_status") == "offline":
+                return direct
         cmd = ["yt-dlp", "--dump-single-json", "--skip-download",
-               "--socket-timeout", "20", "--playlist-items", "1",
-               *_yt_dlp_options(proxy, cookie_path), "--", url]
+               "--socket-timeout", "8" if viewer_only else "20", "--playlist-items", "1"]
+        if viewer_only:
+            # Obtain metadata even when no video formats can be resolved.
+            cmd += ["--ignore-no-formats-error", "--retries", "0", "--extractor-retries", "0"]
+        cmd += [*_yt_dlp_options(proxy, cookie_path), "--", url]
         proc = None
         data = None
         status, message = "unknown", "Live check could not complete. Automatic checks will continue."
         try:
-            async with _proc_semaphore:
+            # Viewer-only calls already own a dedicated bounded slot.
+            async with (nullcontext() if viewer_only else _proc_semaphore):
                 proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE, **_subprocess_kwargs())
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=35)
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15 if viewer_only else 35)
             try:
                 data = json.loads(stdout) if stdout and proc.returncode == 0 else None
             except (ValueError, TypeError):
@@ -1058,9 +1072,13 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
             if fallback:
                 return fallback
         live = status == "live"
-        return {"is_live": live, "viewer_count": viewer_count(data.get("concurrent_view_count")) if live else None,
+        count = viewer_count(data.get("concurrent_view_count")) if live else None
+        if direct and direct.get("is_live") and (count is None or (direct.get("room_id") and str(data.get("id") or "") != direct["room_id"])):
+            return direct
+        return {"is_live": live, "viewer_count": count,
                 "observed_at": time.time(), "live_check_status": status, "live_check_message": message,
-                "capture_engine": "yt-dlp" if live else None}
+                "capture_engine": "yt-dlp" if live else None, "viewer_source": "yt-dlp",
+                "room_id": str(data.get("id") or "") if live and platform_key(url) == "tiktok" else ""}
 
 
 def _remember_capture_engine(ch: dict, info: dict):
@@ -1073,9 +1091,16 @@ def _remember_capture_engine(ch: dict, info: dict):
         ch.pop("engine_checked_at", None)
 
 
-def _set_channel_viewers(ch: dict, count, observed_at: float):
+def _set_channel_viewers(ch: dict, count, observed_at: float, *, source: str | None = None):
+    # Ignore out-of-order observations from concurrent metadata requests.
+    if observed_at < (ch.get("viewer_checked_at") or 0):
+        return
     ch["viewer_count"] = viewer_count(count)
     ch["viewer_checked_at"] = observed_at
+    if ch["viewer_count"] is not None and source:
+        ch["viewer_source"] = source
+    else:
+        ch.pop("viewer_source", None)
 
 
 async def _sample_recording_viewers(ch_id: str, rec_id: str):
@@ -1083,33 +1108,110 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
     rec = recordings.get(rec_id)
     if not ch or not rec or not rec.get("media_started_at"):
         return
+    url = rec.get("url") or ch["url"]
+
+    def current():
+        return (channels.get(ch_id) is ch and ch.get("url") == url
+                and ch.get("recording_id") == rec_id and recordings.get(rec_id) is rec
+                and rec.get("status") == "recording" and not rec.get("stopping"))
+
+    def media_fresh():
+        last_media = rec.get("last_media_at")
+        return not last_media or time.time() - last_media <= max(60, SAMPLE_INTERVAL * 2)
+
+    def record_miss(reason, observed_at=None):
+        _set_channel_viewers(ch, None, observed_at if observed_at is not None else time.time())
+        rec["viewer_attempts"] = rec.get("viewer_attempts", 0) + 1
+        rec["viewer_misses"] = rec.get("viewer_misses", 0) + 1
+        reasons = rec.setdefault("viewer_miss_reasons", {})
+        reasons[reason] = reasons.get(reason, 0) + 1
+        _save_state()
+
+    if not current():
+        return
     rec["_viewer_probe_at"] = time.monotonic()
+    if not media_fresh():
+        record_miss("media_stalled")
+        return
     try:
         if HARDENED:
-            approved_url(ch["url"])
-        info = await probe_live(ch["url"], proxy=ch.get("proxy") or settings.get("proxy", ""), cookies_file=ch.get("cookies_file", ""), allow_fallback=False)
-        # Never attribute an old request to a replacement recording, nor count
-        # samples collected after the actual recording has ended.
-        if channels.get(ch_id) is not ch or ch.get("recording_id") != rec_id or rec.get("status") != "recording":
+            approved_url(url)
+        try:
+            await asyncio.wait_for(_viewer_slots.acquire(), timeout=_VIEWER_QUEUE_TIMEOUT)
+        except asyncio.TimeoutError:
+            if current():
+                record_miss("queue_busy")
             return
-        _set_channel_viewers(ch, info["viewer_count"], info["observed_at"])
-        if info["is_live"] and add_viewer_sample(rec, info["viewer_count"], info["observed_at"]):
-            _save_state()
+        try:
+            if not current():
+                return
+            if not media_fresh():
+                record_miss("media_stalled")
+                return
+            info = await probe_live(url, proxy=ch.get("proxy") or settings.get("proxy", ""),
+                                    cookies_file=ch.get("cookies_file", ""), allow_fallback=False,
+                                    viewer_only=True, room_id=rec.get("viewer_room_id"))
+        finally:
+            _viewer_slots.release()
     except Exception as exc:
+        if current():
+            record_miss("provider_error")
         logger.debug("Viewer sample unavailable for channel %s: %s", ch_id, type(exc).__name__)
+        return
+    # Never attribute an old response to a different recording or room.
+    if not current():
+        return
+    observed_at = info["observed_at"]
+    if not media_fresh():
+        record_miss("media_stalled", observed_at)
+        return
+    count = viewer_count(info.get("viewer_count")) if info.get("is_live") else None
+    room = str(info.get("room_id") or "")
+    if rec.get("viewer_room_id") and room != rec["viewer_room_id"]:
+        record_miss("room_changed" if room else "room_unverified", observed_at)
+        return
+    if count is None:
+        reason = "count_unavailable" if info.get("is_live") else (
+            "offline" if info.get("live_check_status") == "offline" else "provider_unverified")
+        record_miss(reason, observed_at)
+        return
+    if not add_viewer_sample(rec, count, observed_at, source=info.get("viewer_source"), room_id=room):
+        record_miss("invalid_observation", observed_at)
+        return
+    if room:
+        rec["viewer_room_id"] = room
+    rec["viewer_attempts"] = rec.get("viewer_attempts", 0) + 1
+    ch["is_live"] = True
+    ch["live_check_status"] = "live"
+    ch["live_check_message"] = None
+    ch["last_checked"] = observed_at
+    _set_channel_viewers(ch, count, observed_at, source=info.get("viewer_source"))
+    _save_state()
 
 
 async def _viewer_monitor():
-    while True:
-        await asyncio.sleep(5)
-        tasks = []
-        for cid, ch in list(channels.items()):
-            rid = ch.get("recording_id")
-            rec = recordings.get(rid, {})
-            if rec.get("status") == "recording" and rec.get("media_started_at") and time.monotonic() - rec.get("_viewer_probe_at", -SAMPLE_INTERVAL) >= SAMPLE_INTERVAL:
-                tasks.append(_sample_recording_viewers(cid, rid))
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+    # A slow provider must not hold every other channel hostage. Keep at most
+    # one outstanding probe per channel, and cancel/drain on shutdown.
+    pending = {}
+    try:
+        while True:
+            for cid, task in list(pending.items()):
+                if task.done():
+                    pending.pop(cid)
+                    if not task.cancelled() and task.exception():
+                        logger.warning("Viewer probe task failed: %s", type(task.exception()).__name__)
+            for cid, ch in list(channels.items()):
+                rid = ch.get("recording_id")
+                rec = recordings.get(rid, {})
+                if (cid not in pending and rec.get("status") == "recording"
+                        and not rec.get("stopping") and rec.get("media_started_at")
+                        and time.monotonic() - rec.get("_viewer_probe_at", -SAMPLE_INTERVAL) >= rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)):
+                    pending[cid] = asyncio.create_task(_sample_recording_viewers(cid, rid))
+            await asyncio.sleep(min(5, SAMPLE_INTERVAL))
+    finally:
+        for task in pending.values():
+            task.cancel()
+        await asyncio.gather(*pending.values(), return_exceptions=True)
 
 
 # ── Recording ─────────────────────────────────────────────────────────────────
@@ -1139,6 +1241,8 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
             "log": [], "stopping": False, "auto": False,
             "is_favorite": False,
             "viewer_samples": [],
+            "viewer_attempts": 0, "viewer_misses": 0,
+            "viewer_target_interval_seconds": min(15, SAMPLE_INTERVAL) if platform_key(ch["url"]) == "tiktok" else SAMPLE_INTERVAL,
         }
         channels[ch_id]["recording_id"] = rec_id
         asyncio.create_task(run_recording(rec_id, bigo_resolution=bigo_resolution))
@@ -1266,6 +1370,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             _set_channel_viewers(ch, None, time.time())
             _save_state()
             return
+        if bigo_info.get("room_id"):
+            rec["viewer_room_id"] = str(bigo_info["room_id"])
         if bigo_info.get("display_name"):
             ch["display_name"] = bigo_info["display_name"]
         if bigo_info.get("site_id"):
@@ -1959,7 +2065,6 @@ async def _check_one_channel(ch_id: str) -> None:
             # Still recording — no need to re-check, just mark live
             if ch_id in channels:
                 channels[ch_id]["is_live"]      = True
-                channels[ch_id]["last_checked"] = time.time()
             return
 
     proxy = ch.get("proxy") or settings.get("proxy", "")
@@ -1989,7 +2094,7 @@ async def _check_one_channel(ch_id: str) -> None:
     if check_status != "unknown":
         ch["is_live"] = is_live
     ch["last_checked"] = time.time()
-    _set_channel_viewers(channels[ch_id], info["viewer_count"], info["observed_at"])
+    _set_channel_viewers(channels[ch_id], info["viewer_count"], info["observed_at"], source=info.get("viewer_source"))
     if is_live and not channels[ch_id].get("recording_id"):
         logger.info("Channel %s is live — starting auto-record", ch_id)
         try:
@@ -2187,9 +2292,10 @@ async def add_channel(req: AddChannelRequest):
     channels[ch_id] = ch
 
     async def _fetch_and_record():
+        metadata_started_at = time.time()
         meta = await fetch_metadata(req.url, proxy=req.proxy, cookies_file=req.cookies_file)
-        if meta and ch_id in channels:
-            channels[ch_id].update({
+        if meta and channels.get(ch_id) is ch:
+            updates = {
                 "display_name": meta.get("display_name", ""),
                 "username":     meta.get("username", ""),
                 "avatar":       meta.get("avatar", ""),
@@ -2201,8 +2307,13 @@ async def add_channel(req: AddChannelRequest):
                 "viewer_count": meta.get("viewer_count"),
                 "viewer_checked_at": time.time(),
                 "last_checked": time.time(),
-            })
-            _remember_capture_engine(channels[ch_id], meta)
+            }
+            if ch.get("recording_id") or (ch.get("last_checked") or 0) > metadata_started_at:
+                for key in ("is_live", "live_check_status", "live_check_message", "viewer_count", "viewer_checked_at", "last_checked"):
+                    updates.pop(key, None)
+            else:
+                _remember_capture_engine(ch, meta)
+            ch.update(updates)
             _save_state()
             if meta.get("is_live") and channels[ch_id].get("monitoring", True) and not channels[ch_id].get("recording_id"):
                 resolution = meta.get("_bigo_resolution")
@@ -2221,13 +2332,18 @@ async def add_channel(req: AddChannelRequest):
     return {"id": ch_id, "platform": platform}
 
 
+def _public_channel(ch: dict) -> dict:
+    return {k: v for k, v in ch.items() if k != "ch_password"}
+
+
 @app.get("/api/channels")
 async def list_channels():
     result = []
     for ch in channels.values():
-        c = dict(ch)
-        c.pop("ch_password", None)
-        if not c.get("is_live") or time.time() - (c.get("viewer_checked_at") or 0) > SAMPLE_MAX_AGE:
+        c = _public_channel(ch)
+        checked_at = c.get("viewer_checked_at")
+        c["viewer_age_seconds"] = max(0, round(time.time() - checked_at)) if checked_at else None
+        if not c.get("is_live") or not checked_at or c["viewer_age_seconds"] > SAMPLE_MAX_AGE:
             c["viewer_count"] = None
         rec_id = c.get("recording_id")
         if rec_id and rec_id in recordings:
@@ -2271,7 +2387,7 @@ async def update_channel(ch_id: str, req: UpdateChannelRequest):
         else:
             channels[ch_id][field] = val
     _save_state()
-    return channels[ch_id]
+    return _public_channel(channels[ch_id])
 
 
 @app.post("/api/channels/{ch_id}/record")
@@ -2370,7 +2486,7 @@ async def refresh_channel(ch_id: str):
                 if rid and rid in recordings:
                     recordings[rid]["auto"] = True
     _save_state()
-    return channels[ch_id]
+    return _public_channel(channels[ch_id])
 
 
 @app.delete("/api/channels/{ch_id}")
@@ -2518,6 +2634,11 @@ async def account_recordings(account_id: str):
     return {"account": account, "recordings": sorted((_public_recording(r) for r in members[account_id]), key=lambda r: r.get("created_at", 0), reverse=True)}
 
 
+def _recording_finalizing(rec_id: str, rec: dict) -> bool:
+    return rec.get("status") not in ("recording", "starting") and any(
+        c.get("recording_id") == rec_id for c in channels.values())
+
+
 @app.get("/api/recordings/{rec_id}/viewers")
 async def recording_viewers(rec_id: str):
     rec = recordings.get(rec_id)
@@ -2527,15 +2648,22 @@ async def recording_viewers(rec_id: str):
     elapsed = rec.get("clip_duration_seconds")
     if elapsed is None:
         elapsed = max(0, (rec.get("last_media_at") or rec.get("ended_at") or time.time()) - (rec.get("media_started_at") or rec.get("started_at") or rec.get("created_at") or time.time()))
+    duration = media_duration(rec.get("duration_seconds"))
+    if not elapsed and duration is not None:
+        elapsed = duration
+    finalizing = _recording_finalizing(rec_id, rec)
     playable = False
-    if rec.get("filepath") and rec.get("status") not in ("recording", "starting"):
+    if rec.get("filepath") and not finalizing and rec.get("status") not in ("recording", "starting"):
         try:
             path = _media_path(rec["filepath"]) if HARDENED else Path(rec["filepath"])
             playable = path.is_file() and path.stat().st_size > 0
         except (ValueError, OSError, TypeError):
             pass
-    return {"samples": samples, "summary": viewer_summary(samples), "interval_seconds": SAMPLE_INTERVAL,
-            "timing": "approximate", "status": rec.get("status"), "elapsed_seconds": elapsed,
+    return {"samples": samples, "summary": viewer_summary(samples), "interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
+            "timing": "approximate", "status": "finalizing" if finalizing else rec.get("status"),
+            "elapsed_seconds": elapsed, "media_duration_seconds": duration,
+            "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
+            "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "filename": rec.get("filename"), "playable": playable}
 
 
@@ -2665,6 +2793,8 @@ async def preview_recording(rec_id: str, request: Request):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    if _recording_finalizing(rec_id, rec):
+        raise HTTPException(409, "Recording is still being finalized")
     fp = rec.get("filepath")
     if HARDENED and fp:
         try:
@@ -2809,6 +2939,7 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
             "stopping": False,
             "auto": False,
             "viewer_samples": clip_samples(rec.get("viewer_samples", []), req.start_time, req.end_time),
+            "viewer_target_interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
             "clip_duration_seconds": duration,
             "is_clip": True,
             "is_favorite": True,  # Auto-favorite user clips
@@ -3149,10 +3280,9 @@ async def disk_usage():
 async def export_config():
     saved_channels = {}
     for cid, ch in channels.items():
-        c = dict(ch)
-        for k in ("recording_id", "is_live", "last_checked", "viewer_count", "viewer_checked_at", "live_check_status", "live_check_message", "capture_engine", "engine_checked_at"):
+        c = _public_channel(ch)
+        for k in ("recording_id", "is_live", "last_checked", "viewer_count", "viewer_checked_at", "viewer_source", "live_check_status", "live_check_message", "capture_engine", "engine_checked_at"):
             c.pop(k, None)
-        c.pop("ch_password", None)  # never export credentials
         saved_channels[cid] = c
     return {"channels": saved_channels, "settings": settings}
 
@@ -3170,6 +3300,12 @@ async def import_config(req: ImportRequest):
         ch["id"] = cid
         ch["platform"] = detect_platform(ch["url"])
         _validate_hardened_options(ch)
+    # Preflight the whole import before mutating any channel or setting.
+    replacing = {cid for cid in req.channels if not (req.merge and cid in channels)}
+    active = {r.get("channel_id") for r in recordings.values()
+              if r.get("status") in ("starting", "recording")}
+    if any(cid in active or channels.get(cid, {}).get("recording_id") for cid in replacing):
+        raise HTTPException(409, "Stop active recordings and wait for them to finish before replacing their channels")
     # Known safe channel keys — reject anything else to prevent state corruption
     _SAFE_CH_KEYS = {
         "id", "url", "platform", "quality", "format", "monitoring",
@@ -3559,7 +3695,7 @@ async def login(req: LoginRequest, request: Request, response: Response):
 
 @app.post("/api/account/logout")
 async def logout(request: Request, response: Response):
-    token = request.cookies.get("streamrec_session")
+    token = _request_session(request)
     if token:
         _active_sessions.pop(token, None)
     response.delete_cookie(key="streamrec_session")

@@ -15,7 +15,7 @@ PLATFORMS = {
              'pattern': r'[A-Za-z0-9_.-]{2,128}'},
 }
 SAMPLE_INTERVAL = 30
-SAMPLE_MAX_AGE = 120
+SAMPLE_MAX_AGE = 60
 MAX_SAMPLES = 24 * 60 * 60 // SAMPLE_INTERVAL * 14
 
 
@@ -52,7 +52,7 @@ def viewer_count(value) -> int | None:
     return None
 
 
-def add_viewer_sample(rec: dict, count, observed_at: float) -> bool:
+def add_viewer_sample(rec: dict, count, observed_at: float, *, source: str | None = None, room_id: str | None = None) -> bool:
     count = viewer_count(count)
     start = rec.get('media_started_at')
     if count is None or not start or not math.isfinite(observed_at) or observed_at < start:
@@ -63,7 +63,12 @@ def add_viewer_sample(rec: dict, count, observed_at: float) -> bool:
         return False
     if len(samples) >= MAX_SAMPLES:
         return False
-    samples.append({'seconds': seconds, 'viewers': count, 'observed_at': observed_at})
+    point = {'seconds': seconds, 'viewers': count, 'observed_at': observed_at}
+    if source:
+        point['source'] = source
+    if room_id:
+        point['room_id'] = room_id
+    samples.append(point)
     return True
 
 
