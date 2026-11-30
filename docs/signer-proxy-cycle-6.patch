@@ -1,0 +1,404 @@
+diff --git a/crates/ttl-live-api/src/api/engagement.rs b/crates/ttl-live-api/src/api/engagement.rs
+index 63d9571..ab0dfc6 100644
+--- a/crates/ttl-live-api/src/api/engagement.rs
++++ b/crates/ttl-live-api/src/api/engagement.rs
+@@ -98,10 +98,11 @@ pub async fn engagement(
+ ) -> Response {
+     let rid = service.next_request_id();
+     // The event endpoint is opt-in and may never dial outside the configured proxy.
+-    let proxy = match std::env::var("TTL_EVENT_PROXY") {
+-        Ok(proxy) if !proxy.is_empty() => proxy,
+-        _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+-    };
++    let configured_proxy = std::env::var("TTL_EVENT_PROXY").ok();
++    if crate::proxy_policy::require_egress(configured_proxy.as_deref()).is_err() {
++        return StatusCode::SERVICE_UNAVAILABLE.into_response();
++    }
++    let proxy = crate::proxy_policy::EGRESS_AUTHORITY;
+     // Do not allow anonymous callers, even with the broker bound to loopback.
+     if service.config.api_keys.is_empty() {
+         return error_response(ApiError::AuthenticationRequired, rid);
+@@ -157,7 +158,7 @@ pub async fn engagement(
+             &cookies,
+             &desc.user_agent,
+             &ConnectConfig::default(),
+-            &proxy,
++            proxy,
+         ),
+     )
+     .await
+diff --git a/crates/ttl-live-api/src/api/mod.rs b/crates/ttl-live-api/src/api/mod.rs
+index c61c43a..039e053 100644
+--- a/crates/ttl-live-api/src/api/mod.rs
++++ b/crates/ttl-live-api/src/api/mod.rs
+@@ -34,6 +34,21 @@ pub fn router(service: Arc<ConnectService>) -> Router {
+         .with_state(service)
+ }
+
++/// The isolated engagement broker never exposes ticket issuance or the
++/// general-purpose relay, which has a separate direct socket implementation.
++pub fn engagement_router(service: Arc<ConnectService>) -> Router {
++    Router::new()
++        .route("/v1/engagement", post(engagement::engagement))
++        .route("/healthz", get(healthz))
++        .route("/readyz", get(readyz))
++        .route("/metrics", get(metrics))
++        .layer(middleware::from_fn_with_state(
++            service.clone(),
++            browser_origin,
++        ))
++        .with_state(service)
++}
++
+ /// Browser requests (including WebSocket upgrades) must come from an explicitly
+ /// trusted origin. CORS alone would not prevent requests from reaching the service.
+ async fn browser_origin(
+diff --git a/crates/ttl-live-api/src/identity/guest.rs b/crates/ttl-live-api/src/identity/guest.rs
+index 91a49cf..320c0eb 100644
+--- a/crates/ttl-live-api/src/identity/guest.rs
++++ b/crates/ttl-live-api/src/identity/guest.rs
+@@ -19,3 +19,20 @@ pub async fn bootstrap_guest_identity(
+     }
+     result
+ }
++
++pub async fn bootstrap_guest_identity_with_client(
++    client: &reqwest::Client,
++    metrics: Option<&Metrics>,
++) -> Result<GuestIdentity, IdentityError> {
++    if let Some(m) = metrics {
++        m.guest_bootstrap_total.fetch_add(1, Ordering::Relaxed);
++    }
++    let result = ttl_live_discovery::identity::bootstrap_guest_identity_with_client(client).await;
++    if result.is_err() {
++        if let Some(m) = metrics {
++            m.guest_bootstrap_failures_total
++                .fetch_add(1, Ordering::Relaxed);
++        }
++    }
++    result
++}
+diff --git a/crates/ttl-live-api/src/identity/mod.rs b/crates/ttl-live-api/src/identity/mod.rs
+index 396552b..306f65a 100644
+--- a/crates/ttl-live-api/src/identity/mod.rs
++++ b/crates/ttl-live-api/src/identity/mod.rs
+@@ -2,4 +2,6 @@
+
+ mod guest;
+
+-pub use guest::{bootstrap_guest_identity, GuestIdentity, IdentityError};
++pub use guest::{
++    bootstrap_guest_identity, bootstrap_guest_identity_with_client, GuestIdentity, IdentityError,
++};
+diff --git a/crates/ttl-live-api/src/lib.rs b/crates/ttl-live-api/src/lib.rs
+index 65f5b68..b7a48d8 100644
+--- a/crates/ttl-live-api/src/lib.rs
++++ b/crates/ttl-live-api/src/lib.rs
+@@ -13,6 +13,7 @@ pub mod error;
+ pub mod identity;
+ pub mod limiter;
+ pub mod metrics;
++pub mod proxy_policy;
+ pub mod service;
+
+ pub use api::router;
+diff --git a/crates/ttl-live-api/src/main.rs b/crates/ttl-live-api/src/main.rs
+index e611d3a..9b30f79 100644
+--- a/crates/ttl-live-api/src/main.rs
++++ b/crates/ttl-live-api/src/main.rs
+@@ -4,9 +4,9 @@ use std::sync::Arc;
+ use anyhow::{Context, Result};
+ use tracing::info;
+ use ttl_live_api::cli::{CliArgs, CliExit, HELP};
+-use ttl_live_api::identity::bootstrap_guest_identity;
++use ttl_live_api::identity::bootstrap_guest_identity_with_client;
+ use ttl_live_api::service::{BackendSigner, DiscoveryResolver};
+-use ttl_live_api::{router, AppConfig, ConnectService};
++use ttl_live_api::{api::engagement_router, proxy_policy, AppConfig, ConnectService};
+ use ttl_live_discovery::{DiscoveryClient, UrlSigner};
+ use ttl_sign_core::{CookieJar, DevicePreset, LocationPreset, Preset, ScreenPreset};
+ use ttl_sign_embedded::{EmbeddedSigner, Profile};
+@@ -34,6 +34,9 @@ async fn main() -> Result<()> {
+     };
+     // Explicit flags win; anything unset falls back to env, then built-in defaults.
+     let config = cli.apply(AppConfig::from_env());
++    // Reject absent or malformed policy before any provider I/O.
++    let configured_proxy = std::env::var("TTL_EVENT_PROXY").ok();
++    proxy_policy::require_egress(configured_proxy.as_deref()).map_err(anyhow::Error::msg)?;
+     if config.api_keys.is_empty() && !ttl_live_api::config::binds_loopback(&config.bind) {
+         anyhow::bail!("Non-loopback binding requires API_KEYS");
+     }
+@@ -50,16 +53,17 @@ async fn main() -> Result<()> {
+         ScreenPreset::FHD,
+     );
+     let metrics = Arc::new(ttl_live_api::metrics::Metrics::default());
++    let http = isolated_http_client(
++        &preset.user_agent(),
++        config.request_timeout,
++        proxy_policy::EGRESS_HTTP_URL,
++    )?;
+     let session = match load_session() {
+         Some(session) => session,
+         None => {
+-            let identity = bootstrap_guest_identity(
+-                &preset.user_agent(),
+-                config.request_timeout,
+-                Some(&metrics),
+-            )
+-            .await
+-            .context("could not bootstrap anonymous TikTok guest identity")?;
++            let identity = bootstrap_guest_identity_with_client(&http, Some(&metrics))
++                .await
++                .context("could not bootstrap anonymous TikTok guest identity")?;
+             identity.cookies
+         }
+     };
+@@ -78,21 +82,20 @@ async fn main() -> Result<()> {
+         .context("could not start the warm embedded signer")?;
+     metrics.observe_signer(embedded.observer());
+     let signer: Box<dyn UrlSigner> = Box::new(embedded);
+-    let backend = HeadlessBackend::new(
++    let backend = HeadlessBackend::with_http_client(
+         HeadlessConfig::new(preset.clone(), session.clone()).with_timeout(config.request_timeout),
+         signer,
+-    )
+-    .context("could not build the headless signer backend")?;
++        http.clone(),
++    );
+
+-    let discovery = DiscoveryClient::with_timeout(&preset, config.request_timeout)
+-        .context("could not build the TikTok discovery client")?
+-        .with_session(session.to_cookie_string());
++    let discovery =
++        DiscoveryClient::with_http_client(http).with_session(session.to_cookie_string());
+     let resolver = Arc::new(DiscoveryResolver::new(discovery));
+     let signer = Arc::new(BackendSigner::new(Arc::new(backend)));
+     let service = ConnectService::with_metrics(resolver, signer, config.clone(), metrics);
+
+     info!(bind = %config.bind, bundle = %bundle_path.display(), "ttl-live-api ready");
+-    axum::serve(listener, router(service))
++    axum::serve(listener, engagement_router(service))
+         .with_graceful_shutdown(async {
+             let _ = tokio::signal::ctrl_c().await;
+         })
+@@ -100,6 +103,102 @@ async fn main() -> Result<()> {
+         .context("HTTP server stopped unexpectedly")
+ }
+
++fn isolated_http_client(
++    user_agent: &str,
++    timeout: std::time::Duration,
++    proxy_url: &str,
++) -> Result<reqwest::Client> {
++    let proxy = reqwest::Proxy::all(proxy_url)
++        .map_err(|_| anyhow::anyhow!("Invalid isolated proxy configuration"))?;
++    reqwest::Client::builder()
++        .user_agent(user_agent)
++        .timeout(timeout)
++        .no_proxy()
++        .proxy(proxy)
++        .redirect(reqwest::redirect::Policy::none())
++        .retry(reqwest::retry::never())
++        .build()
++        .map_err(|_| anyhow::anyhow!("Could not initialize isolated HTTP transport"))
++}
++
++#[cfg(test)]
++mod proxy_tests {
++    use super::*;
++    use std::time::Duration;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    use tokio::net::TcpListener;
++    use tokio::time::timeout;
++
++    // Every address is an ephemeral loopback fixture. No actual provider
++    // hostname, credentials, cookies, DNS or TLS bypass is involved.
++    #[tokio::test]
++    async fn explicit_proxy_refusal_and_redirect_do_not_dial_origin() {
++        for status in [302, 403, 429] {
++            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let url = format!("http://{}/fixture", origin.local_addr().unwrap());
++            let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
++            let client =
++                isolated_http_client("fixture", Duration::from_secs(2), &proxy_url).unwrap();
++            let expected = format!("GET {url} HTTP/1.1\r\n");
++            let redirect = url.clone();
++            let server = tokio::spawn(async move {
++                let (mut socket, _) = proxy.accept().await.unwrap();
++                let mut header = Vec::new();
++                while !header.ends_with(b"\r\n\r\n") {
++                    header.push(socket.read_u8().await.unwrap());
++                    assert!(header.len() < 4096);
++                }
++                assert!(header.starts_with(expected.as_bytes()));
++                socket
++                    .write_all(
++                        format!("HTTP/1.1 {status} Fixture\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
++                            .as_bytes(),
++                    )
++                    .await
++                    .unwrap();
++                drop(socket);
++                assert!(timeout(Duration::from_millis(150), proxy.accept())
++                    .await
++                    .is_err());
++            });
++            let result = client.get(&url).send().await.unwrap();
++            assert_eq!(result.status().as_u16(), status);
++            timeout(Duration::from_secs(3), server)
++                .await
++                .unwrap()
++                .unwrap();
++            assert!(timeout(Duration::from_millis(150), origin.accept())
++                .await
++                .is_err());
++        }
++    }
++
++    #[tokio::test]
++    async fn broken_proxy_does_not_fall_back_to_direct_origin() {
++        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}/fixture", origin.local_addr().unwrap());
++        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
++        let client = isolated_http_client("fixture", Duration::from_secs(2), &proxy_url).unwrap();
++        let server = tokio::spawn(async move {
++            let (socket, _) = proxy.accept().await.unwrap();
++            drop(socket);
++            assert!(timeout(Duration::from_millis(150), proxy.accept())
++                .await
++                .is_err());
++        });
++        assert!(client.get(url).send().await.is_err());
++        timeout(Duration::from_secs(3), server)
++            .await
++            .unwrap()
++            .unwrap();
++        assert!(timeout(Duration::from_millis(150), origin.accept())
++            .await
++            .is_err());
++    }
++}
++
+ fn load_session() -> Option<CookieJar> {
+     if let Some(raw) = std::env::var_os("TTL_SESSION_COOKIE") {
+         let jar = CookieJar::parse(&raw.to_string_lossy());
+diff --git a/crates/ttl-live-api/src/proxy_policy.rs b/crates/ttl-live-api/src/proxy_policy.rs
+new file mode 100644
+index 0000000..705f42f
+--- /dev/null
++++ b/crates/ttl-live-api/src/proxy_policy.rs
+@@ -0,0 +1,43 @@
++//! StreamRec's isolated deployment has exactly one egress authority.
++//! This policy is intentionally independent of HTTP_PROXY/NO_PROXY.
++
++pub const EGRESS_AUTHORITY: &str = "egress:3128";
++pub const EGRESS_HTTP_URL: &str = "http://egress:3128";
++
++pub fn require_egress(value: Option<&str>) -> Result<(), &'static str> {
++    if value == Some(EGRESS_AUTHORITY) {
++        Ok(())
++    } else {
++        Err("The isolated broker requires its configured egress proxy")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_exact_deployed_proxy_is_accepted() {
++        assert!(require_egress(Some(EGRESS_AUTHORITY)).is_ok());
++        assert_eq!(
++            EGRESS_HTTP_URL.strip_prefix("http://"),
++            Some(EGRESS_AUTHORITY)
++        );
++        for value in [
++            None,
++            Some(""),
++            Some("egress"),
++            Some("egress:0"),
++            Some("egress:3129"),
++            Some("http://egress:3128"),
++            Some("user:fixture@egress:3128"),
++            Some("egress:3128/"),
++            Some("127.0.0.1:3128"),
++            Some(" egress:3128"),
++            Some("egress:3128\n"),
++            Some("egress:3128?x=1"),
++        ] {
++            assert!(require_egress(value).is_err());
++        }
++    }
++}
+diff --git a/crates/ttl-live-discovery/src/identity.rs b/crates/ttl-live-discovery/src/identity.rs
+index 5e28790..0e09289 100644
+--- a/crates/ttl-live-discovery/src/identity.rs
++++ b/crates/ttl-live-discovery/src/identity.rs
+@@ -34,6 +34,14 @@ pub async fn bootstrap_guest_identity(
+         .timeout(timeout)
+         .build()
+         .map_err(|error| IdentityError::Transport(error.to_string()))?;
++    bootstrap_guest_identity_with_client(&client).await
++}
++
++/// Use the caller's already configured HTTP transport. The isolated broker
++/// supplies an explicit proxy client rather than relying on ambient settings.
++pub async fn bootstrap_guest_identity_with_client(
++    client: &reqwest::Client,
++) -> Result<GuestIdentity, IdentityError> {
+     let mut response = client
+         .get(DEFAULT_GUEST_URL)
+         .header("accept-language", "en-US,en;q=0.9")
+diff --git a/crates/ttl-live-discovery/src/lib.rs b/crates/ttl-live-discovery/src/lib.rs
+index f4f6e71..42c46a0 100644
+--- a/crates/ttl-live-discovery/src/lib.rs
++++ b/crates/ttl-live-discovery/src/lib.rs
+@@ -190,10 +190,15 @@ impl DiscoveryClient {
+             .timeout(timeout)
+             .build()
+             .map_err(|error| DiscoveryError::Transport(error.to_string()))?;
+-        Ok(Self {
++        Ok(Self::with_http_client(http))
++    }
++
++    /// Use an already configured transport supplied by the application.
++    pub fn with_http_client(http: reqwest::Client) -> Self {
++        Self {
+             http,
+             session: String::new(),
+-        })
++        }
+     }
+
+     /// Attach the session presented with signed requests.
+diff --git a/crates/ttl-sign-headless/src/lib.rs b/crates/ttl-sign-headless/src/lib.rs
+index 3267222..7990724 100644
+--- a/crates/ttl-sign-headless/src/lib.rs
++++ b/crates/ttl-sign-headless/src/lib.rs
+@@ -120,12 +120,21 @@ impl HeadlessBackend {
+             .timeout(config.timeout)
+             .build()
+             .map_err(|error| SignError::BackendUnavailable(error.to_string()))?;
+-        Ok(Self {
++        Ok(Self::with_http_client(config, signer, http))
++    }
++
++    /// Use the application-provided HTTP client, including its egress policy.
++    pub fn with_http_client(
++        config: HeadlessConfig,
++        signer: Box<dyn UrlSigner>,
++        http: reqwest::Client,
++    ) -> Self {
++        Self {
+             http,
+             signer,
+             preset: config.preset,
+             session: config.session,
+-        })
++        }
+     }
+
+     /// True when the configured session can actually reach the transport endpoint.

@@ -186,6 +186,50 @@ Source: [discovery Cargo.toml:9–19](https://github.com/MousaXD/tiktok-signer/b
 [identity.rs:32–42](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-discovery/src/identity.rs#L32-L42),
 [ttl-live-ws/lib.rs:185–208](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-ws/src/lib.rs#L185-L208).
 
+### Cycle 6 local source candidate (not deployed)
+
+The pinned checkout was locally cloned from the cycle 5 audit, without
+network download, and the locked offline feature query reproduced the
+same reqwest graph. The isolated source checkout had no compiled target
+artifacts and the host remained 95% full. A full dependency build was
+therefore not attempted.
+
+The separate local signer branch `audit/fail-closed-proxy-cycle-6` contains
+commit `35b38c56d3840260bea2e2cd5e5eaabe3aafad3d`, based on the exact
+original pin. Its complete source diff is preserved in
+[`signer-proxy-cycle-6.patch`](signer-proxy-cycle-6.patch); this can be
+reviewed or applied to a fresh pinned checkout without relying on the
+ignored local clone. It is a **candidate for review, not a release**.
+
+The candidate requires the exact deployed TTL_EVENT_PROXY authority
+(egress:3128) before startup can bootstrap a session. It constructs one
+explicit reqwest client for guest bootstrap, discovery and headless
+signing, disabling automatic proxy selection, redirects and reqwest
+retries, and uses the same fixed authority for the engagement socket.
+The isolated binary serves engagement, health, readiness and metrics
+only; it no longer exposes the general-purpose ticket or direct relay
+routes. The general-purpose library router and non-broker HTTP
+constructors remain available. This intentionally changes the
+standalone broker's configuration contract; it is not a general-purpose
+replacement for other fork deployments.
+
+Validation actually performed: standalone Rust standard-library
+policy test (one test covering accepted authority and malformed/absent
+configuration cases) passed; rustfmt and Git whitespace checks passed;
+the exported patch passed reverse-application validation against the
+local source commit. No reqwest-dependent compilation or runtime test
+was performed. Two loopback-only async HTTP tests are included in the
+patch for later compilation: they assert refusal/redirect responses are
+not retried or followed, and a broken proxy does not fall back to the
+direct origin. They exercise plain fixture HTTP, not TLS CONNECT or the
+complete production call chain. These tests remain unexecuted.
+
+No production pin, binary, Compose restart policy or concurrency limit
+was changed. The candidate does not implement a durable broker-wide
+refusal latch. The separate gates below still apply, and the candidate
+must not be installed until compiled offline tests and review establish
+its behavior.
+
 ### Future fail-closed mock verification (not yet executed)
 
 Before proposing a new broker pin, make HTTP proxy selection explicit
