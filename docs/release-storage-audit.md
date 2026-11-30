@@ -165,3 +165,69 @@ work around them.
 No builds, tests requiring Rust dependency compilation, provider
 requests, restarts, recording/monitoring changes, data deletion or
 production writes were performed during this audit.
+
+## Cycle 9: executable offline feasibility gate
+
+The separate-runner preflight is now implemented in
+`scripts/signer_build_preflight.py`. It checks the exact reviewed cycle 7
+source tree (Git tree 5332264916ed34b8f38a1c67466205a9cc7a15b7),
+including actual regular-file bytes and executable bits, rather than
+trusting a Git status or an arbitrary caller-supplied revision. The
+source directory must contain no extra files (including ignored build
+output). The source, target, Cargo cache and scratch directories must
+be existing, canonical, non-overlapping directories on a single device
+different from the explicitly designated protected root. A separate
+device is not proof of independent physical storage or an isolated
+host; the operator must provision and verify both.
+
+Run only on a separately authorized Linux cgroup-v2 test runner, with
+preprovisioned trusted toolchain binaries, a non-secret offline Cargo
+cache and no production mounts. Example invocation (replace every path
+and both resource-budget placeholders with operator-approved values):
+
+```sh
+python3 scripts/signer_build_preflight.py \
+  --protected-root /protected-filesystem \
+  --source /build-volume/source \
+  --target /build-volume/target \
+  --cargo-home /build-volume/cargo-cache \
+  --scratch /build-volume/scratch \
+  --cargo /trusted-toolchain/bin/cargo \
+  --rustc /trusted-toolchain/bin/rustc \
+  --min-disk-gib APPROVED_DISK_GIB \
+  --min-memory-gib APPROVED_MEMORY_GIB
+```
+
+The required positive integer budgets are admission thresholds chosen
+by the operator, not estimated Rust build requirements. Available memory
+is sampled from host MemAvailable and readable cgroup-v2 ancestor
+headroom; unsupported accounting fails closed. The gate refuses ambient
+Cargo configuration and Cargo credential files by existence, without
+printing or reading their contents. The dependency probe uses a scrubbed
+environment, a 30-second command timeout, and only `cargo tree --locked
+--offline -p ttl-live-api -e normal,build,dev`. Use
+`--scope workspace` only for a separately required full-workspace
+resolution. The command may acquire Cargo cache locks on the provisioned
+runner; it performs no dependency build. Error output is suppressed
+rather than forwarding cache paths or credentials.
+
+An exit status of zero means the sampled resource and source/graph
+checks passed, **not** that dependencies will compile, that the cache
+is authentic, or that deployment or a build is authorized. The runner
+must still have actual OS-level network isolation (loopback only),
+hard resource limits, controlled trusted cache/toolchain provenance, and
+no provider credentials or production mounts before separately authorized
+compilation. First run only the reviewed loopback proxy, synthetic gift,
+and startup guard fixtures, with one Cargo job, debug information and
+incremental output disabled, and fresh disposable startup-marker
+directories. Do not run arbitrary workspace tests or examples with
+provider/network side effects. Measure actual peak disk/RSS on that
+runner; do not use the preflight as a quota or an automatic launcher.
+
+Cycle 9 host observation: root still 96% used, about 21.60 GiB available;
+the other local block filesystems observed had only approximately 393
+and 531 MiB available. No suitable alternate target or new compiled
+cache was established. Actual reviewed candidate tree verification
+passed; the gate rejected the shared-device host layout before invoking
+Cargo. No signer dependency build was performed and the production
+pin and runtime remain unchanged.
