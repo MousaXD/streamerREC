@@ -1,4 +1,5 @@
 """Exercise the installer using fixture commands; never contact Docker or TikTok."""
+import hashlib
 import os
 import shutil
 import subprocess
@@ -24,7 +25,13 @@ class SignerDeploymentTests(unittest.TestCase):
         (self.root / 'backup-control').mkdir()
         (self.root / '.local-signer').mkdir()
         self.script = self.root / 'install-local-signer.sh'
-        shutil.copyfile(ROOT / self.script.name, self.script)
+        # Pin the synthetic SDK bytes in the copied installer so the tests
+        # exercise the real checksum command without fetching the actual SDK.
+        script = (ROOT / self.script.name).read_text()
+        fixture_sha = hashlib.sha256(b'fixture SDK').hexdigest()
+        script = script.replace('dee22566273d398e074df6db40f39cfd827f6b8efd6fc382de03c44c501299ac',
+                                fixture_sha)
+        self.script.write_text(script)
         self.env = dict(os.environ, PATH=str(self.tools) + os.pathsep + os.environ['PATH'],
                         TMPDIR=str(self.builds), CARGO_HOME=str(self.builds),
                         STREAMREC_HOST_UID='999', FIXTURE_LOG=str(self.root / 'calls'))
@@ -58,7 +65,6 @@ while [ "$#" -gt 0 ]; do
 done
 exit 97
 ''')
-        self.stub('sha256sum', 'exit 0')
         self.stub('setfacl', '''
 test -z "${FIXTURE_FAIL_ACL:-}" || exit 43
 ''')
@@ -134,4 +140,62 @@ test -z "${FIXTURE_FAIL_ACL:-}" || exit 43
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertEqual(self.calls()[len(before):], ['docker', 'docker', 'docker'])
         self.assertNotEqual(self.run_installer('--check', FIXTURE_MISSING_IMAGE='1').returncode, 0)
+        self.assert_no_staging()
+
+    def test_check_rejects_missing_or_inconsistent_assets(self):
+        installed = self.run_installer()
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        signer = self.root / '.local-signer'
+        binary = signer / 'ttl-live-api'
+        revision = signer / 'revision'
+        sdk = signer / 'webmssdk.js'
+        recorder_key = self.root / 'backup-control/local-signer.key'
+        for asset, replacement, message in (
+            (revision, None, 'Missing or invalid signer asset'),
+            (revision, b'old revision\n', 'pinned revision'),
+            (sdk, b'changed SDK', 'SDK checksum'),
+            (recorder_key, b'1' * 64 + b'\n', 'key files'),
+            (recorder_key, b'not a key', 'key files'),
+            (self.key, b'0' * 66, 'key files'),
+        ):
+            with self.subTest(asset=asset.name, message=message):
+                original, mode = asset.read_bytes(), asset.stat().st_mode & 0o777
+                if replacement is None:
+                    asset.unlink()
+                else:
+                    asset.write_bytes(replacement)
+                result = self.run_installer('--check')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('0' * 64, result.stdout + result.stderr)
+                self.assertNotIn('1' * 64, result.stdout + result.stderr)
+                asset.write_bytes(original)
+                asset.chmod(mode)
+        binary.chmod(0o600)
+        result = self.run_installer('--check')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not executable', result.stderr)
+        binary.chmod(0o700)
+        recorder_key.chmod(0o644)
+        result = self.run_installer('--check')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('key files', result.stderr)
+        recorder_key.chmod(0o600)
+        self.assertEqual(self.run_installer('--check').returncode, 0)
+        self.assert_no_staging()
+
+    def test_interrupted_asset_replacement_invalidates_revision(self):
+        installed = self.run_installer()
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        real_mv = shutil.which('mv')
+        self.stub('mv', f'''
+case "$3" in
+  .local-signer/webmssdk.js) exit 44 ;;
+esac
+exec "{real_mv}" "$@"
+''')
+        interrupted = self.run_installer()
+        self.assertEqual(interrupted.returncode, 44, interrupted.stderr)
+        self.assertFalse((self.root / '.local-signer/revision').exists())
+        self.assertNotEqual(self.run_installer('--check').returncode, 0)
         self.assert_no_staging()

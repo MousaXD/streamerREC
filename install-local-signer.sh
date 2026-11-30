@@ -35,12 +35,47 @@ require_build_space() {
 if [[ "${1:-}" == --check && "$#" == 1 ]]; then
   check_deployment
   docker image inspect --format '{{.Id}}' streamerrec-streamrec:latest >/dev/null
-  test -d .local-signer && test ! -L .local-signer
-  test -d backup-control && test ! -L backup-control
-  for asset in .local-signer/ttl-live-api .local-signer/webmssdk.js .local-signer/broker.key backup-control/local-signer.key; do
+  [[ -d .local-signer && ! -L .local-signer && -d backup-control && ! -L backup-control ]] || {
+    echo 'Missing or invalid signer asset directory.' >&2
+    exit 1
+  }
+  for asset in .local-signer/ttl-live-api .local-signer/webmssdk.js .local-signer/revision .local-signer/broker.key backup-control/local-signer.key; do
     [[ -f "$asset" && ! -L "$asset" && -s "$asset" ]] || { echo "Missing or invalid signer asset: $asset" >&2; exit 1; }
   done
-  echo 'Signer configuration, isolated network, local image and asset presence checked; no containers changed.'
+  [[ -x .local-signer/ttl-live-api ]] || { echo 'Signer binary is not executable.' >&2; exit 1; }
+  printf '%s\n' "$revision" | cmp -s - .local-signer/revision || {
+    echo 'Signer revision does not match the pinned revision.' >&2
+    exit 1
+  }
+  printf '%s  %s\n' "$bundle_sha" .local-signer/webmssdk.js | sha256sum --status -c || {
+    echo 'Signer SDK checksum does not match.' >&2
+    exit 1
+  }
+  # Read bounded, regular key files without printing their contents or putting
+  # them in command arguments. Named-user ACLs are expected; other access is not.
+  python3 - <<'PY'
+import hmac, os, re, stat
+
+def read_key(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o007:
+            raise ValueError
+        key = f.read(66)
+        if not re.fullmatch(rb'[0-9a-f]{64}\n?', key):
+            raise ValueError
+        return key
+
+try:
+    broker = read_key('.local-signer/broker.key')
+    recorder = read_key('backup-control/local-signer.key')
+    if not hmac.compare_digest(broker, recorder):
+        raise ValueError
+except (OSError, ValueError):
+    raise SystemExit('Signer key files are invalid, insecure or do not match.')
+PY
+  echo 'Signer configuration, isolated network, local image and installed assets checked; no containers changed.'
   exit 0
 fi
 [[ "$#" == 0 ]] || { echo 'Usage: install-local-signer.sh [--check]' >&2; exit 1; }
@@ -118,6 +153,9 @@ install -m 600 .local-signer/broker.key "$tmp"
 setfacl -m "u:$uid:r--" "$tmp"
 printf '%s\n' "$revision" > "$stage/revision"
 ensure_signer_stopped
+# The marker is the completion record. Invalidate it before the first asset
+# replacement so an interrupted reinstall cannot pass the manual preflight.
+rm -f -- .local-signer/revision
 mv -T "$stage/ttl-live-api" .local-signer/ttl-live-api
 mv -T "$stage/webmssdk.js" .local-signer/webmssdk.js
 mv -T "$tmp" backup-control/local-signer.key
