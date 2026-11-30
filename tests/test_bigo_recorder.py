@@ -1,5 +1,9 @@
 import ssl
+import io
+import tempfile
 import unittest
+from pathlib import Path
+from contextlib import redirect_stderr
 
 from bigo import BigoError
 from bigo_recorder import (
@@ -11,6 +15,9 @@ from bigo_recorder import (
     _open_best_source,
     _SourceSample,
     _select_sample,
+    _write_chunk,
+    record,
+    main,
 )
 from unittest.mock import Mock, patch
 
@@ -24,6 +31,42 @@ class DummyResponse:
 
 
 class BigoRecorderTests(unittest.TestCase):
+    def test_short_writes_are_completed_or_fail_explicitly(self):
+        writer=Mock()
+        writer.write.side_effect=[2,3]
+        _write_chunk(writer,b'abcde')
+        self.assertEqual([bytes(c.args[0]) for c in writer.write.call_args_list],[b'abcde',b'cde'])
+        writer.write.side_effect=[0]
+        with self.assertRaises(OSError):_write_chunk(writer,b'abc')
+
+    def test_existing_destination_is_never_truncated_or_opened(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'existing.ts'
+            path.write_bytes(b'prior recording')
+            with patch('bigo_recorder.Streamlink') as session:
+                with self.assertRaises(FileExistsError):record('https://example.invalid/live',path)
+                session.assert_not_called()
+            self.assertEqual(path.read_bytes(),b'prior recording')
+
+    def test_destination_race_retains_existing_bytes_and_closes_reader(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'race.ts'
+            reader=Mock()
+            def open_source(*args):
+                path.write_bytes(b'other recording')
+                return reader
+            with patch('bigo_recorder.Streamlink'),patch('bigo_recorder._open_best_source',side_effect=open_source):
+                with self.assertRaises(FileExistsError):record('https://example.invalid/live',path)
+            self.assertEqual(path.read_bytes(),b'other recording')
+            reader.close.assert_called_once()
+            reader.read.assert_not_called()
+
+    def test_cli_does_not_log_signed_urls_in_exception_messages(self):
+        with patch('sys.argv',['bigo_recorder','--url','https://example.invalid/live','--output','fixture.ts']),patch('bigo_recorder.record',side_effect=OSError('https://example.invalid/live?token=private-fixture')),redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(),1)
+        self.assertNotIn('private-fixture',err.getvalue())
+        self.assertIn('OSError',err.getvalue())
+
     def test_separate_sources_skip_failed_candidate_and_keep_probe_bytes(self):
         reader = Mock()
         reader.read.return_value = b"remaining"

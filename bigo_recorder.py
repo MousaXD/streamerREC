@@ -303,12 +303,24 @@ def _open_best_source(session: Streamlink, urls: list[str], quality: str):
                     pass
 
 
+def _write_chunk(destination, chunk: bytes) -> None:
+    """Handle short writes without counting unwritten bytes as captured media."""
+    remaining = memoryview(chunk)
+    while remaining:
+        written = destination.write(remaining)
+        if not isinstance(written, int) or written <= 0 or written > len(remaining):
+            raise OSError("Could not complete recording write")
+        remaining = remaining[written:]
+
+
 def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", quality: str = "best",
            alternate_urls: tuple[str, ...] = ()) -> int:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise BigoError("BIGO media URL must be a valid HTTP or HTTPS URL")
 
+    if output.exists() or output.is_symlink():
+        raise FileExistsError("Capture destination already exists")
     output.parent.mkdir(parents=True, exist_ok=True)
 
     session = Streamlink()
@@ -347,12 +359,14 @@ def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", qual
     total = 0
     last_report = time.monotonic()
     try:
-        with output.open("wb", buffering=0) as destination:
+        # Exclusive creation also protects against a race after the preflight.
+        # Never truncate an existing capture, including a symlink target.
+        with output.open("xb", buffering=0) as destination:
             while True:
                 chunk = reader.read(256 * 1024)
                 if not chunk:
                     break
-                destination.write(chunk)
+                _write_chunk(destination, chunk)
                 total += len(chunk)
 
                 now = time.monotonic()
@@ -382,7 +396,15 @@ def main() -> int:
     try:
         return record(args.url, Path(args.output), args.proxy, args.cookies_file, args.quality, tuple(args.alternate_url))
     except Exception as exc:
-        print(f"[BIGO] recorder error: {exc}", file=sys.stderr, flush=True)
+        # HTTP/Streamlink errors can include signed media URLs or cookies.
+        # Keep diagnostics useful without persisting their raw messages.
+        if isinstance(exc, FileExistsError):
+            reason = "Capture destination already exists; existing media retained"
+        elif isinstance(exc, OSError) and exc.errno == 28:
+            reason = "Insufficient disk space"
+        else:
+            reason = type(exc).__name__
+        print(f"[BIGO] recorder error: {reason}", file=sys.stderr, flush=True)
         return 1
 
 
