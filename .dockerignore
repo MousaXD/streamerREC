@@ -9,6 +9,7 @@
 !network_policy.py
 !live_features.py
 !recording_library.py
+!media_metadata.py
 !index.html
 !squid.conf
 !Dockerfile.ingress

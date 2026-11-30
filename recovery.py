@@ -46,6 +46,9 @@ def recover_record(payload, root):
             record[key]=raw[key]
     if 'media_metadata' in raw:
         record['media_metadata']=validate_media_metadata(raw['media_metadata'])
+        measured_duration=record['media_metadata'].get('duration_seconds')
+        if measured_duration is not None and measured_duration!=record.get('duration_seconds'):
+            raise ValueError('Inconsistent measured media duration')
     for key,metric in (('viewer_samples','viewers'),('like_samples','total')):
         if key not in raw:continue
         values=raw[key]

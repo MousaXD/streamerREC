@@ -40,3 +40,10 @@ class RecoveryValidationTests(unittest.TestCase):
     def test_symlink_recovery_paths_fail_closed(self):
         (self.root/'_recovered').symlink_to(self.root/'_recovered',target_is_directory=True)
         with self.assertRaises(ValueError):self.recover()
+
+    def test_nested_media_duration_matches_authoritative_record_duration(self):
+        media={'duration_seconds':12.5,'width':1920,'height':1080}
+        self.assertEqual(self.recover(raw={**self.raw,'duration_seconds':12.5,'media_metadata':media})['media_metadata'],media)
+        for raw in ({**self.raw,'media_metadata':media},
+                    {**self.raw,'duration_seconds':12,'media_metadata':media}):
+            with self.assertRaises(ValueError):self.recover(raw=raw)
