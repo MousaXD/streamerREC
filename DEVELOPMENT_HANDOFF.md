@@ -1,3 +1,40 @@
+# StreamerREC development handoff — cycle 8
+
+**Date:** 2026-11-30 (Asia/Dubai). **Status:** focused release-blocker audit, compatibility fixes, live metadata continuity and exact candidate validation complete. Production upgrade deferred pending explicit maintenance authorization and safe operational coordination. Do not start another unrelated feature cycle to avoid this decision.
+
+## Actual checkpoint
+
+- Integration branch `integration/cycle-8`, baseline `ce93a8f`, candidate source `7da1d941ba270429103065e43dc5972b13e43a62`. Initial Cycle 7 checkpoint intact, no interrupted Cycle 8 work existed. Main/cached origin/main remain `d18984c804a6b769f9f04f9abaed6c6aadba464d`; running recorder remains original rollback image. All four services healthy. Final 12 channels, 218 recordings, 1 active, 75 receipts, 0 pending jobs, SQLite integrity OK. Disk 96%, 23,213,547,520 bytes available at final preflight. No production restart, monitoring change, drain activation or push.
+- New private online SQLite snapshot `.deployment-snapshots/online-20261130T191209Z-wcEDgh/state.sqlite3`, 749568 bytes, file 0600/parent 0700, verified/fsynced; compared with Cycle 3 snapshot (208 recordings, 11 channels, 75 receipts). All prior channel/recording IDs and receipt identities preserved, zero missing/changed. No remote object integrity verification. Snapshot is an observation, not a current pre-upgrade backup; take another immediately before authorized upgrade. Never publish snapshot or restore it over newer state.
+- Actual corrected preflight candidate/rollback hashes, recorder isolation, health/integrity and transfer-idle sample passed. Exit 2: active recording, no durable drain, unknown transcription, unknown all-worker activity and unconfirmed worker candidate identity. No unsafe legacy diagnostic probes after hazard identified. Legacy worker stage directory absent at observation; prior status probes in earlier cycles could have triggered age-based deletion; historical stage deletion cannot be established. Do not claim no earlier side effect. No new known media deletion during this cycle.
+
+## Four-agent results
+
+| Role | Work | Original commit | Integrated commit |
+| --- | --- | --- | --- |
+| Backend | Exact legacy admission characterization; strict safe ping negotiation for storage/transcription status | `7f67fcb`, `2494069` | `0d48b56`, `8a5731b` |
+| Frontend | Exact legacy operator controls/checklist; no speculative UI behavior | `dd68c21` | `3729c77` |
+| Security | Aggregate storage and offline Rust build feasibility audit | `18cdeda` | `67af0ff` |
+| QA | Safe capability advertisement; real disposable worker cross-version protocol/receipt tests | `64862cc` | `dcbed8d` |
+| Lead | Live snapshot continuity, safe preflight, runbook and integration | `90af32b`, `00db52d`, `7da1d94` | same |
+
+Legacy exact d18984c image source SHA matched Git. Four opt-in characterization tests demonstrate in-flight monitoring can admit after disable, manual admission ignores automation settings, awaited backup validation can fall through to sync after pause, and zero health active count omits finalization. Source audit also confirms sleeping retry can admit after pause; raising disk reserve can stop active capture and trigger cleanup. Legacy/candidate UI saveSettings helper has no call sites (global toggle UI is not evidence of persisted settings). See `docs/legacy-admission-audit.md`, `docs/operator-upgrade-checklist.md`, `docs/worker-upgrade-audit.md`, `docs/release-storage-audit.md` and updated deployment runbook. No supported race-free legacy first-upgrade admission lock. No hidden state writes, process injection, reserve hack or forced stop.
+
+Worker compatibility: real local Rclone fixture legacy -> candidate -> legacy preserved receipt verification, playback and restoration, and reproduced old unsupported/status request age-reaping synthetic stage. New ping advertises exact integer `worker_status_protocol:1`; preflight and candidate storage/transcription status only probe after positive advertisement, otherwise unknown/503. Ping alone on legacy confirms transfer-idle sample, not transcription/playback. Separate RPCs are advisory, not atomic peer-version lock; coordinate restart. Safe live Unix peer observation matches systemd PID, legacy worker lacks capability; historical source blobs bfff29e/d18984c identical and available, loaded bytes not independently attested. Current checkout changed since service start. Worker service not restarted. No rollback of old worker while pending new stage work. Prior unsupported/transcription status probes were not strictly read-only; current stage absent and no history available to establish their effects.
+
+Storage audit: root/Docker/tmp/Cargo same filesystem, sampled 21.79 GiB free vs 20 GiB recorder source-layer floor, ~2.25 GiB RAM available. Docker image/cache/volume reclaimable estimates overlap and do not authorize cleanup. Scoped cache lacks observed compiled reqwest artifacts; offline broker graph 184 unique package rows, full workspace resolution fails missing bindgen 0.72.1. No large Rust build, no deletion, no defensible measured full build peak. Need separate suitable build capacity and dependency provisioning. Cycle 7 signer source candidates remain uncompiled, no pin change or provider attempts.
+
+## Validation and candidate
+
+- Final full isolated source regression 374 discovered, 353 pass, 21 skips. Separate exact legacy image 4/4, host backup 19/19 (4 overlap, 15 cover skips), actual host worker compatibility 2/2. Combined **374 unique Python tests passed**, zero remaining skips across appropriate runs. Three synthetic browser suites pass. Diff check pass. Account browser fixture not rerun, remote CI not run. Host Rclone local fixtures use empty config and scrubbed env, not network-isolated. No live provider/cloud tests or new Rust compilation this cycle.
+- Candidate `streamerrec-streamrec:candidate-7da1d94`, ID `sha256:e7a08bd8fd00c512236284d699e140a1762d06066cb9d90ecaef0e8cec50b9e2`, 1,032,099,102 bytes; all 19 runtime SHA256 matched committed Git, original preserved base plus source layer and same runtime config except revision label. No dependency rebuild/network pull/latest retag. Hardened lifecycle and original -> exact candidate -> original rehearsal on disposable labelled volume passed (local MP4 checksum, IDs and both receipt sets preserved); volume removed only after ownership check, final fixture volume query empty. Candidate offline real FFmpeg capture, viewer/like timeline, authenticated range, maintenance drain during active synthetic capture and persistence across restart/release all pass. Not a real production migration. Host worker source separate, not included in image.
+
+## Required decision — no more unrelated cycles
+
+The tested recorder/worker candidate is ready for coordinated maintenance, not yet deployed. Legacy has no reliable non-interrupting admission gate. User's generic continuation request does not explicitly authorize interruption of the active recording or monitoring preference changes. Obtain explicit authorization for a coordinated maintenance window accepting possible missed/new capture and interruption risk if necessary; if no interruption permitted, require verified natural quiescence and defer unless it can be positively established. Preserve original settings, worker rollback source/config, fresh snapshot, verify all work/worker activity and storage. Do not infer authorization from repeated resume requests; no automatic restart or setting changes. Validate post-deployment identities, health and genuine behavior before remote sync. Signer full offline compile/proxy integration/gifts/multiroom and real cloud restoration remain unresolved; separate adequate build/storage and provider authorization needed. No background work claimed.
+
+---
+
 # StreamerREC development handoff — cycle 7
 
 **Date:** 2026-11-30 (Asia/Dubai). **Status:** four-agent improvements integrated and tested; latest recorder candidate, original-to-candidate upgrade and rollback rehearsals verified. Production replacement remains gated. Previous cycles preserved below.
