@@ -1622,7 +1622,10 @@ def _capture_candidate(workspace, stem, preferred, *, exact=False):
 
 def _publish_capture(source, identity, target):
     """Publish atomically without replacing an existing destination."""
-    fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    # Windows os.fsync uses _commit/FlushFileBuffers, which requires write access.
+    # Open existing media without creating, truncating or writing to it.
+    access = os.O_RDWR if IS_WINDOWS else os.O_RDONLY
+    fd = os.open(source, access | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size or [info.st_dev, info.st_ino] != identity:
