@@ -2,12 +2,14 @@
 from __future__ import annotations
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import socketserver
 import stat
 import subprocess
@@ -20,6 +22,10 @@ from recording_library import MEDIA_SUFFIXES
 from offline_transcription import configured_engine, transcribe_file
 
 MAX_REQUEST = 16 * 1024 * 1024
+MAX_STAT_OUTPUT = 64 * 1024
+MAX_CATALOG_OUTPUT = 32 * 1024 * 1024
+MAX_REMOTE_RANGE = 4 * 1024 * 1024
+MAX_RECEIPT_BYTES = 2**63-2
 SAFE_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}\Z')
 SAFE_PART = re.compile(r'[a-zA-Z0-9_.-]{1,180}\Z')
 DIGEST = re.compile(r'[0-9a-f]{32}\Z')
@@ -67,6 +73,45 @@ def signature(path):
     return [s.st_size, s.st_mtime_ns, s.st_ino]
 
 
+def file_identity(info):
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+@contextmanager
+def pinned_file(path, size=None, *, limit=None):
+    """Do not follow a leaf symlink, read a FIFO, or trust a replaced inode."""
+    before=path.lstat()
+    if (not stat.S_ISREG(before.st_mode) or before.st_size<=0
+            or size is not None and before.st_size!=size
+            or limit is not None and before.st_size>limit):
+        raise RuntimeError('Invalid backup file')
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as stream:
+        opened=os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or file_identity(opened)!=file_identity(before):
+            raise RuntimeError('Backup file changed')
+        yield stream,before
+        if (file_identity(os.fstat(stream.fileno()))!=file_identity(before)
+                or file_identity(path.lstat())!=file_identity(before)):
+            raise RuntimeError('Backup file changed')
+
+
+def bounded_digest(stream,size,deadline):
+    """Hash at most receipt size + 1, checking time between reads."""
+    h=hashlib.md5(usedforsecurity=False)
+    remaining=size
+    while remaining:
+        if time.monotonic()>=deadline:
+            raise RuntimeError('Backup verification timed out')
+        block=stream.read(min(remaining,1024*1024))
+        if not block:
+            raise RuntimeError('Backup size mismatch')
+        h.update(block);remaining-=len(block)
+    if stream.read(1):
+        raise RuntimeError('Backup size mismatch')
+    return h.hexdigest()
+
+
 def component(value):
     return re.sub(r'[^a-zA-Z0-9_.-]', '_', str(value or 'unknown'))[:100].strip('.') or 'unknown'
 
@@ -77,7 +122,7 @@ class BackupWorker:
         self.playback_cache = {}
         self.playback_lock = threading.Lock()
         self.remote_cache = {}
-        self.remote_slots = threading.BoundedSemaphore(2)
+        self.playback_slots = threading.BoundedSemaphore(2)
         self.progress_lock = threading.Lock()
         self.transfer_progress = None
         self.transcription_lock = threading.Lock()
@@ -86,48 +131,111 @@ class BackupWorker:
         with self.progress_lock:
             return dict(self.transfer_progress) if self.transfer_progress else None
 
-    def _copy(self, args, timeout):
+    def _stream_command(self, command, timeout, consume, *, progress=False):
+        """Read one bounded pipe under a wall-clock deadline; discard the other.
+
+        Callers own their output budgets. No diagnostic output or command
+        arguments are returned to clients on error.
+        """
+        proc=None
+        success=False
+        deadline=time.monotonic()+timeout
+        try:
+            proc=subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL if progress else subprocess.PIPE,
+                stderr=subprocess.PIPE if progress else subprocess.DEVNULL,
+                start_new_session=True)
+            stream=proc.stderr if progress else proc.stdout
+            with selectors.DefaultSelector() as selector:
+                selector.register(stream,selectors.EVENT_READ)
+                while True:
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0 or not selector.select(remaining):
+                        raise RuntimeError('Backup operation timed out')
+                    block=os.read(stream.fileno(),65536)
+                    if not block:
+                        break
+                    consume(block)
+            if proc.wait(timeout=max(0,deadline-time.monotonic())):
+                raise RuntimeError('Backup destination unavailable or operation failed')
+            success=True
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('Backup operation timed out') from None
+        except OSError:
+            raise RuntimeError('Backup destination unavailable or operation failed') from None
+        finally:
+            if proc is not None:
+                if not success:
+                    try: os.killpg(proc.pid,signal.SIGKILL)
+                    except ProcessLookupError: pass
+                    try: proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired: pass
+                stream=proc.stderr if progress else proc.stdout
+                if stream is not None: stream.close()
+
+    def _bounded_output(self, args, *, timeout, limit):
+        output=bytearray()
+        def consume(block):
+            if len(output)+len(block)>limit:
+                raise RuntimeError('Backup response exceeds size limit')
+            output.extend(block)
+        self._stream_command([self.executable,'--retries','1','--low-level-retries','1',
+            '--contimeout','10s','--timeout','30s',*args],timeout,consume)
+        return bytes(output)
+
+    def _copy(self, args, timeout, file_limit=None):
         """Parse only numeric rclone stats; never expose filenames or credentials."""
+        prefix=[]
+        if file_limit is not None:
+            # A changing remote can exceed the size checked by lsjson. A
+            # process file-size limit caps the private restore output even if
+            # the provider ignores rclone's transfer budget.
+            limiter=shutil.which('prlimit')
+            if limiter is None:
+                raise RuntimeError('Bounded restore requires prlimit')
+            prefix=[limiter,f'--fsize={file_limit}:{file_limit}','--']
         with self.progress_lock:
             self.transfer_progress={'bytes':0,'total_bytes':None,'speed':None,'eta_seconds':None,'updated_at':time.time()}
-        proc=None
-        reader=None
-        def read_stats():
-            for line in iter(lambda:proc.stderr.readline(65536),b''):
+        pending=bytearray()
+        dropping=False
+        def read_stats(block):
+            nonlocal dropping
+            # Never retain an arbitrarily long log line, even without LF.
+            lines=block.split(b'\n')
+            for index,line in enumerate(lines):
+                complete=index<len(lines)-1
+                if len(pending)+len(line)>65536:
+                    dropping=True
+                    pending.clear()
+                if not dropping: pending.extend(line)
+                if not complete: continue
                 try:
-                    stats=json.loads(line).get('stats')
+                    if dropping: continue
+                    stats=json.loads(pending).get('stats')
                     if not isinstance(stats,dict):continue
                     def numeric(key):
                         v=stats.get(key)
-                        return v if type(v) in (int,float) and math.isfinite(v) and v>=0 else None
+                        return v if type(v) in (int,float) and 0<=v<=2**63-1 else None
                     progress={'bytes':numeric('bytes'),'total_bytes':numeric('totalBytes'),
                               'speed':numeric('speed'),'eta_seconds':numeric('eta'),'updated_at':time.time()}
                     with self.progress_lock:self.transfer_progress=progress
-                except (ValueError,TypeError,AttributeError):continue
+                except (ValueError,TypeError,AttributeError,RecursionError):continue
+                finally:
+                    pending.clear();dropping=False
         try:
-            proc=subprocess.Popen([self.executable,'--retries','1','--low-level-retries','2',
+            self._stream_command([*prefix,self.executable,'--retries','1','--low-level-retries','2',
                 '--contimeout','10s','--timeout','60s','--stats','1s','--stats-log-level','NOTICE',
-                '--use-json-log',*args],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
-            reader=threading.Thread(target=read_stats,daemon=True);reader.start()
-            if proc.wait(timeout=timeout):
-                raise RuntimeError('Backup destination unavailable or operation failed')
+                '--transfers','1','--checkers','2','--multi-thread-streams','2','--buffer-size','8Mi',
+                '--use-json-log',*args],timeout,read_stats,progress=True)
             return ''
         finally:
-            if proc is not None:
-                if proc.poll() is None:
-                    proc.kill();proc.wait()
-                if reader is not None:reader.join()
-                proc.stderr.close()
             with self.progress_lock:self.transfer_progress=None
 
-    def run(self, *args, timeout=120):
+    def run(self, *args, timeout=120, file_limit=None):
         if args and args[0]=='copyto':
-            return self._copy(args,timeout)
-        result = subprocess.run([self.executable, '--retries', '1', '--low-level-retries', '2', '--contimeout', '10s', '--timeout', '60s', *args],
-                                capture_output=True, text=True, timeout=timeout, check=False)
-        if result.returncode:
-            raise RuntimeError('Backup destination unavailable or operation failed')
-        return result.stdout
+            return self._copy(args,timeout,file_limit)
+        limit=MAX_CATALOG_OUTPUT if args and args[0]=='lsjson' and '--recursive' in args else MAX_STAT_OUTPUT
+        return self._bounded_output(args,timeout=timeout,limit=limit).decode('utf-8')
 
     def remotes(self):
         return [s for s in self.run('listremotes', timeout=15).splitlines() if re.fullmatch(r'[A-Za-z0-9_. -]+:', s)]
@@ -219,6 +327,8 @@ class BackupWorker:
         return destination
 
     def target_file(self, destination, relative):
+        if not isinstance(relative,str) or len(relative)>1024:
+            raise ValueError('Invalid backup object path')
         parts=relative.split('/')
         if not parts or parts[0]!='StreamRec' or any(not SAFE_PART.fullmatch(p) or p in ('.','..') for p in parts):
             raise ValueError('Invalid backup object path')
@@ -240,10 +350,20 @@ class BackupWorker:
     def stat_matches(self, destination, relative, md5, size):
         target=self.target_file(destination,relative)
         try:
+            if destination.startswith('/'):
+                info=Path(target).lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size!=size:
+                    return False
             data=json.loads(self.run('lsjson','--stat','--hash','--hash-type','MD5','--',target,timeout=90))
-        except (RuntimeError,ValueError,subprocess.TimeoutExpired):
+        except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired,RecursionError):
             return False
-        return not data.get('IsDir') and data.get('Size')==size and str({k.lower():v for k,v in data.get('Hashes',{}).items()}.get('md5','')).lower()==md5
+        if not isinstance(data,dict) or data.get('IsDir') is not False or type(data.get('Size')) is not int or data['Size']!=size:
+            return False
+        hashes=data.get('Hashes')
+        if not isinstance(hashes,dict):
+            return False
+        matches=[value for key,value in hashes.items() if key.lower()=='md5']
+        return len(matches)==1 and isinstance(matches[0],str) and matches[0].lower()==md5
 
     def copy_verified(self, path, destination, relative, md5, size):
         if not self.stat_matches(destination,relative,md5,size):
@@ -260,19 +380,41 @@ class BackupWorker:
             raise ValueError('Metadata is too large')
         return payload
 
-    def verify(self, ref):
-        target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
+    def validate_receipt(self,ref,*,playback=False):
+        if not isinstance(ref,dict):
+            raise ValueError('Invalid backup receipt')
         for path, md5, size in ((ref['media'],ref['md5'],ref['bytes']),(ref['metadata'],ref['metadata_md5'],ref['metadata_bytes'])):
-            if not isinstance(md5,str) or not DIGEST.fullmatch(md5) or type(size) is not int or size<=0:
+            if (not isinstance(path,str) or not 0<len(path)<=1024
+                    or not isinstance(md5,str) or not DIGEST.fullmatch(md5)
+                    or type(size) is not int or not 0<size<=MAX_RECEIPT_BYTES):
                 raise ValueError('Invalid backup receipt')
+        parts=self.catalog_parts(ref['metadata'])
+        media_parts=ref['media'].split('/')
+        if (ref['metadata_bytes']>MAX_REQUEST or parts[4]!=ref['md5']
+                or parts[5]!='recording-'+ref['metadata_md5']+'.json'
+                or media_parts[:-1]!=parts[:-1] or not SAFE_PART.fullmatch(media_parts[-1])
+                or media_parts[-1] in ('.','..') or media_parts[-1]==parts[5]
+                or re.fullmatch(r'recording-[0-9a-f]{32}\.json',media_parts[-1])
+                or playback and Path(media_parts[-1]).suffix.lower() not in MEDIA_SUFFIXES):
+            raise ValueError('Invalid content-addressed backup paths')
+
+    def _verify_target(self,ref,target):
+        for path, md5, size in ((ref['media'],ref['md5'],ref['bytes']),(ref['metadata'],ref['metadata_md5'],ref['metadata_bytes'])):
             if not self.stat_matches(target,path,md5,size): return False
         return True
 
+    def verify(self, ref):
+        self.validate_receipt(ref)
+        target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
+        identity=self.identity(target)
+        return self._verify_target(ref,target) and self.identity(target)==identity
+
     def replicate(self, ref, destination, identity=None):
         """Copy an existing verified backup to another configured destination."""
+        self.validate_receipt(ref)
         source=self.checked_destination(ref['destination'],ref.get('destination_identity'))
         target=self.checked_destination(destination,identity)
-        if not self.verify(ref): raise RuntimeError('Source backup failed verification')
+        if not self._verify_target(ref,source): raise RuntimeError('Source backup failed verification')
         target_identity=self.identity(target)
         for path, md5, size in ((ref['media'],ref['md5'],ref['bytes']),(ref['metadata'],ref['metadata_md5'],ref['metadata_bytes'])):
             if not self.stat_matches(target,path,md5,size):
@@ -304,7 +446,13 @@ class BackupWorker:
                   if not p.is_symlink() and p.resolve()==p and p.is_file())
         else:
             root=target+('' if target.endswith(':') else '/')+'StreamRec'
-            data=json.loads(self.run('lsjson','--recursive','--files-only','--include','recording-*.json','--',root,timeout=180))
+            try:
+                data=json.loads(self.run('lsjson','--recursive','--files-only','--include','recording-*.json','--',root,timeout=180))
+            except (ValueError,RecursionError):
+                raise RuntimeError('Invalid backup catalog response') from None
+            if not isinstance(data,list) or any(not isinstance(row,dict) or not isinstance(row.get('Path'),str)
+                    or not isinstance(row.get('ModTime',''),str) for row in data):
+                raise RuntimeError('Invalid backup catalog response')
             rows=(('StreamRec/'+row['Path'],row.get('ModTime',''),row.get('Size',0)) for row in data)
         for relative,modified,size in rows:
             try: parts=self.catalog_parts(relative)
@@ -324,18 +472,16 @@ class BackupWorker:
         obj=self.target_file(target,relative)
         if target.startswith('/'):
             path=Path(obj)
-            if path.stat().st_size>MAX_REQUEST: raise ValueError('Metadata is too large')
-            with path.open('rb') as stream:
+            with pinned_file(path,limit=MAX_REQUEST) as (stream,_):
                 payload=stream.read(MAX_REQUEST+1)
         else:
             # Limit the provider response to the largest supported metadata document.
-            proc=subprocess.run([self.executable,'--retries','1','--low-level-retries','1','--contimeout','10s','--timeout','60s','cat','--count',str(MAX_REQUEST+1),'--',obj],capture_output=True,timeout=120)
-            if proc.returncode: raise RuntimeError('Metadata could not be read')
-            payload=proc.stdout
+            payload=self._bounded_output(('cat','--count',str(MAX_REQUEST+1),'--',obj),timeout=120,limit=MAX_REQUEST)
         md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
         if len(payload)>MAX_REQUEST or parts[5]!='recording-'+md5+'.json':
             raise ValueError('Metadata checksum mismatch')
-        data=json.loads(payload)
+        try: data=json.loads(payload)
+        except (ValueError,RecursionError): raise ValueError('Invalid recording metadata') from None
         if not isinstance(data,dict) or data.get('schema')!=1 or not isinstance(data.get('recording'),dict):
             raise ValueError('Unsupported metadata schema')
         media=data.get('media')
@@ -354,96 +500,76 @@ class BackupWorker:
         Remote verification is a provider-reported object check, not a
         per-block checksum. Recheck periodically during playback.
         """
-        if type(offset) is not int or type(count) is not int or offset<0 or not 1<=count<=4*1024*1024:
+        if type(offset) is not int or type(count) is not int or offset<0 or not 1<=count<=MAX_REMOTE_RANGE:
             raise ValueError('Invalid playback range')
-        if type(ref.get('bytes')) is not int or not 0<=offset<ref['bytes']:
+        self.validate_receipt(ref,playback=True)
+        if offset>=ref['bytes']:
             raise ValueError('Invalid media receipt')
-        if not DIGEST.fullmatch(str(ref.get('md5',''))) or not DIGEST.fullmatch(str(ref.get('metadata_md5',''))):
-            raise ValueError('Invalid backup checksum')
-        parts=self.catalog_parts(ref['metadata'])
-        if (parts[4]!=ref['md5'] or parts[5]!='recording-'+ref['metadata_md5']+'.json'
-                or ref['media'].rsplit('/',1)[0]!=ref['metadata'].rsplit('/',1)[0]
-                or Path(ref['media']).suffix.lower() not in MEDIA_SUFFIXES):
-            raise ValueError('Invalid content-addressed backup paths')
-        if not self.remote_slots.acquire(blocking=False):
-            raise RuntimeError('Remote playback busy; retry')
+        target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
+        media=self.target_file(target,ref['media'])
+        meta=self.target_file(target,ref['metadata'])
+        key=(media,meta,ref['md5'],ref['metadata_md5'],ref['bytes'],ref['metadata_bytes'])
         try:
-            # A configured remote only; no inline rclone connection strings.
-            target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
-            media=self.target_file(target,ref['media'])
-            meta=self.target_file(target,ref['metadata'])
-            key=(media,meta,ref['md5'],ref['metadata_md5'],ref['bytes'],ref['metadata_bytes'])
             with self.playback_lock:
                 checked=self.remote_cache.get(key,0)
             if time.monotonic()-checked>60 or not checked:
-                if not self.verify(ref):
-                    with self.playback_lock:self.remote_cache.pop(key,None)
+                if not self._verify_target(ref,target):
                     raise RuntimeError('Remote backup failed verification')
                 with self.playback_lock:
                     if len(self.remote_cache)>=32:self.remote_cache.clear()
                     self.remote_cache[key]=time.monotonic()
             count=min(count,ref['bytes']-offset)
-            proc=subprocess.Popen([self.executable,'--retries','1','--low-level-retries','1',
-                '--contimeout','10s','--timeout','30s','cat','--offset',str(offset),'--count',str(count),
-                '--',media],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-            result=[]
-            def bounded_read():
-                result.append(proc.stdout.read(count+1))
-            reader=threading.Thread(target=bounded_read,daemon=True)
-            reader.start()
-            try:
-                proc.wait(timeout=60)
-                reader.join()
-                if proc.returncode or not result or len(result[0])!=count:
-                    raise RuntimeError('Remote playback range unavailable')
-                return {'data':base64.b64encode(result[0]).decode('ascii')}
-            except BaseException:
-                with self.playback_lock:self.remote_cache.pop(key,None)
-                raise
-            finally:
-                if proc.poll() is None:
-                    proc.kill();proc.wait()
-                reader.join();proc.stdout.close()
-        finally:
-            self.remote_slots.release()
+            data=self._bounded_output(('cat','--offset',str(offset),'--count',str(count),'--',media),timeout=60,limit=count)
+            if len(data)!=count:
+                raise RuntimeError('Remote playback range unavailable')
+            # Only a complete small object can be checked against the
+            # receipt with the bytes already returned. A partial range
+            # still has no independent per-block integrity proof.
+            if offset==0 and count==ref['bytes'] and hashlib.md5(data,usedforsecurity=False).hexdigest()!=ref['md5']:
+                raise RuntimeError('Remote playback checksum mismatch')
+            return {'data':base64.b64encode(data).decode('ascii')}
+        except BaseException:
+            with self.playback_lock:self.remote_cache.pop(key,None)
+            raise
 
     def read_range(self, ref, offset, count):
-        if ref['destination'].startswith('/'):
-            return self.local_read(ref,offset,count)
-        return self.remote_read(ref,offset,count)
+        if not self.playback_slots.acquire(blocking=False):
+            raise RuntimeError('Backup playback busy; retry')
+        try:
+            if ref['destination'].startswith('/'):
+                return self.local_read(ref,offset,count)
+            return self.remote_read(ref,offset,count)
+        finally:
+            self.playback_slots.release()
 
     def local_read(self, ref, offset, count):
         """Bounded read of a checksum-verified immutable backup on a host mount."""
         if type(offset) is not int or type(count) is not int or offset < 0 or not 1 <= count <= 512 * 1024:
             raise ValueError('Invalid playback range')
+        self.validate_receipt(ref,playback=True)
+        if offset>=ref['bytes']:
+            raise ValueError('Invalid media receipt')
         target = self.checked_destination(ref['destination'], ref.get('destination_identity'))
         if not target.startswith('/'):
             raise ValueError('Direct playback requires a mounted folder')
-        if not DIGEST.fullmatch(str(ref.get('md5',''))) or not DIGEST.fullmatch(str(ref.get('metadata_md5',''))):
-            raise ValueError('Invalid backup checksum')
         media = Path(self.target_file(target,ref['media']))
         meta = Path(self.target_file(target,ref['metadata']))
-        if media.parent != meta.parent or media.parent.name != ref['md5'] or meta.name != 'recording-'+ref['metadata_md5']+'.json':
-            raise ValueError('Invalid content-addressed backup paths')
-        if media.suffix.lower() not in MEDIA_SUFFIXES or type(ref.get('bytes')) is not int or ref['bytes'] <= 0 or offset >= ref['bytes']:
-            raise ValueError('Invalid media receipt')
         key=(str(media),str(meta),ref['md5'],ref['metadata_md5'])
-        def snapshot():
-            return tuple((x.stat().st_dev,x.stat().st_ino,x.stat().st_size,x.stat().st_mtime_ns,x.stat().st_ctime_ns) for x in (media,meta))
-        with self.playback_lock:
-            before=snapshot()
-            if before[0][2]!=ref['bytes'] or before[1][2]!=ref['metadata_bytes']:
-                raise RuntimeError('Backup size mismatch')
-            cached=self.playback_cache.get(key)
+        deadline=time.monotonic()+270
+        identity=self.identity(target)
+        with pinned_file(media,ref['bytes']) as (f,media_info), pinned_file(meta,ref['metadata_bytes']) as (m,meta_info):
+            before=(file_identity(media_info),file_identity(meta_info))
+            with self.playback_lock: cached=self.playback_cache.get(key)
             if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
-                if digest(media)!=ref['md5'] or digest(meta)!=ref['metadata_md5'] or snapshot()!=before:
+                if bounded_digest(f,ref['bytes'],deadline)!=ref['md5'] or bounded_digest(m,ref['metadata_bytes'],deadline)!=ref['metadata_md5']:
                     raise RuntimeError('Backup checksum mismatch')
+            f.seek(offset);data=f.read(min(count,ref['bytes']-offset))
+        if self.identity(target)!=identity or len(data)!=min(count,ref['bytes']-offset):
+            raise RuntimeError('Backup changed during playback')
+        with self.playback_lock:
+            if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
                 if len(self.playback_cache)>=64:self.playback_cache.clear()
                 self.playback_cache[key]=(before,time.monotonic())
-        with media.open('rb') as f:
-            f.seek(offset);data=f.read(min(count,ref['bytes']-offset))
-        if snapshot()!=before or len(data)!=min(count,ref['bytes']-offset):
-            raise RuntimeError('Backup changed during playback')
         return {'data':base64.b64encode(data).decode('ascii')}
 
     def stage_directory(self, *, create=False):
@@ -548,7 +674,11 @@ class BackupWorker:
     def restore(self, ref, token):
         if not isinstance(token,str) or not DIGEST.fullmatch(token):
             raise ValueError('Invalid restore token')
-        if not self.verify(ref):
+        self.validate_receipt(ref)
+        target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
+        identity=self.identity(target)
+        deadline=time.monotonic()+7450
+        if not self._verify_target(ref,target) or self.identity(target)!=identity:
             raise RuntimeError('Backup could not be verified')
         stage=self.stage_directory(create=True)
         stage_info=stage.lstat()
@@ -562,14 +692,15 @@ class BackupWorker:
         # cleanup is confined to this fresh private workspace.
         with tempfile.TemporaryDirectory(prefix='.restore-',dir=stage) as folder:
             private=Path(folder)/'download.media'
-            target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
-            self.run('copyto','--immutable','--checksum','--',self.target_file(target,ref['media']),str(private),timeout=7200)
-            before=private.lstat()
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1 or before.st_size!=ref['bytes'] or digest(private)!=ref['md5']:
-                raise RuntimeError('Restored file did not match backup checksum')
-            after=private.lstat()
-            if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
-                raise RuntimeError('Restored file changed during verification')
+            self.run('copyto','--immutable','--checksum','--max-transfer',str(ref['bytes']+1)+'B',
+                     '--cutoff-mode','HARD','--',self.target_file(target,ref['media']),str(private),
+                     timeout=min(7200,deadline-time.monotonic()),file_limit=ref['bytes'])
+            with pinned_file(private,ref['bytes']) as (stream,before):
+                if before.st_nlink!=1 or bounded_digest(stream,ref['bytes'],deadline)!=ref['md5']:
+                    raise RuntimeError('Restored file did not match backup checksum')
+                os.fsync(stream.fileno())
+            if self.identity(target)!=identity:
+                raise RuntimeError('Destination filesystem changed')
             current_stage=self.stage_directory()
             if current_stage is None:
                 raise RuntimeError('Restore staging directory changed')

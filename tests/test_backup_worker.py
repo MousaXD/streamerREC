@@ -127,6 +127,59 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                     server.shutdown();thread.join(5)
             self.assertEqual(results,[{'ok':True,'data':'fixture'}])
 
+    def test_rclone_stdout_limit_and_deadline(self):
+        import sys
+        tool=self.base/'rclone-fixture'
+        tool.write_text('#!'+sys.executable+'\nimport os,time\nos.write(2,b"x"*131072)\nos.write(1,b"x"*131072)\ntime.sleep(10)\n')
+        tool.chmod(0o700)
+        self.worker.executable=str(tool)
+        with self.assertRaisesRegex(RuntimeError,'size limit'):
+            self.worker._bounded_output(('fixture',),timeout=5,limit=64)
+        tool.write_text('#!'+sys.executable+'\nimport time\ntime.sleep(10)\n')
+        with self.assertRaisesRegex(RuntimeError,'timed out'):
+            self.worker._bounded_output(('fixture',),timeout=.2,limit=64)
+
+    def test_strict_stat_response_and_receipt_validation_before_remote_io(self):
+        ref={'destination':'fixture:folder','media':'StreamRec/TikTok/user/r1/'+'a'*32+'/media.mp4',
+             'metadata':'StreamRec/TikTok/user/r1/'+'a'*32+'/recording-'+'b'*32+'.json',
+             'md5':'a'*32,'metadata_md5':'b'*32,'bytes':1,'metadata_bytes':1}
+        for changed in ({'metadata_bytes':True},{'metadata_bytes':backup_worker.MAX_REQUEST+1},
+                        {'media':'StreamRec/TikTok/user/other/'+'a'*32+'/media.mp4'},
+                        {'md5':'c'*32},{'bytes':10**100}):
+            with patch.object(self.worker,'checked_destination') as destination:
+                with self.assertRaises(ValueError): self.worker.verify({**ref,**changed})
+                destination.assert_not_called()
+        good={'IsDir':False,'Size':1,'Hashes':{'MD5':'A'*32}}
+        for value in (None, [], {'Size':1,'Hashes':{'MD5':'a'*32}},
+                      {**good,'Size':True},{**good,'Size':1.0},{**good,'Hashes':None},
+                      {**good,'Hashes':{'MD5':'a'*32,'md5':'b'*32}},good):
+            with patch.object(self.worker,'run',return_value=json.dumps(value)):
+                self.assertEqual(self.worker.stat_matches('fixture:folder',ref['media'],'a'*32,1),value is good)
+
+    def test_playback_admission_is_shared_between_local_and_remote(self):
+        import threading
+        release=threading.Event()
+        entered=threading.Barrier(3)
+        def blocked(*args):
+            entered.wait(timeout=3);release.wait(3)
+            return {'data':'fixture'}
+        self.worker.local_read=blocked
+        self.worker.remote_read=blocked
+        results=[]
+        threads=[threading.Thread(target=lambda destination=destination:results.append(
+            self.worker.read_range({'destination':destination},0,1))) for destination in ('/fixture','fixture:')]
+        for thread in threads:thread.start()
+        try:
+            entered.wait(timeout=3)
+            with self.assertRaisesRegex(RuntimeError,'playback busy'):
+                self.worker.read_range({'destination':'/fixture'},0,1)
+        finally:
+            release.set()
+            for thread in threads:thread.join(5)
+        self.assertEqual(results,[{'data':'fixture'}]*2)
+        with patch.object(self.worker,'remote_read',return_value={'data':'next'}):
+            self.assertEqual(self.worker.read_range({'destination':'fixture:'},0,1),{'data':'next'})
+
 @unittest.skipUnless(HAS_WORKER and shutil.which('rclone'),'Host worker integration requires rclone and host source')
 class WorkerTests(unittest.TestCase):
     def setUp(self):
@@ -330,13 +383,55 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(self.worker.verify(ref))
             response=self.worker.execute({'op':'read_range','ref':ref,'offset':11,'count':200})
             self.assertEqual(base64.b64decode(response['data']),self.media.read_bytes()[11:211])
+            response=self.worker.execute({'op':'read_range','ref':ref,'offset':ref['bytes']-3,'count':200})
+            self.assertEqual(base64.b64decode(response['data']),self.media.read_bytes()[-3:])
             self.assertTrue(self.worker.remote_cache)
-            self.worker.remote_cache.clear()
+            # The cached provider stat does not prove a partial range. A
+            # complete small object can nevertheless be hashed independently.
             (self.dest/'test'/ref['media']).write_bytes(b'!'*self.media.stat().st_size)
+            with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                self.worker.execute({'op':'read_range','ref':ref,'offset':0,'count':ref['bytes']})
+            self.assertFalse(self.worker.remote_cache)
+            self.worker.remote_cache.clear()
             with self.assertRaises(RuntimeError):
                 self.worker.execute({'op':'read_range','ref':ref,'offset':11,'count':200})
             with self.assertRaises(ValueError):
                 self.worker.execute({'op':'read_range','ref':ref,'offset':0,'count':5*1024*1024})
+
+    def test_alias_restore_rejects_size_or_checksum_change_after_verification(self):
+        import uuid
+        name='fixture'+uuid.uuid4().hex
+        prefix='RCLONE_CONFIG_'+name.upper()
+        with patch.dict(os.environ,{prefix+'_TYPE':'alias',prefix+'_REMOTE':str(self.dest)}):
+            ref=self.worker.execute({'op':'sync','source':self.media.name,'destination':name+':test','metadata':self.meta})['ref']
+            backup=self.dest/'test'/ref['media']
+            original=self.media.read_bytes()
+            real_run=self.worker.run
+            for data in (b'x'*(len(original)+65536),b'y'*len(original)):
+                backup.write_bytes(original)
+                def changed(*args,**kwargs):
+                    if args[0]=='copyto':
+                        backup.write_bytes(data)
+                        self.assertEqual(kwargs['file_limit'],ref['bytes'])
+                        self.assertIn('--max-transfer',args)
+                    return real_run(*args,**kwargs)
+                with patch.object(self.worker,'run',side_effect=changed),self.assertRaises(RuntimeError):
+                    self.worker.execute({'op':'restore','ref':ref,'token':'e'*32})
+                self.assertEqual(list((self.control/'staging').iterdir()),[])
+                self.assertEqual(backup.read_bytes(),data)
+                self.assertEqual(self.media.read_bytes(),original)
+            backup.write_bytes(original)
+            self.worker.execute({'op':'restore','ref':ref,'token':'e'*32})
+            self.assertEqual((self.control/'staging'/('e'*32+'.media')).read_bytes(),original)
+
+    @unittest.skipUnless(shutil.which('prlimit'),'Bounded restore needs prlimit')
+    def test_real_rclone_private_output_file_limit(self):
+        target=self.dest/'bounded-fixture.mp4'
+        with self.assertRaises(RuntimeError):
+            self.worker.run('copyto','--immutable','--',str(self.media),str(target),timeout=5,file_limit=32)
+        for entry in self.dest.iterdir():
+            if entry.is_file():self.assertLessEqual(entry.stat().st_size,32)
+        self.assertTrue(self.media.exists())
 
     def test_real_rclone_numeric_transfer_progress(self):
         import threading
