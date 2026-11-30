@@ -35,45 +35,65 @@ def connect(state_file):
     finally:
         db.close()
 
+def _save_snapshot(db, data):
+    for kind in ('channels','settings','recordings'):
+        rows = [(kind, str(k), _encode(v)) for k,v in data[kind].items()]
+        # One transaction protects the complete index, including backup receipts.
+        db.execute('DELETE FROM entities WHERE kind=?', (kind,))
+        db.executemany('INSERT INTO entities VALUES(?,?,?)', rows)
+    db.execute('INSERT OR REPLACE INTO revisions VALUES(1,?)', (time.time(),))
+
 def save(state_file, data):
     with connect(state_file) as db:
-        for kind in ('channels','settings','recordings'):
-            rows = [(kind, str(k), _encode(v)) for k,v in data[kind].items()]
-            # One transaction protects the complete index, including backup receipts.
-            db.execute('DELETE FROM entities WHERE kind=?', (kind,))
-            db.executemany('INSERT INTO entities VALUES(?,?,?)', rows)
-        db.execute('INSERT OR REPLACE INTO revisions VALUES(1,?)', (time.time(),))
+        _save_snapshot(db, data)
+
+def _read_legacy(path):
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict) or any(not isinstance(data.get(k, {}), dict) for k in ('channels','settings','recordings')):
+        raise ValueError('Invalid legacy index')
+    if any(not isinstance(value, dict) for kind in ('channels','recordings') for value in data.get(kind, {}).values()):
+        raise ValueError('Invalid legacy index entity')
+    return {k: data.get(k, {}) for k in ('channels','settings','recordings')}
 
 def load(state_file):
     path = Path(state_file)
+    legacy = None
     if not path.with_suffix('.sqlite3').exists():
         if not path.exists(): return None
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data,dict) or any(not isinstance(data.get(k,{}),dict) for k in ('channels','settings','recordings')):
-            raise ValueError('Invalid legacy index')
-        data = {k: data.get(k,{}) for k in ('channels','settings','recordings')}
-        save(path,data)
-        return data
+        # Validate before creating a database for an invalid legacy index.
+        legacy = _read_legacy(path)
     with connect(path) as db:
-        if not db.execute('SELECT saved FROM revisions WHERE id=1').fetchone():
-            if not path.exists(): return None
-            # Job journal may exist before the first state save.
-            data = json.loads(path.read_text(encoding='utf-8'))
-        else:
+        # Check the revision and migrate under the same lock: a concurrent
+        # writer may have committed a snapshot since the existence check.
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone():
             data = {k:{} for k in ('channels','settings','recordings')}
             for kind,key,payload in db.execute('SELECT kind,id,payload FROM entities'):
                 data[kind][key] = json.loads(payload)
             return data
-    save(path,data)
-    return data
+        # A job journal may exist before the first state save. Apply the same
+        # validation and defaults as migration into a brand new database.
+        if legacy is None:
+            if not path.exists(): return None
+            legacy = _read_legacy(path)
+        _save_snapshot(db, legacy)
+        return legacy
 
 def write_job(state_file, job):
     with connect(state_file) as db:
         db.execute('INSERT OR REPLACE INTO jobs VALUES(?,?,?)',(job['id'],time.time(),_encode(job)))
-        # Retain the latest 100 jobs; unfinished jobs remain recoverable.
-        db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE json_extract(payload,'$.state') IN ('completed','cancelled') ORDER BY updated DESC LIMIT -1 OFFSET 100)")
+        # Retain the latest 100 terminal jobs; unfinished jobs remain recoverable.
+        db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE json_extract(payload,'$.state') IN ('completed','cancelled') ORDER BY updated DESC, id DESC LIMIT -1 OFFSET 100)")
 
 def jobs(state_file, limit=100):
     if not Path(state_file).with_suffix('.sqlite3').exists(): return []
     with connect(state_file) as db:
-        return [json.loads(row[0]) for row in db.execute('SELECT payload FROM jobs ORDER BY updated DESC LIMIT ?', (limit,))]
+        # History is bounded independently of unfinished jobs. Otherwise older
+        # paused/interrupted jobs remain on disk but cannot be found or resumed.
+        return [json.loads(row[0]) for row in db.execute("""
+            SELECT payload FROM jobs
+            WHERE COALESCE(json_extract(payload,'$.state'), '') NOT IN ('completed','cancelled')
+               OR id IN (SELECT id FROM jobs WHERE json_extract(payload,'$.state') IN ('completed','cancelled')
+                         ORDER BY updated DESC, id DESC LIMIT ?)
+            ORDER BY updated DESC, id DESC
+        """, (limit,))]
