@@ -43,6 +43,7 @@ services:
       - /tmp:size=128m,mode=1777
     volumes:
       - ./recordings:/recordings
+      - ./backup-control:/backup-control:ro
     environment:
       RECORDINGS_DIR: /recordings
       STATIC_DIR: /app

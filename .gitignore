@@ -32,3 +32,5 @@ Thumbs.db
 
 # Public, reviewed proxy configuration (not a VPN secret)
 !squid.conf
+
+backup-control/

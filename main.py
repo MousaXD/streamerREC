@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
 from recording_library import build_library, probe_duration, media_duration, MEDIA_SUFFIXES, FINISHED
+from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
 from tiktok_viewers import probe_tiktok_viewers
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
     viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status,
@@ -98,7 +99,13 @@ async def lifespan(app: FastAPI):
     task = asyncio.create_task(_supervised_monitor())
     viewer_task = asyncio.create_task(_viewer_monitor())
     duration_task = asyncio.create_task(_library_duration_worker())
+    backup_monitor_task = asyncio.create_task(_backup_monitor())
     yield
+    backup_monitor_task.cancel()
+    if _backup_task and not _backup_task.done():
+        _backup_task.cancel()
+        await asyncio.gather(_backup_task, return_exceptions=True)
+    await asyncio.gather(backup_monitor_task, return_exceptions=True)
     viewer_task.cancel()
     duration_task.cancel()
     await asyncio.gather(viewer_task, duration_task, return_exceptions=True)
@@ -384,6 +391,10 @@ settings: dict = {
     "max_duration":     0,   # 0 = no limit, in minutes
     "webhook_url":      "",
     "auto_stop_stalled": False,
+    "backup_destination": "",
+    "backup_destination_identity": None,
+    "backup_auto": False,
+    "backup_interval_minutes": 30,
 }
 
 # ── Cross-platform process helpers ────────────────────────────────────────────
@@ -593,7 +604,7 @@ def _safe_replace_file(src: Path, dst: Path, max_retries: int = 5, delay: float 
 
 # ── State persistence ─────────────────────────────────────────────────────────
 
-def _save_state_sync():
+def _save_state_sync(*, durable=False):
     """Write state to disk immediately (internal — prefer _save_state)."""
     saved_channels = {}
     for cid, ch in list(channels.items()):
@@ -620,9 +631,20 @@ def _save_state_sync():
             }, indent=2),
             encoding="utf-8",
         )
+        if durable:
+            with tmp.open("rb") as f:
+                os.fsync(f.fileno())
         tmp.replace(STATE_FILE)
+        if durable and not IS_WINDOWS:
+            fd = os.open(str(STATE_FILE.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return True
     except Exception as e:
         logger.warning("Failed to save state: %s", e)
+        return False
 
 
 def _save_state():
@@ -2017,8 +2039,8 @@ def _prune_channel_recordings(ch_id: str):
     kept = 0
     changed = False
     for rid, r in ch_recs:
-        if r.get("is_favorite"):
-            continue  # Favorites are shielded from max_streams pruning
+        if r.get("is_favorite") or r.get("backup") or settings.get("backup_destination") or rid in _backup_busy:
+            continue  # Backup-managed media and metadata require explicit removal.
         kept += 1
         if kept > max_s:
             if fp := r.get("filepath"):
@@ -2041,8 +2063,8 @@ async def _run_retention_cleanup():
     for rec_id, rec in list(recordings.items()):
         if rec.get("status") not in ("completed", "error"):
             continue
-        if rec.get("is_favorite"):
-            continue  # Favorites are shielded from retention cleanup
+        if rec.get("is_favorite") or rec.get("backup") or settings.get("backup_destination") or rec_id in _backup_busy:
+            continue  # Never prune backup-managed metadata or unsynced media.
         if rec.get("created_at", time.time()) > cutoff:
             continue
         if fp := rec.get("filepath"):
@@ -2607,17 +2629,23 @@ async def _library_duration_worker():
                 await _measure_recording_duration(rec)
 
 
+def _library_has_media_or_backup(rec: dict) -> bool:
+    return bool(_library_media_path(rec) or rec.get("backup"))
+
+
 def _public_recording(rec: dict) -> dict:
     r = dict(rec)
     for key in ("log", "pid", "_viewer_probe_at", "duration_checked"):
         r.pop(key, None)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
     r.pop("like_samples", None)
+    r["local_available"] = bool(_library_media_path(rec))
+    r["backup_status"] = _backup_record_status(rec)
     r["duration_seconds"] = media_duration(rec.get("duration_seconds"))
     if ch_id := rec.get("channel_id"):
         ch = channels.get(ch_id, {})
         r["channel_thumbnail"] = ch.get("thumbnail", "")
-        r["channel_display_name"] = ch.get("display_name") or rec.get("account_display_name") or rec.get("account_username") or _username_from_url(rec.get("url") or "")
+        r["channel_display_name"] = rec.get("account_display_name") or rec.get("account_username") or ch.get("display_name") or _username_from_url(rec.get("url") or "")
         r["channel_avatar"] = ch.get("avatar", "")
     return r
 
@@ -2629,13 +2657,13 @@ async def list_recordings():
 
 @app.get("/api/library")
 async def list_library():
-    accounts, _ = build_library(channels, recordings, _library_media_path)
+    accounts, _ = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
     return {"accounts": accounts}
 
 
 @app.get("/api/library/{account_id}/recordings")
 async def account_recordings(account_id: str):
-    accounts, members = build_library(channels, recordings, _library_media_path)
+    accounts, members = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
     account = next((a for a in accounts if a["id"] == account_id), None)
     if account is None:
         raise HTTPException(404, "Account library not found")
@@ -2645,6 +2673,317 @@ async def account_recordings(account_id: str):
 def _recording_finalizing(rec_id: str, rec: dict) -> bool:
     return rec.get("status") not in ("recording", "starting") and any(
         c.get("recording_id") == rec_id for c in channels.values())
+
+
+# ── Recording backup management (host rclone bridge) ──────────────────────────
+_backup_task = None
+_backup_busy = set()
+_backup_progress = {"running": False, "action": None, "done": 0, "total": 0, "last_finished": None, "error": None}
+
+
+class BackupSettingsRequest(BaseModel):
+    destination: str
+    auto_sync: bool = False
+    interval_minutes: int = 30
+
+
+def _backup_record_status(rec):
+    ref = rec.get("backup")
+    local = bool(_library_media_path(rec))
+    if rec.get("id") in _backup_busy:
+        return "working"
+    if rec.get("backup_error"):
+        return "unverified"
+    if ref:
+        if local and ref.get("destination") != settings.get("backup_destination"):
+            return "different_destination"
+        try:
+            import hashlib
+            payload = json.dumps({"schema":1,"media":ref["media"],"md5":ref["md5"],"bytes":ref["bytes"],"recording":_backup_metadata(rec)}, ensure_ascii=False,sort_keys=True,separators=(",", ":")).encode()
+            if hashlib.md5(payload,usedforsecurity=False).hexdigest() != ref["metadata_md5"]:
+                return "outdated"
+            if local and ref.get("signature") and _backup_signature(_library_media_path(rec)) != ref["signature"]:
+                return "outdated"
+        except (KeyError, TypeError, OSError):
+            return "unverified"
+        return "verified" if local else "backup_only"
+    return "pending" if local else "missing_media"
+
+
+def _backup_eligible(rec):
+    return (rec.get("status") in FINISHED and not any(c.get("recording_id") == rec.get("id") for c in channels.values())
+            and bool(_library_media_path(rec) or rec.get("backup")))
+
+
+def _backup_metadata(rec):
+    # Explicit whitelist: no logs, tokens, cookies, host paths or account secrets.
+    keys = ("id", "channel_id", "platform", "account_display_name", "account_username", "filename", "stream_title",
+            "created_at", "started_at", "media_started_at", "ended_at", "last_media_at", "duration_seconds", "bytes",
+            "status", "quality", "format", "is_favorite", "is_clip", "clip_duration_seconds", "source_recording_id",
+            "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples")
+    out = {k: rec[k] for k in keys if k in rec}
+    ch = channels.get(rec.get("channel_id"), {})
+    for key, fallback in (("account_display_name", "display_name"), ("account_username", "username")):
+        out[key] = out.get(key) or ch.get(fallback) or _username_from_url(rec.get("url") or "") or "unknown"
+    # Only retain a public account URL, never query parameters or userinfo.
+    try:
+        u = urlparse(rec.get("url") or ch.get("url") or "")
+        if platform_key(u.geturl()) in ("tiktok", "bigo") and u.hostname:
+            out["url"] = f"https://{u.hostname}{u.path}"
+    except ValueError:
+        pass
+    return out
+
+
+def _backup_signature(path):
+    st = path.stat()
+    return [st.st_size, st.st_mtime_ns, st.st_ino]
+
+
+def _restore_backup_file(staged, target, ref):
+    import hashlib
+    import tempfile
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        raise RuntimeError("Local file already exists; not overwriting")
+    if shutil.disk_usage(target.parent).free < ref["bytes"]:
+        raise RuntimeError("Not enough local space to restore")
+    fd, name = tempfile.mkstemp(prefix=".streamrec-restore-", dir=target.parent)
+    tmp = Path(name)
+    try:
+        h = hashlib.md5(usedforsecurity=False)
+        size = 0
+        with os.fdopen(fd, "wb") as out, staged.open("rb") as src:
+            for block in iter(lambda: src.read(1024 * 1024), b""):
+                h.update(block); size += len(block); out.write(block)
+            out.flush(); os.fsync(out.fileno())
+        if size != ref["bytes"] or h.hexdigest() != ref["md5"]:
+            raise RuntimeError("Restored media failed local verification")
+        os.link(tmp, target)  # atomic, never overwrites an existing file
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+async def _backup_one(rec, destination, action):
+    rid = rec.get("id")
+    if not _backup_eligible(rec):
+        raise RuntimeError("Recording is still active or has no media")
+    local = _library_media_path(rec)
+    ref = rec.get("backup")
+    if action == "restore":
+        if local or not ref or not rec.get("filepath"):
+            raise RuntimeError("No backup-only recording to restore")
+        import uuid
+        token = uuid.uuid4().hex
+        target = _media_path(rec["filepath"])
+        if target.exists():
+            raise RuntimeError("Local path already occupied")
+        try:
+            await call_backup("restore", timeout=7500, ref=ref, token=token)
+            if recordings.get(rid) is not rec or not _backup_eligible(rec):
+                raise RuntimeError("Recording changed during restore")
+            await asyncio.to_thread(_restore_backup_file, BACKUP_SOCKET.parent / "staging" / (token + ".media"), target, ref)
+            ref["signature"] = _backup_signature(target)
+            rec.pop("local_removed_at", None)
+            rec.pop("backup_error", None)
+            ref["verified_at"] = time.time()
+            _save_state_sync()
+        finally:
+            try:
+                await call_backup("discard_stage", timeout=30, token=token)
+            except RuntimeError:
+                pass
+        return
+    if action in ("sync", "evict") and local:
+        metadata = _backup_metadata(rec)
+        result = await call_backup("sync", timeout=7500, destination=destination, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), metadata=metadata, prior=ref if action == "sync" else None, destination_identity=settings.get("backup_destination_identity"))
+        if recordings.get(rid) is not rec or not _backup_eligible(rec) or _library_media_path(rec) != local or _backup_signature(local) != result["signature"]:
+            raise RuntimeError("Recording changed; local media retained")
+        # Freeze original ownership before deleting local data, even if the
+        # monitored channel is later replaced or removed.
+        meta = _backup_metadata(rec)
+        for key in ("account_display_name", "account_username"):
+            if not rec.get(key): rec[key] = meta[key]
+        rec["backup"] = result["ref"]
+        rec.pop("backup_error", None)
+        if not _save_state_sync(durable=action == "evict"):
+            raise RuntimeError("Could not persist backup metadata; local media retained")
+        if action == "evict":
+            # The host just verified BOTH objects. Persist receipt before unlink;
+            # if interrupted, the existing file or the verified copy is retained.
+            if not (await call_backup("verify", timeout=240, ref=rec["backup"]))["verified"]:
+                raise RuntimeError("Backup verification failed; local media retained")
+            if recordings.get(rid) is not rec or not _backup_eligible(rec) or _library_media_path(rec) != local or _backup_signature(local) != result["signature"]:
+                raise RuntimeError("Recording changed; local media retained")
+            if _backup_metadata(rec) != metadata:
+                raise RuntimeError("Recording metadata changed; sync again before removing the local file")
+            local.unlink()
+            rec["local_removed_at"] = time.time()
+            _save_state_sync()
+        return
+    if ref:
+        if action == "sync" and not local:
+            rec["backup"] = (await call_backup("sync_metadata", timeout=300, ref=ref, metadata=_backup_metadata(rec)))["ref"]
+            rec.pop("backup_error", None)
+            _save_state()
+            return
+        if not (await call_backup("verify", timeout=240, ref=ref))["verified"]:
+            raise RuntimeError("Backup media or metadata could not be verified")
+        if local and action == "check":
+            # Remote verification alone is insufficient: verify local bytes too.
+            check = await call_backup("check_local", timeout=900, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), ref=ref, metadata=_backup_metadata(rec))
+            if not check["verified"]:
+                raise RuntimeError("Local media or metadata differs; sync required")
+        if not local and not (await call_backup("check_metadata", ref=ref, metadata=_backup_metadata(rec)))["verified"]:
+            raise RuntimeError("Recording metadata differs; sync required")
+        ref["verified_at"] = time.time()
+        rec.pop("backup_error", None)
+        _save_state()
+    elif action == "check":
+        # No receipt: do not claim that an untracked copy is synchronized.
+        return
+    else:
+        raise RuntimeError("No local media or backup receipt")
+
+
+async def _run_backup(action, ids, destination):
+    try:
+        for rid in ids:
+            rec = recordings.get(rid)
+            if rec is None:
+                continue
+            _backup_busy.add(rid)
+            _backup_progress["current"] = rid
+            try:
+                await _backup_one(rec, destination, action)
+            except Exception as exc:
+                rec["backup_error"] = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; local media retained"
+                _backup_progress["error"] = rec["backup_error"]
+                _save_state()
+            finally:
+                _backup_busy.discard(rid)
+                _backup_progress["done"] += 1
+    finally:
+        _backup_progress.update(running=False, current=None, last_finished=time.time())
+
+
+def _start_backup(action, ids=None):
+    global _backup_task
+    if _backup_task and not _backup_task.done():
+        raise HTTPException(409, "Backup job already running")
+    destination = settings.get("backup_destination", "")
+    if not BACKUP_SOCKET.exists() or (action in ("sync", "evict") and not destination):
+        raise HTTPException(409, "Choose a destination and start the host backup worker")
+    ids = list(ids) if ids is not None else [rid for rid, rec in recordings.items() if _backup_eligible(rec)]
+    _backup_progress.update(running=True, action=action, done=0, total=len(ids), error=None, current=None)
+    _backup_task = asyncio.create_task(_run_backup(action, ids, destination))
+
+
+async def _backup_monitor():
+    while True:
+        await asyncio.sleep(30)
+        if not settings.get("backup_auto") or not settings.get("backup_destination") or not BACKUP_SOCKET.exists() or (_backup_task and not _backup_task.done()):
+            continue
+        if time.time() - (_backup_progress.get("last_finished") or 0) < max(5, int(settings.get("backup_interval_minutes", 30))) * 60:
+            continue
+        try:
+            _start_backup("sync")
+        except HTTPException:
+            pass
+
+
+@app.get("/api/backup")
+async def backup_status():
+    rows = []
+    for rec in recordings.values():
+        if not _backup_eligible(rec):
+            continue
+        meta = _backup_metadata(rec)
+        rows.append({"id": rec.get("id"), "filename": rec.get("filename"), "platform": meta.get("platform"),
+                     "account": meta.get("account_display_name"), "username": meta.get("account_username"),
+                     "bytes": rec.get("bytes", 0), "status": _backup_record_status(rec), "local_available": bool(_library_media_path(rec)),
+                     "backup": rec.get("backup"), "error": rec.get("backup_error")})
+    counts = {s: sum(r["status"] == s for r in rows) for s in ("pending", "verified", "backup_only", "unverified", "working", "different_destination", "outdated")}
+    worker_available = BACKUP_SOCKET.exists()
+    if worker_available and not _backup_progress["running"]:
+        try:
+            await call_backup("ping", timeout=2)
+        except RuntimeError:
+            worker_available = False
+    return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
+            "interval_minutes": settings.get("backup_interval_minutes", 30), "worker_available": worker_available,
+            "progress": dict(_backup_progress), "counts": counts, "recordings": rows, "excluded": len(recordings)-len(rows)}
+
+
+@app.get("/api/backup/destinations")
+async def backup_destinations():
+    try:
+        return await call_backup("destinations", timeout=20)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from None
+
+
+@app.put("/api/backup/settings")
+async def backup_settings(req: BackupSettingsRequest):
+    if _backup_task and not _backup_task.done():
+        raise HTTPException(409, "Wait for the running backup to finish")
+    if not 5 <= req.interval_minutes <= 1440:
+        raise HTTPException(400, "Interval must be 5–1440 minutes")
+    target = ""
+    identity = None
+    if req.destination.strip():
+        try:
+            validated = await call_backup("validate", timeout=20, destination=req.destination.strip())
+            target, identity = validated["destination"], validated.get("identity")
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from None
+    if req.auto_sync and not target:
+        raise HTTPException(400, "Choose a destination first")
+    previous = {k: settings.get(k) for k in ("backup_destination", "backup_destination_identity", "backup_auto", "backup_interval_minutes")}
+    settings.update(backup_destination=target, backup_destination_identity=identity, backup_auto=req.auto_sync, backup_interval_minutes=req.interval_minutes)
+    if not _save_state_sync():
+        settings.update(previous)
+        raise HTTPException(500, "Could not save backup settings")
+    return await backup_status()
+
+
+@app.post("/api/backup/sync")
+async def backup_sync():
+    _start_backup("sync")
+    return {"ok": True}
+
+
+@app.post("/api/backup/check")
+async def backup_check():
+    _start_backup("check")
+    return {"ok": True}
+
+
+@app.post("/api/backup/{rec_id}/sync")
+async def backup_sync_recording(rec_id: str):
+    rec = recordings.get(rec_id)
+    if not rec or not _backup_eligible(rec):
+        raise HTTPException(409, "Recording is not ready for backup")
+    _start_backup("sync", [rec_id])
+    return {"ok": True}
+
+
+@app.post("/api/backup/{rec_id}/evict")
+async def backup_evict(rec_id: str):
+    rec = recordings.get(rec_id)
+    if not rec or not _backup_eligible(rec) or not _library_media_path(rec):
+        raise HTTPException(409, "No finished local recording to remove")
+    _start_backup("evict", [rec_id])
+    return {"ok": True}
+
+
+@app.post("/api/backup/{rec_id}/restore")
+async def backup_restore(rec_id: str):
+    rec = recordings.get(rec_id)
+    if not rec or not _backup_eligible(rec) or _library_media_path(rec) or not rec.get("backup"):
+        raise HTTPException(409, "No backup-only recording to restore")
+    _start_backup("restore", [rec_id])
+    return {"ok": True}
 
 
 @app.get("/api/recordings/{rec_id}/viewers")
@@ -2673,7 +3012,8 @@ async def recording_viewers(rec_id: str):
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
-            "filename": rec.get("filename"), "playable": playable}
+            "filename": rec.get("filename"), "playable": playable,
+            "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec))}
 
 
 @app.get("/api/recordings/{rec_id}/log")
@@ -2705,6 +3045,8 @@ async def delete_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    if rec_id in _backup_busy or rec.get("backup") or settings.get("backup_destination"):
+        raise HTTPException(409, "Use verified local removal in Backup; the recording index is protected")
     # Stop active recording process before deleting
     if rec.get("status") in ("recording", "starting"):
         _stop_rec(rec, force=True)
@@ -2734,6 +3076,8 @@ async def archive_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    if rec_id in _backup_busy or rec.get("backup"):
+        raise HTTPException(409, "Backup-managed recordings cannot be moved; use Backup instead")
     if rec.get("status") not in ("completed", "error"):
         raise HTTPException(400, "Only completed recordings can be archived")
     fp = rec.get("filepath")
@@ -2764,6 +3108,8 @@ async def restore_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    if rec_id in _backup_busy or rec.get("backup"):
+        raise HTTPException(409, "Backup-managed recordings cannot be moved; use Backup instead")
     if rec.get("status") != "archived":
         raise HTTPException(400, "Only archived recordings can be restored")
     fp = rec.get("filepath")

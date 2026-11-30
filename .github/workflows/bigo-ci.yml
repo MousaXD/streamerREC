@@ -31,6 +31,12 @@ jobs:
       - name: BIGO unit tests
         run: python -m unittest discover -s tests -p "test_bigo*.py" -v
 
+      - name: Host backup worker integration (local files only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rclone
+          python -m unittest discover -s tests -p 'test_backup_worker.py' -v
+
       - name: Docker build
         run: docker build -t streamerrec-bigo-audit .
 

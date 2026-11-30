@@ -79,7 +79,7 @@ def _fallback_name(url: str, default: str) -> str:
         return default
 
 
-def build_library(channels: dict, recordings: dict, media_exists) -> tuple[list, dict]:
+def build_library(channels: dict, recordings: dict, media_exists, *, local_exists=None) -> tuple[list, dict]:
     """Return compact groups and account->recordings index (no large logs)."""
     groups, members = {}, {}
 
@@ -90,7 +90,7 @@ def build_library(channels: dict, recordings: dict, media_exists) -> tuple[list,
             groups[key] = {'id': key, 'platform': platform, 'name': name or handle or _fallback_name(url or '', 'Unknown account'),
                            'handle': handle or _fallback_name(url or '', ''), 'monitoring': False,
                            'recordings': 0, 'live_recordings': 0, 'clips': 0, 'duration_seconds': 0.0,
-                           'unknown_durations': 0, 'bytes': 0, 'latest_at': None, 'peak_viewers': None}
+                           'unknown_durations': 0, 'bytes': 0, 'local_bytes': 0, 'backup_only': 0, 'latest_at': None, 'peak_viewers': None}
             members[key] = []
         g = groups[key]
         if monitored:
@@ -106,6 +106,9 @@ def build_library(channels: dict, recordings: dict, media_exists) -> tuple[list,
             continue
         cid = r.get('channel_id')
         g = groups.get(channel_groups.get(cid))
+        # A reused channel ID must not reassign historical media to a new account.
+        if g is not None and r.get('url') and r.get('platform') and _identity(r['platform'],r['url'],str(cid or rid)) != g['id']:
+            g = None
         if g is None:
             g = group(r.get('platform'), r.get('url'), cid or rid, r.get('account_display_name'), r.get('account_username'))
         members[g['id']].append(r)
@@ -119,9 +122,13 @@ def build_library(channels: dict, recordings: dict, media_exists) -> tuple[list,
             g['unknown_durations'] += 1
         else:
             g['duration_seconds'] += duration
-        size = r.get('bytes')
+        local = bool((local_exists or media_exists)(r))
+        if not local and r.get('backup'):
+            g['backup_only'] += 1
+        size = r.get('bytes') if local or not r.get('backup') else r['backup'].get('bytes')
         if isinstance(size, (int, float)) and not isinstance(size, bool) and math.isfinite(size) and size >= 0:
             g['bytes'] += size
+            if local: g['local_bytes'] += size
         created = r.get('created_at') or 0
         g['latest_at'] = max(g['latest_at'] or 0, created)
         for sample in r.get('viewer_samples', []):
