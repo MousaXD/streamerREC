@@ -100,4 +100,3 @@ class LegacyAdmissionTests(unittest.IsolatedAsyncioTestCase):
         main._finalizing_ids.add('fixture')
         self.assertTrue(main._recording_finalizing('fixture', rec))
         self.assertEqual((await main.health())['active'], 0)
-
