@@ -49,10 +49,34 @@ class ViewerReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.rec['viewer_room_id']='123'
         response=self.observation(None,viewer_status='access_refused')
         response.update(is_live=False,room_id='')
-        with patch.object(main,'probe_live',AsyncMock(return_value=response)):
+        async def refuse(*args,**kwargs):
+            self.rec['last_media_at']=time.time()-1000
+            return response
+        with patch.object(main,'probe_live',AsyncMock(side_effect=refuse)) as probe:
             await main._sample_recording_viewers('c','r')
+            self.rec['last_media_at']=time.time()
+            await main._sample_recording_viewers('c','r')
+        probe.assert_awaited_once()
         self.assertEqual(self.rec['viewer_miss_reasons'],{'access_refused':1})
+        self.assertEqual((self.rec['viewer_attempts'],self.rec['viewer_misses']),(1,1))
         self.assertEqual(self.rec['viewer_samples'],[])
+
+    async def test_monitor_skips_refused_recording_but_schedules_new_one(self):
+        self.rec['viewer_miss_reasons']={'access_refused':1}
+        ticks=0
+        async def tick(_):
+            nonlocal ticks
+            ticks+=1
+            if ticks==1:
+                sample.assert_not_called()
+                self.ch['recording_id']='next'
+                main.recordings['next']={'status':'recording','url':URL,'media_started_at':time.time()-1}
+            else:
+                raise asyncio.CancelledError
+        with patch.object(main,'_sample_recording_viewers',AsyncMock()) as sample,patch.object(main.asyncio,'sleep',side_effect=tick):
+            with self.assertRaises(asyncio.CancelledError):
+                await main._viewer_monitor()
+        sample.assert_called_once_with('c','next')
 
     async def test_mismatched_room_and_stopped_capture(self):
         self.rec['viewer_room_id'] = '456'

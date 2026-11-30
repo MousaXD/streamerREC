@@ -1188,6 +1188,12 @@ def _set_channel_viewers(ch: dict, count, observed_at: float, *, source: str | N
         ch.pop("viewer_source", None)
 
 
+def _viewer_access_refused(rec):
+    # The refusal diagnostic is also a per-recording latch. A new recording
+    # starts with an independent history; don't keep probing a refused one.
+    return bool((rec.get("viewer_miss_reasons") or {}).get("access_refused"))
+
+
 async def _sample_recording_viewers(ch_id: str, rec_id: str):
     ch = channels.get(ch_id)
     rec = recordings.get(rec_id)
@@ -1212,7 +1218,7 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
         reasons[reason] = reasons.get(reason, 0) + 1
         _save_state()
 
-    if not current():
+    if not current() or _viewer_access_refused(rec):
         return
     rec["_viewer_probe_at"] = time.monotonic()
     if not media_fresh():
@@ -1224,11 +1230,11 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
         try:
             await asyncio.wait_for(_viewer_slots.acquire(), timeout=_VIEWER_QUEUE_TIMEOUT)
         except asyncio.TimeoutError:
-            if current():
+            if current() and not _viewer_access_refused(rec):
                 record_miss("queue_busy")
             return
         try:
-            if not current():
+            if not current() or _viewer_access_refused(rec):
                 return
             if not media_fresh():
                 record_miss("media_stalled")
@@ -1239,19 +1245,19 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
         finally:
             _viewer_slots.release()
     except Exception as exc:
-        if current():
+        if current() and not _viewer_access_refused(rec):
             record_miss("provider_error")
         logger.debug("Viewer sample unavailable for channel %s: %s", ch_id, type(exc).__name__)
         return
     # Never attribute an old response to a different recording or room.
-    if not current():
+    if not current() or _viewer_access_refused(rec):
         return
     observed_at = info["observed_at"]
-    if not media_fresh():
-        record_miss("media_stalled", observed_at)
-        return
     if info.get("viewer_status") == "access_refused":
         record_miss("access_refused", observed_at)
+        return
+    if not media_fresh():
+        record_miss("media_stalled", observed_at)
         return
     count = viewer_count(info.get("viewer_count")) if info.get("is_live") else None
     room = str(info.get("room_id") or "")
@@ -1296,6 +1302,7 @@ async def _viewer_monitor():
                 rec = recordings.get(rid, {})
                 if (cid not in pending and rec.get("status") == "recording"
                         and not rec.get("stopping") and rec.get("media_started_at")
+                        and not _viewer_access_refused(rec)
                         and time.monotonic() - rec.get("_viewer_probe_at", -SAMPLE_INTERVAL) >= rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)):
                     pending[cid] = asyncio.create_task(_sample_recording_viewers(cid, rid))
             await asyncio.sleep(min(5, SAMPLE_INTERVAL))
