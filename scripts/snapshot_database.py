@@ -42,6 +42,8 @@ def _summary(db: sqlite3.Connection) -> dict:
     # record payload, creator identity, setting, cookie or password hash.
     channels = total = active = receipts = 0
     for kind, payload in db.execute('SELECT kind,payload FROM entities'):
+        if kind not in ('channels', 'recordings', 'settings'):
+            raise ValueError('Unknown state entity kind')
         record = json.loads(payload)
         if kind in ('channels', 'recordings') and not isinstance(record, dict):
             raise ValueError('Invalid record in snapshot')
@@ -52,9 +54,17 @@ def _summary(db: sqlite3.Connection) -> dict:
             active += record.get('status') in ('starting', 'recording')
             receipts += bool(record.get('backup'))
     jobs = 0
-    for (payload,) in db.execute('SELECT payload FROM jobs'):
-        if not isinstance(json.loads(payload), dict):
+    for job_id, payload in db.execute('SELECT id,payload FROM jobs'):
+        job = json.loads(payload)
+        if not isinstance(job, dict):
             raise ValueError('Invalid job in snapshot')
+        if job.get('state') in ('running', 'pausing', 'cancelling', 'paused', 'interrupted'):
+            ids = job.get('ids')
+            done = job.get('done')
+            if (job.get('id') != job_id or not isinstance(job.get('action'), str)
+                or not isinstance(ids, list) or not all(isinstance(item, str) for item in ids)
+                or type(done) is not int or not 0 <= done <= len(ids)):
+                raise ValueError('Incomplete resumable job in snapshot')
         jobs += 1
     revision = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
     if revision is None:

@@ -156,7 +156,7 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
     async def test_verified_recovery_retires_identity_before_eviction_and_restore(self):
         capture=self.media_root/'capture.mp4';capture.write_bytes(b'owned fixture')
         identity,size=main._capture_file_info(capture)
-        record={'id':'r','status':'recording','capture_path':str(capture),'capture_identity':identity,'bytes':size}
+        record={'id':'r','status':'recording','capture_path':str(capture),'capture_identity':identity,'bytes':1}
         main.state_store.save(main.STATE_FILE,{'channels':{},'settings':{},'recordings':{'r':record}})
         main._load_state()
         recovered=self.records['r']

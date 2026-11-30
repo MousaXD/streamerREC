@@ -743,11 +743,17 @@ def _load_state():
                     rec["filename"] = Path(rec["capture_path"]).name
             if rec.get("capture_path") and "capture_identity" in rec:
                 capture = Path(rec["capture_path"])
-                if not _capture_file_matches(capture, rec["capture_identity"], allow_links=True):
+                recovered_info = _capture_file_info(capture, allow_links=True)
+                if recovered_info is None or recovered_info[0] != rec["capture_identity"]:
                     if rec.get("filepath") == str(capture):
                         rec.pop("filepath", None)
                         rec.pop("filename", None)
                         rec["bytes"] = 0
+                elif rec.get("filepath") == str(capture):
+                    # The child may have written more bytes after the last
+                    # index checkpoint. Use the verified file's current size.
+                    rec["bytes"] = recovered_info[1]
+                    rec["filename"] = capture.name
                 # The ownership check is only for interrupted capture recovery.
                 # A finished recording can be evicted and restored to a new
                 # inode; its indexed path and size must survive later startups.

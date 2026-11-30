@@ -68,6 +68,18 @@ class SnapshotTests(unittest.TestCase):
             snapshot_database(self.source, self.target)
         self.assertFalse(self.target.exists())
 
+    def test_unknown_entity_and_incomplete_active_job_are_not_published(self):
+        with sqlite3.connect(self.source) as db:
+            db.execute('INSERT INTO entities VALUES(?,?,?)', ('unknown','x','{}'))
+        with self.assertRaises(ValueError):
+            snapshot_database(self.source, self.target)
+        with sqlite3.connect(self.source) as db:
+            db.execute("DELETE FROM entities WHERE kind='unknown'")
+            db.execute('INSERT INTO jobs VALUES(?,?,?)', ('pending',1,'{"state":"paused"}'))
+        with self.assertRaises(ValueError):
+            snapshot_database(self.source, self.target)
+        self.assertFalse(self.target.exists())
+
     def test_symlink_source_and_destination_are_rejected(self):
         if os.name == 'nt':
             self.skipTest('Symlink creation may require privileges on Windows')
