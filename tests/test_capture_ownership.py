@@ -150,6 +150,39 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main.state_store,'load',return_value={'channels':{},'settings':{},'recordings':{'r':record}}):
             main._load_state()
         self.assertFalse(self.records['r'].get('filepath'));self.assertEqual(old.read_bytes(),b'foreign')
+        self.assertNotIn('capture_path',self.records['r'])
+        self.assertNotIn('capture_identity',self.records['r'])
+
+    async def test_verified_recovery_retires_identity_before_eviction_and_restore(self):
+        capture=self.media_root/'capture.mp4';capture.write_bytes(b'owned fixture')
+        identity,size=main._capture_file_info(capture)
+        record={'id':'r','status':'recording','capture_path':str(capture),'capture_identity':identity,'bytes':size}
+        main.state_store.save(main.STATE_FILE,{'channels':{},'settings':{},'recordings':{'r':record}})
+        main._load_state()
+        recovered=self.records['r']
+        self.assertEqual(recovered['status'],'error')
+        self.assertEqual((recovered['filepath'],recovered['filename'],recovered['bytes']),(str(capture),capture.name,size))
+        self.assertNotIn('capture_path',recovered)
+        self.assertNotIn('capture_identity',recovered)
+        # Simulate a backup-only transition without deleting the fixture. The
+        # original inode remains allocated, so the restored copy is distinct.
+        backup=self.root/'backup.media';capture.rename(backup)
+        recovered['backup']={'bytes':size,'destination':'fixture:backup'}
+        recovered['local_removed_at']=time.time()
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.records.clear();main._load_state()
+        evicted=self.records['r']
+        self.assertEqual((evicted['filepath'],evicted['filename'],evicted['bytes']),(str(capture),capture.name,size))
+        self.assertIsNone(main._library_media_path(evicted))
+        self.assertTrue(main._backup_eligible(evicted))
+        capture.write_bytes(backup.read_bytes())
+        self.assertNotEqual(main._capture_file_info(capture)[0],identity)
+        evicted.pop('local_removed_at')
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.records.clear();main._load_state()
+        restored=self.records['r']
+        self.assertEqual((restored['filepath'],restored['filename'],restored['bytes']),(str(capture),capture.name,size))
+        self.assertEqual(main._library_media_path(restored),capture)
 
     async def test_channel_api_exposes_current_recording_refusal(self):
         rec=self.record('refused');rec['viewer_miss_reasons']={'access_refused':1}

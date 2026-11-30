@@ -748,8 +748,11 @@ def _load_state():
                         rec.pop("filepath", None)
                         rec.pop("filename", None)
                         rec["bytes"] = 0
-                    rec.pop("capture_path", None)
-                    rec.pop("capture_identity", None)
+                # The ownership check is only for interrupted capture recovery.
+                # A finished recording can be evicted and restored to a new
+                # inode; its indexed path and size must survive later startups.
+                rec.pop("capture_path", None)
+                rec.pop("capture_identity", None)
             if HARDENED and rec.get("filepath"):
                 try:
                     _media_path(rec["filepath"])
