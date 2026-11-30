@@ -185,3 +185,134 @@ def build_library(channels: dict, recordings: dict, media_exists, *, local_exist
         g['known_live_seconds'] = round(g['known_live_seconds'],3)
         g['identified_broadcasts'] = len(broadcast_ids.get(g['id'],set()))
     return rows, members
+
+
+LIBRARY_PAGE_SIZE = 48
+MAX_LIBRARY_PAGE_SIZE = 100
+LIBRARY_SORTS = frozenset({'recent', 'peak', 'played', 'duration', 'broadcast'})
+
+
+def _query_number(value, default=0):
+    # Avoid float conversion of arbitrary-sized integers or malformed state.
+    return value if type(value) in (int, float) and -1e18 <= value <= 1e18 else default
+
+
+def _query_labels(record, field):
+    labels = record.get(field)
+    if not isinstance(labels, list):
+        return ()
+    return tuple(label for label in labels if isinstance(label, str) and label)
+
+
+def _query_peak(record):
+    # Ranking needs only the observed maximum, not a full viewer summary.
+    samples = record.get('viewer_samples')
+    if isinstance(samples, list):
+        return max((s['viewers'] for s in samples if isinstance(s, dict)
+                    and type(s.get('viewers')) is int and 0 <= s['viewers'] <= 1e18),
+                   default=-1)
+    summary = record.get('viewer_summary')
+    return _query_number(summary.get('peak_viewers'), -1) if isinstance(summary, dict) else -1
+
+
+def _query_duration(record):
+    metadata = record.get('media_metadata')
+    for value in (metadata.get('duration_seconds') if isinstance(metadata, dict) else None,
+                  record.get('media_duration_seconds')):
+        # Match the browser's Number.isFinite check for nested metadata.
+        if type(value) in (int, float) and 0 < value < 100 * 365 * 86400:
+            return value
+    duration = media_duration(record.get('duration_seconds'))
+    return duration if duration is not None else -1
+
+
+def query_library(rows, *, q='', tag='', collection='', day_start=None, day_end=None,
+                  sort='recent', page=0, page_size=LIBRARY_PAGE_SIZE, display_name=None):
+    """Filter/sort/page a pre-scoped iterable of recording dicts without mutation.
+
+    Date bounds are epoch seconds [day_start, day_end), calculated from local
+    midnight by the client. Facets describe the entire eligible scope, not
+    merely the filtered page. Broadcast groups are ordered by their newest
+    matching member; counts include all matching members across pages.
+    The caller serializes only the returned page of original record objects.
+    """
+    if (type(page) is not int or page < 0 or type(page_size) is not int
+            or not 1 <= page_size <= MAX_LIBRARY_PAGE_SIZE):
+        raise ValueError('Invalid library page')
+    if not isinstance(sort, str) or sort not in LIBRARY_SORTS:
+        raise ValueError('Invalid library sort')
+    if any(not isinstance(value, str) or len(value) > limit
+           for value, limit in ((q, 256), (tag, 64), (collection, 64))):
+        raise ValueError('Invalid library filter')
+    if (day_start is None) != (day_end is None) or (
+            day_start is not None and (
+                type(day_start) not in (int, float) or type(day_end) not in (int, float)
+                or not -1e12 <= day_start < day_end <= 1e12)):
+        raise ValueError('Invalid library date bounds')
+
+    # Preserve the existing browser's lowercase substring matching rather
+    # than changing its semantics with accent stripping or case folding.
+    needle = q.lower()
+    tags, collections = set(), set()
+    matching = []
+    for record in rows:
+        row_tags = _query_labels(record, 'tags')
+        row_collections = _query_labels(record, 'collections')
+        tags.update(row_tags)
+        collections.update(row_collections)
+        created = _query_number(record.get('created_at'))
+        if day_start is not None and not day_start <= created < day_end:
+            continue
+        if tag and tag not in row_tags or collection and collection not in row_collections:
+            continue
+        if needle:
+            name = display_name(record) if display_name is not None else (
+                record.get('channel_display_name') or record.get('account_display_name'))
+            searchable = (record.get('filename'), name, record.get('account_username'),
+                          record.get('platform'), record.get('stream_title'), *row_tags, *row_collections)
+            if needle not in ' '.join(value if isinstance(value, str) else ''
+                                      for value in searchable).lower():
+                continue
+        matching.append(record)
+
+    def recent_key(record):
+        # IDs break timestamp ties deterministically across calls and pages.
+        return -_query_number(record.get('created_at')), str(record.get('id', ''))
+
+    if sort == 'peak':
+        matching.sort(key=lambda row: (-_query_peak(row), *recent_key(row)))
+    elif sort == 'played':
+        matching.sort(key=lambda row: (-_query_number(row.get('last_played_at')), *recent_key(row)))
+    elif sort == 'duration':
+        matching.sort(key=lambda row: (-_query_duration(row), *recent_key(row)))
+    else:
+        matching.sort(key=recent_key)
+
+    broadcast_counts = {}
+    group_keys = {}
+    if sort == 'broadcast':
+        groups = {}
+        for record in matching:
+            key = broadcast_key(record)
+            # Every unidentified recording is a separate group, even if
+            # timestamps or creator names are identical.
+            key = key if key is not None else 'single:' + str(record.get('id', ''))
+            groups.setdefault(key, []).append(record)
+            group_keys[id(record)] = key
+        matching = [record for group in groups.values() for record in group]
+        broadcast_counts = {key: len(group) for key, group in groups.items()}
+
+    total = len(matching)
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, pages - 1)
+    result = matching[page * page_size:(page + 1) * page_size]
+    if broadcast_counts:
+        # Do not send a potentially large group map when only one page is
+        # returned. Counts themselves still span the full filtered scope.
+        keys = {group_keys[id(row)] for row in result}
+        broadcast_counts = {key: broadcast_counts[key] for key in keys}
+    label_key = lambda label: (label.casefold(), label)
+    return {'recordings': result, 'total': total, 'page': page, 'page_size': page_size,
+            'pages': pages, 'facets': {'tags': sorted(tags, key=label_key),
+                                      'collections': sorted(collections, key=label_key)},
+            'broadcast_counts': broadcast_counts}
