@@ -14,6 +14,29 @@ def request(headers):
 
 
 class ApiSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_operations_status_is_protected_and_contains_only_summary(self):
+        path = "/api/operations/status"
+        self.assertFalse(main._is_auth_exempt("GET", path))
+        records = {"r": {"capture_recovery_review": {"legacy_path": "/fixture/private"}}, "s": {}}
+        with patch.object(main, "recordings", records), patch.object(main, "_state_export_current", False), patch.object(main, "_state_load_failed", True):
+            self.assertEqual(await main.operations_status(), {"state_export_current": False, "state_load_failed": True, "capture_recovery_review_count": 1})
+        req = Request({"type": "http", "method": "GET", "path": path, "headers": [], "scheme": "http", "server": ("fixture", 80)})
+        next_handler = AsyncMock(return_value=Response())
+        with patch.object(main, "HARDENED", True), patch.object(main, "_load_account", return_value={"username": "fixture"}):
+            response = await main.AuthMiddleware(main.app).dispatch(req, next_handler)
+            self.assertEqual(response.status_code, 401)
+            next_handler.assert_not_awaited()
+
+    async def test_channel_capture_status_uses_observed_timestamps(self):
+        channel = {"id": "fixture", "recording_id": "r", "is_live": True, "created_at": 1}
+        rec = {"status": "recording", "media_started_at": 123, "last_media_at": 456, "stopping": True}
+        with patch.object(main, "channels", {"fixture": channel}), patch.object(main, "recordings", {"r": rec}):
+            row = (await main.list_channels())[0]
+            self.assertEqual((row["rec_media_started_at"], row["rec_last_media_at"], row["rec_stopping"]), (123, 456, True))
+            channel["recording_id"] = None
+            row = (await main.list_channels())[0]
+            self.assertEqual((row["rec_media_started_at"], row["rec_last_media_at"], row["rec_stopping"]), (None, None, False))
+
     async def test_logout_revokes_bearer_and_cookie_sessions(self):
         with patch.object(main, "_active_sessions", {}), patch.object(main, "_load_account", return_value={"username": "fixture"}):
             for header, prefix in ((b"authorization", b"Bearer "), (b"cookie", b"streamrec_session=")):

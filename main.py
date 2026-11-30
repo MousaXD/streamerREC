@@ -2751,11 +2751,17 @@ async def list_channels():
             c["rec_bytes"]   = r.get("bytes", 0)
             c["rec_speed"]   = r.get("speed")
             c["rec_started"] = r.get("started_at")
+            c["rec_media_started_at"] = r.get("media_started_at")
+            c["rec_last_media_at"] = r.get("last_media_at")
+            c["rec_stopping"] = bool(r.get("stopping"))
             c["rec_id"]      = rec_id
             c["viewer_peak"] = viewer_summary(r.get("viewer_samples", []))["peak_viewers"]
         else:
             c["rec_status"] = None; c["rec_bytes"] = 0
             c["rec_speed"]  = None; c["rec_started"] = None; c["rec_id"] = None
+            c["rec_media_started_at"] = None
+            c["rec_last_media_at"] = None
+            c["rec_stopping"] = False
             # Expose the most recent finished session so the UI log viewer
             # can show its log after a recording ends.
             last = max(
@@ -5077,6 +5083,18 @@ async def version():
         "poll_interval": get_frontend_poll_hint(),
         "hardened": HARDENED,
         "egress_policy": "public-web" if HARDENED else "compatibility",
+    }
+
+
+@app.get("/api/operations/status")
+async def operations_status():
+    """Bounded operational diagnostics under the normal API auth policy."""
+    return {
+        "state_export_current": bool(_state_export_current),
+        "state_load_failed": bool(_state_load_failed),
+        "capture_recovery_review_count": sum(
+            1 for rec in recordings.values() if rec.get("capture_recovery_review")
+        ),
     }
 
 
