@@ -5,6 +5,8 @@ services:
     pull_policy: never
     container_name: streamrec-local-signer
     init: true
+    # An explicit start is required after reboot or failure: do not repeatedly
+    # bootstrap anonymous sessions after a provider refusal.
     restart: "no"
     read_only: true
     cap_drop: [ALL]
@@ -16,7 +18,12 @@ services:
     tmpfs:
       - /tmp:size=16m,mode=1777
     volumes:
-      - ./.local-signer:/signer:ro
+      - type: bind
+        source: ./.local-signer
+        target: /signer
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp

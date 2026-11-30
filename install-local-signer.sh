@@ -4,13 +4,59 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 revision=e7866d477bc169b63354e20fd22a6db24e64bb22
 bundle_sha=dee22566273d398e074df6db40f39cfd827f6b8efd6fc382de03c44c501299ac
+check_deployment() {
+  # Compose cannot enforce the internal flag on an externally managed network.
+  # Check it without creating, connecting, or restarting any container.
+  local network
+  network="$(docker network inspect --format '{{.Internal}} {{.Driver}}' streamerrec_isolated)" || return 1
+  [[ "$network" == 'true bridge' ]] || {
+    echo 'Expected the internal streamerrec_isolated bridge; refusing unsafe signer configuration.' >&2
+    return 1
+  }
+  docker compose -p streamrec-signer -f compose.signer.yml config --quiet
+}
+ensure_signer_stopped() {
+  local state
+  state="$(docker ps --all --filter 'name=^/streamrec-local-signer$' --format '{{.State}}')" || return 1
+  case "$state" in
+    ''|created|exited) ;;
+    *) echo 'Stop only the local signer before reinstalling; the recorder does not need to stop.' >&2; return 1 ;;
+  esac
+}
+require_build_space() {
+  local available
+  available="$(df -Pk -- "$1" | awk 'NR==2 {print $4}')"
+  # Conservative preflight for a locked Rust build. This is not a quota.
+  [[ "$available" =~ ^[0-9]+$ ]] && (( available >= 5 * 1024 * 1024 )) || {
+    echo "At least 5 GiB of free space is required before building the signer ($1)." >&2
+    return 1
+  }
+}
+if [[ "${1:-}" == --check && "$#" == 1 ]]; then
+  check_deployment
+  docker image inspect --format '{{.Id}}' streamerrec-streamrec:latest >/dev/null
+  test -d .local-signer && test ! -L .local-signer
+  test -d backup-control && test ! -L backup-control
+  for asset in .local-signer/ttl-live-api .local-signer/webmssdk.js .local-signer/broker.key backup-control/local-signer.key; do
+    [[ -f "$asset" && ! -L "$asset" && -s "$asset" ]] || { echo "Missing or invalid signer asset: $asset" >&2; exit 1; }
+  done
+  echo 'Signer configuration, isolated network, local image and asset presence checked; no containers changed.'
+  exit 0
+fi
+[[ "$#" == 0 ]] || { echo 'Usage: install-local-signer.sh [--check]' >&2; exit 1; }
 for tool in git cargo curl sha256sum setfacl getfacl python3 docker; do
   command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
 test -d backup-control && test ! -L backup-control || { echo 'Install the host backup worker first.' >&2; exit 1; }
-if [[ "$(docker inspect streamrec-local-signer --format '{{.State.Running}}' 2>/dev/null || true)" == true ]]; then
-  echo 'Stop only the local signer before reinstalling; the recorder does not need to stop.' >&2
-  exit 1
+check_deployment
+ensure_signer_stopped
+build_root="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+require_build_space "$build_root"
+# Cargo may cache dependencies on a different filesystem from its target.
+cargo_cache="${CARGO_HOME:-$HOME/.cargo}"
+if [[ "$cargo_cache" == /* ]]; then
+  while [[ ! -d "$cargo_cache" ]]; do cargo_cache="$(dirname -- "$cargo_cache")"; done
+  require_build_space "$cargo_cache"
 fi
 uid="$(printenv STREAMREC_HOST_UID || true)"
 if [[ -z "$uid" ]]; then
@@ -22,17 +68,31 @@ test ! -L .local-signer
 mkdir -p .local-signer
 chmod 700 .local-signer
 # Build in an isolated disposable directory, never from an unpinned checkout.
-build="$(mktemp -d /tmp/streamrec-signer-build.XXXXXX)"
+build=''
+stage=''
+tmp=''
+cleanup() {
+  if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
+  if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi
+  if [[ -n "$build" ]]; then rm -rf -- "$build"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+build="$(mktemp -d "$build_root/streamrec-signer-build.XXXXXX")"
 echo "Building pinned fork in $build"
 git -C "$build" init -q
 git -C "$build" fetch --depth 1 https://github.com/MousaXD/tiktok-signer.git "$revision"
 git -C "$build" checkout --detach FETCH_HEAD
 test "$(git -C "$build" rev-parse HEAD)" = "$revision"
-(cd "$build"; nice -n 15 env CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --locked -p ttl-live-api)
+(cd "$build"; nice -n 15 env CARGO_TARGET_DIR="$build/target" CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --locked -p ttl-live-api)
 curl --fail --silent --show-error --proto '=https' --max-time 30 --max-filesize 1048576 \
   -o "$build/webmssdk.js" \
   'https://sf16-website-login.neutral.ttwstatic.com/obj/tiktok_web_login_static/webmssdk/1.0.0.388/webmssdk.js'
 printf '%s  %s\n' "$bundle_sha" "$build/webmssdk.js" | sha256sum -c
+# Recheck after the potentially long build before touching installed assets.
+check_deployment
+ensure_signer_stopped
 # Stage before moving; preserve the existing local key if present.
 python3 - <<'PY'
 import os, pathlib, re, secrets, stat
@@ -48,18 +108,20 @@ except FileExistsError:
 else:
     with os.fdopen(fd,'w') as f:f.write(secrets.token_hex(32)+'\n')
 PY
-install -m 700 "$build/target/debug/ttl-live-api" .local-signer/ttl-live-api.new
-install -m 600 "$build/webmssdk.js" .local-signer/webmssdk.js.new
-setfacl -m "u:$uid:r-x" .local-signer .local-signer/ttl-live-api.new
-setfacl -m "u:$uid:r--" .local-signer/webmssdk.js.new .local-signer/broker.key
-mv -T .local-signer/ttl-live-api.new .local-signer/ttl-live-api
-mv -T .local-signer/webmssdk.js.new .local-signer/webmssdk.js
+stage="$(mktemp -d .local-signer/.install.XXXXXX)"
+install -m 700 "$build/target/debug/ttl-live-api" "$stage/ttl-live-api"
+install -m 600 "$build/webmssdk.js" "$stage/webmssdk.js"
+setfacl -m "u:$uid:r-x" .local-signer "$stage/ttl-live-api"
+setfacl -m "u:$uid:r--" "$stage/webmssdk.js" .local-signer/broker.key
 tmp="$(mktemp backup-control/.local-signer-key.XXXXXX)"
-trap 'rm -f -- "$tmp"' EXIT
 install -m 600 .local-signer/broker.key "$tmp"
 setfacl -m "u:$uid:r--" "$tmp"
+printf '%s\n' "$revision" > "$stage/revision"
+ensure_signer_stopped
+mv -T "$stage/ttl-live-api" .local-signer/ttl-live-api
+mv -T "$stage/webmssdk.js" .local-signer/webmssdk.js
 mv -T "$tmp" backup-control/local-signer.key
-printf '%s\n' "$revision" > .local-signer/revision
-docker compose -p streamrec-signer -f compose.signer.yml config --quiet
+mv -T "$stage/revision" .local-signer/revision
 echo 'Installed. Start with: docker compose -p streamrec-signer -f compose.signer.yml up -d --no-deps local-signer'
-echo "Temporary build checkout retained at $build for inspection; remove it when no longer needed."
+echo 'Before a later manual start, use: ./install-local-signer.sh --check'
+echo 'Temporary build checkout and staging files are removed on exit.'
