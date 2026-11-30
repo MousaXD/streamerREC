@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import main
+from capture_evidence import write_open_evidence, EVIDENCE_NAME
 
 
 class FixtureProcess:
@@ -267,12 +268,90 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
     async def test_bigo_recovery_requires_persisted_opened_inode(self):
         for rid,confirmed in [('unconfirmed',False),('confirmed',True)]:
             rec,workspace,stem,journal=self.journal_fixture(rid,'bigo')
+            # Legacy journals predating the child evidence contract.
+            journal.pop('evidence_nonce')
             media=workspace/(stem+'.ts');media.write_bytes(b'owned fixture')
             if confirmed:journal['opened_identity']=main._capture_file_info(media)[0]
         self.assertTrue(main._save_state_sync(durable=True))
         self.records.clear();main._load_state()
         self.assertFalse(self.records['unconfirmed'].get('filepath'))
         self.assertTrue(self.records['confirmed']['filepath'].endswith('_confirmed.ts'))
+
+    async def test_bigo_child_evidence_recovers_before_parent_marker(self):
+        rec,workspace,stem,journal=self.journal_fixture('early-bigo','bigo')
+        media=workspace/(stem+'.ts')
+        with media.open('xb') as stream:
+            write_open_evidence(media,stream.fileno(),journal['evidence_nonce'])
+            stream.write(b'owned before marker')
+        self.assertIsNone(journal['opened_identity'])
+        self.records.clear();main._load_state()
+        recovered=self.records['early-bigo']
+        self.assertEqual(recovered['filepath'],str(media))
+        self.assertEqual(recovered['bytes'],len(b'owned before marker'))
+        self.assertNotIn('capture_journal',recovered)
+        self.assertTrue((workspace/EVIDENCE_NAME).exists())
+        self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['early-bigo']['filepath'],str(media))
+
+    async def test_new_bigo_journal_never_falls_back_to_marker_inode(self):
+        rec,workspace,stem,journal=self.journal_fixture('no-evidence','bigo')
+        media=workspace/(stem+'.ts');media.write_bytes(b'unverified')
+        journal['opened_identity']=main._capture_file_info(media)[0]
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.records.clear();main._load_state()
+        self.assertFalse(self.records['no-evidence'].get('filepath'))
+        self.assertEqual(media.read_bytes(),b'unverified')
+
+    async def test_bigo_child_evidence_rejects_replaced_media(self):
+        rec,workspace,stem,journal=self.journal_fixture('bigo-replaced','bigo')
+        media=workspace/(stem+'.ts')
+        with media.open('xb') as stream:
+            write_open_evidence(media,stream.fileno(),journal['evidence_nonce'])
+            stream.write(b'owned')
+        media.rename(workspace/'original.ts');media.write_bytes(b'foreign')
+        self.records.clear();main._load_state()
+        self.assertFalse(self.records['bigo-replaced'].get('filepath'))
+        self.assertEqual(media.read_bytes(),b'foreign')
+
+    async def test_bigo_child_evidence_publishes_without_marker(self):
+        rec=self.record('no-marker','Bigo');seen=[]
+        resolution=main._bigo_resolution(rec['url'],'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
+        async def spawn(*cmd,**kwargs):
+            out=self.output(cmd);seen.append(out)
+            nonce=cmd[cmd.index('--ownership-nonce')+1]
+            saved=main.state_store.load(main.STATE_FILE)['recordings']['no-marker']['capture_journal']
+            self.assertEqual(saved['evidence_nonce'],nonce)
+            with out.open('xb') as stream:
+                write_open_evidence(out,stream.fileno(),nonce)
+                stream.write(b'owned fixture')
+            return FixtureProcess()
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn):
+            await main._run_recording('no-marker',bigo_resolution=resolution)
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned fixture')
+        self.assertFalse((seen[0].parent/EVIDENCE_NAME).exists())
+        self.assertNotIn('capture_journal',rec)
+
+    async def test_rejected_journal_is_durably_retired_before_next_restart(self):
+        rec,workspace,stem,journal=self.journal_fixture('retired')
+        first=workspace/(stem+'.mp4');second=workspace/(stem+'.mkv')
+        first.write_bytes(b'first');second.write_bytes(b'second')
+        self.records.clear();main._load_state()
+        self.assertFalse(self.records['retired'].get('filepath'))
+        second.rename(workspace/'preserved.mkv')
+        self.records.clear();main._load_state()
+        self.assertFalse(self.records['retired'].get('filepath'))
+        self.assertEqual(self.records['retired']['capture_recovery_review'],journal)
+        self.assertEqual(first.read_bytes(),b'first')
+
+    async def test_failed_recovery_checkpoint_preserves_original_journal_and_fails_closed(self):
+        rec,workspace,stem,journal=self.journal_fixture('recovery-failure')
+        media=workspace/(stem+'.mp4');media.write_bytes(b'owned')
+        self.records.clear()
+        with patch.object(main.state_store,'save',side_effect=OSError('fixture commit failure')):
+            with self.assertRaisesRegex(RuntimeError,'Metadata database could not be loaded'):
+                main._load_state()
+        self.assertTrue(main._state_load_failed)
+        self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['recovery-failure']['capture_journal'],journal)
+        self.assertEqual(media.read_bytes(),b'owned')
 
     async def test_observed_inode_mismatch_never_falls_back(self):
         rec,workspace,stem,journal=self.journal_fixture('observed')

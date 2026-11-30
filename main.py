@@ -725,6 +725,7 @@ def _load_state():
         if HARDENED:
             for key in ("proxy", "extra_args", "webhook_url"):
                 settings[key] = ""
+        capture_recovery_changed = False
         for rid, rec in data.get("recordings", {}).items():
             # Strip any in-progress state fields that no longer apply
             rec.pop("pid", None)
@@ -743,6 +744,7 @@ def _load_state():
                     rec["filepath"] = rec["capture_path"]
                     rec["filename"] = Path(rec["capture_path"]).name
             if "capture_journal" in rec:
+                capture_recovery_changed = True
                 # An unfinished capture or remux is recovered solely from
                 # the committed workspace and ownership evidence, never from
                 # a public destination or a recursive directory search.
@@ -755,11 +757,12 @@ def _load_state():
                     rec.pop("filename", None)
                     rec["bytes"] = 0
                     rec["capture_recovery_review"] = rec["capture_journal"]
-                    rec.setdefault("log", []).append("[StreamRec] Capture ownership could not be verified; staged artifacts retained")
+                    rec.setdefault("log", []).append("[StreamRec] Capture ownership could not be verified; staged artifacts retained for manual review")
                 rec.pop("capture_journal", None)
                 rec.pop("capture_path", None)
                 rec.pop("capture_identity", None)
             elif rec.get("capture_path") and "capture_identity" not in rec:
+                capture_recovery_changed = True
                 # Legacy in-progress entries did not prove file ownership.
                 # Keep an existing independent final filepath, but never
                 # promote an unverified interrupted capture path.
@@ -771,9 +774,11 @@ def _load_state():
                     rec["capture_recovery_review"] = {"legacy_path": rec["capture_path"]}
                 rec.pop("capture_path", None)
             elif rec.get("capture_path") and "capture_identity" in rec:
+                capture_recovery_changed = True
                 capture = Path(rec["capture_path"])
                 recovered_info = _capture_file_info(capture, allow_links=True)
                 if recovered_info is None or recovered_info[0] != rec["capture_identity"]:
+                    rec["capture_recovery_review"] = {"legacy_path": rec["capture_path"]}
                     if rec.get("filepath") == str(capture):
                         rec.pop("filepath", None)
                         rec.pop("filename", None)
@@ -795,6 +800,11 @@ def _load_state():
                     rec["filepath"] = None
                     logger.warning("Ignored invalid media path in recording index")
             recordings[rid] = rec
+        # Do not let a later restart re-evaluate an ambiguous workspace that
+        # has already been retired to manual review, even if its contents
+        # change. Likewise retire verified capture identities before eviction.
+        if capture_recovery_changed and not _save_state_sync(durable=True):
+            raise OSError("Could not commit interrupted capture recovery")
     except Exception as e:
         _state_load_failed = True
         logger.error("Metadata load failed; refusing to start with an empty index: %s", e)
@@ -1512,8 +1522,15 @@ def _recover_capture_journal(rid, rec):
                 return None
         if engine in ("bigo", "streamlink") and path.name != stem + (".ts" if engine == "bigo" else ".flv"):
             return None
-        if engine == "bigo" and info[0] != journal.get("opened_identity"):
-            return None
+        if engine == "bigo":
+            if "evidence_nonce" in journal:
+                from capture_evidence import read_open_evidence
+                opened = read_open_evidence(path, journal["evidence_nonce"], journal["workspace_identity"], allow_links=identity is not None)
+            else:
+                # Cycle 4 journals predate the child-written evidence.
+                opened = journal.get("opened_identity")
+            if opened != info[0] or (journal.get("opened_identity") is not None and journal["opened_identity"] != opened):
+                return None
         return path, info[1]
     except (OSError, ValueError, TypeError):
         return None
@@ -1524,6 +1541,8 @@ def _persist_capture_journal(rec, workspace, stem, engine):
     journal = {"version": 1, "workspace": str(workspace),
                "workspace_identity": [info.st_dev, info.st_ino],
                "stem": stem, "engine": engine, "opened_identity": None}
+    if engine == "bigo":
+        journal["evidence_nonce"] = secrets.token_hex(16)
     if _capture_workspace(journal, rec["id"]) != workspace:
         raise OSError("Invalid private capture workspace")
     # Make the directory entries durable before committing a journal that
@@ -1897,20 +1916,26 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     proc              = None
     duration_task     = None
     file_captured     = False  # pre-init so `finally` can read it even if we fail early
-    capture_opened = platform != "bigo"
     preferred_ext = "ts" if platform == "bigo" else "flv" if capture_engine == "streamlink" else fmt.lower()
     journal = None
 
     def owned_capture():
-        if not capture_opened or _capture_workspace(journal, rec_id) != workspace:
+        if _capture_workspace(journal, rec_id) != workspace:
             return None
         path = _capture_candidate(workspace, stem, preferred_ext, exact=platform == "bigo" or capture_engine == "streamlink")
-        if platform == "bigo" and (path is None or not _capture_file_matches(path, journal["opened_identity"])):
-            return None
+        if platform == "bigo":
+            if path is None:
+                return None
+            from capture_evidence import read_open_evidence
+            opened = read_open_evidence(path, journal["evidence_nonce"], journal["workspace_identity"])
+            if opened is None or not _capture_file_matches(path, opened):
+                return None
+            if journal["opened_identity"] is not None and journal["opened_identity"] != opened:
+                return None
         return path
 
     def progress_bytes():
-        if not capture_opened or _capture_workspace(journal, rec_id) != workspace:
+        if _capture_workspace(journal, rec_id) != workspace:
             return 0
         # yt-dlp may download separate format streams before merging. Count
         # these for freshness, but never mistake them for final media.
@@ -1938,6 +1963,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
 
     try:
         journal = _persist_capture_journal(rec, workspace, stem, "bigo" if platform == "bigo" else capture_engine)
+        if platform == "bigo":
+            cmd += ["--ownership-nonce", journal["evidence_nonce"]]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -2029,17 +2056,14 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 if not line:
                     continue
                 if platform == "bigo" and line == "[BIGO] capture-opened":
-                    # The helper emits this only after exclusive creation.
-                    # Pin the exact inode immediately, even if still empty.
-                    if not capture_opened and _capture_workspace(journal, rec_id) == workspace:
-                        try:
-                            opened = bigo_output.lstat()
-                            if stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
-                                journal["opened_identity"] = [opened.st_dev, opened.st_ino]
-                                capture_opened = True
-                                _save_state_sync(durable=True)
-                        except OSError:
-                            pass
+                    # The marker is a notification, not ownership proof.
+                    # Durable child evidence also works before stdout arrives.
+                    if journal["opened_identity"] is None and _capture_workspace(journal, rec_id) == workspace:
+                        from capture_evidence import read_open_evidence
+                        opened = read_open_evidence(bigo_output, journal["evidence_nonce"], journal["workspace_identity"])
+                        if opened is not None:
+                            journal["opened_identity"] = opened
+                            _save_state_sync(durable=True)
                     continue
                 rec["log"].append(line)
                 log_max, log_trim = get_log_limits()
@@ -2182,6 +2206,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 # Do not remove the staged copies until the authoritative
                 # index names the published media. On failure preserve both.
                 if _save_state_sync(durable=True) and _state_export_current:
+                    if platform == "bigo":
+                        from capture_evidence import remove_open_evidence
+                        remove_open_evidence(bigo_output, journal["evidence_nonce"], journal["workspace_identity"], media_identity=original[1])
                     for path, expected in cleanup:
                         try:
                             _unlink_owned_capture(path, expected)
@@ -2214,9 +2241,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             rec.pop("capture_path", None)
             rec.pop("capture_identity", None)
             rec["bytes"] = 0
-            if journal is not None and _capture_workspace(journal, rec_id) == workspace:
+            if journal is not None:
                 try:
-                    if any(workspace.iterdir()):
+                    if _capture_workspace(journal, rec_id) != workspace or any(workspace.iterdir()):
                         rec["capture_recovery_review"] = journal
                 except OSError:
                     rec["capture_recovery_review"] = journal
@@ -5120,6 +5147,93 @@ async def operations_status():
             1 for rec in recordings.values() if rec.get("capture_recovery_review")
         ),
     }
+
+
+_CAPTURE_REVIEW_MAX_ROWS = 100
+_CAPTURE_REVIEW_MAX_ENTRIES = 128
+
+
+def _capture_review_row(filename, reason, size=None):
+    return {"filename": filename, "reason": reason, "bytes": size}
+
+
+def _review_capture_artifacts(rid, review):
+    """Inspect only a validated journal namespace; never read media contents."""
+    if not isinstance(review, dict):
+        return [_capture_review_row(None, "workspace_unverified")], False
+    if "legacy_path" in review:
+        try:
+            path = Path(review["legacy_path"])
+            # Do not follow links or expose arbitrary legacy paths/basenames.
+            if (not path.is_absolute() or not path.is_relative_to(RECORDINGS_DIR.resolve())
+                    or path == RECORDINGS_DIR.resolve()
+                    or path.relative_to(RECORDINGS_DIR.resolve()).parts[0] in ("cookies", "avatars")
+                    or path.parent.resolve(strict=True) != path.parent
+                    or not re.fullmatch(r"[\w.-]{1,255}", path.name)
+                    or path.suffix.lower() not in MEDIA_SUFFIXES):
+                raise ValueError("Unverified legacy path")
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Unverified legacy file")
+            return [_capture_review_row(path.name, "legacy_unverified", info.st_size)], False
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return [_capture_review_row(None, "legacy_unverified")], False
+    workspace = _capture_workspace(review, rid)
+    if workspace is None:
+        return [_capture_review_row(None, "workspace_unverified")], False
+    stem = review["stem"]
+    rows = []
+    truncated = False
+    try:
+        # Bounded, non-recursive enumeration. Never inspect the sidecar,
+        # unrelated filenames, subdirectories or media outside the journal.
+        with os.scandir(workspace) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _CAPTURE_REVIEW_MAX_ENTRIES:
+                    truncated = True
+                    break
+                name = entry.name
+                if (not name.startswith(stem + ".") or not re.fullmatch(r"[\w.-]{1,255}", name)
+                        or Path(name).suffix.lower() not in MEDIA_SUFFIXES):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    rows.append(_capture_review_row(name, "media_unverified"))
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    rows.append(_capture_review_row(name, "media_unverified"))
+                else:
+                    rows.append(_capture_review_row(name, "ownership_unverified", info.st_size))
+        if _capture_workspace(review, rid) != workspace:
+            return [_capture_review_row(None, "workspace_unverified")], truncated
+    except OSError:
+        return [_capture_review_row(None, "workspace_unverified")], truncated
+    if len(rows) > 1:
+        for row in rows:
+            if row["reason"] == "ownership_unverified":
+                row["reason"] = "ambiguous_artifacts"
+    if not rows:
+        rows.append(_capture_review_row(None, "scan_limited" if truncated else "missing_media"))
+    return sorted(rows, key=lambda row: row["filename"] or ""), truncated
+
+
+@app.get("/api/operations/capture-review")
+async def capture_review():
+    """Read-only bounded diagnostics under the normal API auth policy."""
+    items = []
+    truncated = False
+    for rid, rec in recordings.items():
+        if not rec.get("capture_recovery_review"):
+            continue
+        if len(items) >= _CAPTURE_REVIEW_MAX_ROWS:
+            truncated = True
+            break
+        rows, limited = _review_capture_artifacts(rid, rec["capture_recovery_review"])
+        remaining = _CAPTURE_REVIEW_MAX_ROWS - len(items)
+        items.extend(rows[:remaining])
+        truncated = truncated or limited or len(rows) > remaining
+    return {"items": items, "total": len(items), "truncated": truncated}
 
 
 @app.get("/api/disk")
