@@ -9,6 +9,7 @@ from recovery import recover_record
 from library_annotations import normalize_labels
 from highlight_suggestions import suggestions as suggest_highlights
 from transcript_tools import MAX_TRANSCRIPT_BYTES, parse_subtitles, validate_cues, render_vtt
+from engagement import MAX_WINDOWS as MAX_ENGAGEMENT_WINDOWS, validate_windows, summarize as summarize_engagement, clip_windows
 from collections import OrderedDict
 import logging
 import os
@@ -411,6 +412,7 @@ settings: dict = {
     "backup_auto_cleanup": False,
     "backup_keep_local_days": 7,
     "minimum_free_gib": int(os.environ.get("STREAMREC_MIN_FREE_GIB", "0")),
+    "engagement_input": False,
 }
 
 # ── Cross-platform process helpers ────────────────────────────────────────────
@@ -2301,6 +2303,7 @@ class UpdateSettingsRequest(BaseModel):
     webhook_url:      Optional[str]  = None
     auto_stop_stalled: Optional[bool] = None
     minimum_free_gib: Optional[int] = None
+    engagement_input: Optional[bool] = None
 
 class ReorderRequest(BaseModel):
     order: list[str]
@@ -2711,6 +2714,7 @@ def _public_recording(rec: dict) -> dict:
     r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
     r.pop("like_samples", None)
+    r["engagement_intervals"] = len(r.pop("engagement_windows", []))
     r["transcript_count"] = len(r.pop("transcript",[]))
     r["local_available"] = bool(_library_media_path(rec))
     r["backup_status"] = _backup_record_status(rec)
@@ -2905,7 +2909,7 @@ def _backup_metadata(rec):
     keys = ("id", "channel_id", "platform", "account_display_name", "account_username", "filename", "stream_title",
             "created_at", "started_at", "media_started_at", "ended_at", "last_media_at", "duration_seconds", "bytes",
             "status", "quality", "format", "is_favorite", "is_clip", "clip_duration_seconds", "source_recording_id",
-            "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples", "tags", "collections", "transcript", "transcript_source")
+            "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples", "tags", "collections", "transcript", "transcript_source", "engagement_windows")
     out = {k: rec[k] for k in keys if k in rec}
     ch = channels.get(rec.get("channel_id"), {})
     for key, fallback in (("account_display_name", "display_name"), ("account_username", "username")):
@@ -3488,6 +3492,93 @@ async def backup_restore(rec_id: str):
     return {"ok": True}
 
 
+class EngagementWindow(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    start: float
+    end: float
+    room_id: str
+    likes: int | None = None
+    gifts: int | None = None
+    comments: int | None = None
+    shares: int | None = None
+    follows: int | None = None
+
+
+class EngagementInput(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    windows: list[EngagementWindow] = Field(min_length=1,max_length=60)
+
+
+def _engagement_room_fresh(rec):
+    # A room ID from an old broadcast must not authorize new event data.
+    room=rec.get("viewer_room_id")
+    if not room or not rec.get("media_started_at"):
+        return False
+    now=time.time()
+    points=rec.get("viewer_samples",[])
+    if points and points[-1].get("room_id")==room:
+        observed=points[-1].get("observed_at",0)
+        if 0<=now-observed<=90:
+            return True
+    likes=rec.get("like_samples",[])
+    return bool(likes and likes[-1].get("room_id")==room and
+                0<=now-(rec["media_started_at"]+likes[-1]["seconds"])<=90)
+
+
+@app.get("/api/engagement/targets")
+async def engagement_targets():
+    """Only authenticated, opted-in local collectors may discover active rooms."""
+    if not settings.get("engagement_input"):
+        raise HTTPException(403,"Local engagement input is disabled")
+    return {"targets":[{"recording_id":rid,"room_id":r["viewer_room_id"],"media_started_at":r["media_started_at"],
+                        "last_end":r["engagement_windows"][-1]["end"] if r.get("engagement_windows") else 0}
+            for rid,r in recordings.items()
+            if r.get("status")=="recording" and not r.get("stopping")
+            and platform_key(r.get("url") or "")=="tiktok" and _engagement_room_fresh(r)
+            and r.get("last_media_at") and 0<=time.time()-r["last_media_at"]<=60
+            and any(c.get("recording_id")==rid and c.get("url")==r.get("url") for c in channels.values())]}
+
+
+@app.post("/api/recordings/{rec_id}/engagement")
+async def ingest_engagement(rec_id: str, req: EngagementInput):
+    if not settings.get("engagement_input"):
+        raise HTTPException(403,"Local engagement input is disabled")
+    rec=recordings.get(rec_id)
+    if not rec or platform_key(rec.get("url") or "")!="tiktok":
+        raise HTTPException(404,"TikTok recording not found")
+    if rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
+        raise HTTPException(409,"Recording must be active with a verified room identity")
+    if not any(c.get("recording_id")==rec_id and c.get("url")==rec.get("url") for c in channels.values()):
+        raise HTTPException(409,"Recording is no longer assigned to that creator")
+    now=time.time()
+    last_media=rec.get("last_media_at")
+    if not last_media or not 0<=now-last_media<=60:
+        raise HTTPException(409,"Recording media is stalled")
+    elapsed=min(now,last_media)-rec["media_started_at"]
+    old=rec.get("engagement_windows",[])
+    try:
+        rows=validate_windows([v.model_dump() for v in req.windows],duration=elapsed,expected_room=rec["viewer_room_id"])
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from None
+    existing={(r["start"],r["end"]):r for r in old}
+    pending=[]
+    for row in rows:
+        prev=existing.get((row["start"],row["end"]))
+        if prev is not None:
+            if prev!=row: raise HTTPException(409,"Conflicting engagement interval")
+            continue
+        if (old and row["start"]<old[-1]["end"]) or row["end"]<elapsed-120:
+            raise HTTPException(409,"Overlapping or stale engagement interval")
+        pending.append(row)
+    if len(old)+len(pending)>MAX_ENGAGEMENT_WINDOWS:
+        raise HTTPException(409,"Engagement recording limit reached")
+    if pending:
+        rec["engagement_windows"]=old+pending
+    if not _save_state_sync(durable=True):
+        raise HTTPException(507,"Could not persist engagement; retry the identical batch")
+    return {"accepted":len(pending),"duplicates":len(rows)-len(pending)}
+
+
 @app.get("/api/recordings/{rec_id}/viewers")
 async def recording_viewers(rec_id: str):
     rec = recordings.get(rec_id)
@@ -3515,6 +3606,7 @@ async def recording_viewers(rec_id: str):
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
+            "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":"trusted_local_collector", "input_enabled":bool(settings.get("engagement_input"))} if platform_key(rec.get("url") or "")=="tiktok" else None,
             "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,
             "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec)),
             "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),
@@ -4044,6 +4136,7 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
             "auto": False,
             "viewer_samples": clip_samples(rec.get("viewer_samples", []), req.start_time, req.end_time),
             "like_samples": clip_samples(rec.get("like_samples", []), req.start_time, req.end_time),
+            **({"engagement_windows":clip_windows(rec["engagement_windows"],req.start_time,req.end_time)} if "engagement_windows" in rec else {}),
             "viewer_target_interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
             "clip_duration_seconds": duration,
             "is_clip": True,

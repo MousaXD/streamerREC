@@ -279,7 +279,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
             <div class="srow"><div class="lbl"><b>Check Interval</b><span>How often channels are polled for live status</span></div><div style="display:flex;gap:6px;align-items:center"><input class="tin" type="number" id="in-interval" min="10" max="3600" style="width:70px">sec</div></div>
             <div class="srow"><div class="lbl"><b>Auto-Record All</b><span>Monitor and auto-record every channel, even paused ones</span></div><div class="sw" id="sw-autoall" onclick="tgl(this)"></div></div>
             <div class="srow"><div class="lbl"><b>Retention</b><span>Auto-delete recordings older than this (0 = keep forever)</span></div><div style="display:flex;gap:6px;align-items:center"><input class="tin" type="number" id="in-retention" min="0" max="3650" style="width:70px">days</div></div>
-            <div class="srow"><div class="lbl"><b>Minimum free space</b><span>Stop captures gracefully before the disk fills. Never deletes files automatically.</span></div><div style="display:flex;align-items:center;gap:6px"><input class="tin" type="number" id="in-reserve" min="0" max="1024" style="width:70px">GiB</div></div><div class="srow"><div class="lbl"><b>Disk Usage</b><span id="diskDetail">—</span></div><span style="font-family:var(--mono);font-size:12px;color:var(--dim)" id="diskText">—</span></div>
+            <div class="srow"><div class="lbl"><b>Local engagement input</b><span>Accept aggregate TikTok event counts from an authenticated, trusted local collector. Does not connect to any external signing service or collect events by itself.</span></div><input type="checkbox" id="in-engagement"></div><div class="srow"><div class="lbl"><b>Minimum free space</b><span>Stop captures gracefully before the disk fills. Never deletes files automatically.</span></div><div style="display:flex;align-items:center;gap:6px"><input class="tin" type="number" id="in-reserve" min="0" max="1024" style="width:70px">GiB</div></div><div class="srow"><div class="lbl"><b>Disk Usage</b><span id="diskDetail">—</span></div><span style="font-family:var(--mono);font-size:12px;color:var(--dim)" id="diskText">—</span></div>
           </div>
         </div>
         <div class="sgroup" id="pane-recording" style="display:none">
@@ -494,6 +494,14 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
       <div class="chart-wrap"><div id="likesChart" class="viewer-empty"></div><div id="likesCoverage" class="chart-note"></div><div id="likesSelected" class="chart-note" aria-live="polite"></div></div>
       <div id="likesMoments" class="peak-list"></div>
       <p class="chart-note">Rates are averages between actual cumulative room-like readings, not exact second-by-second events. The first reading is a baseline; long gaps, counter resets and counter-source changes are excluded. Click a rate interval to seek to its start.</p>
+    </section>
+    <section class="player-section" id="engagementPanel" hidden>
+      <div class="chart-title"><h3>Live-event engagement</h3><select class="sel" id="engagementMetric" aria-label="Engagement metric" onchange="renderEngagementData()"><option value="likes">Received likes</option><option value="gifts">Received gifts</option><option value="comments">Comments</option><option value="shares">Shares</option><option value="follows">Follows</option></select></div>
+      <p class="chart-note" id="engagementStatus"></p>
+      <div class="stats-grid"><div class="stat-box"><b id="engagementTotal">—</b><span>Count in measured intervals</span></div><div class="stat-box"><b id="engagementRate">—</b><span>Average / min</span></div><div class="stat-box"><b id="engagementPeak">—</b><span>Peak / min</span></div></div>
+      <div class="chart-wrap"><div id="engagementChart" class="viewer-empty"></div><div id="engagementCoverage" class="chart-note"></div></div>
+      <div id="engagementMoments" class="peak-list"></div>
+      <p class="chart-note">Counts supplied by a trusted local collector, not platform-wide totals. Missing intervals and unmeasured metrics are not zero. Gift counts refer to completed gift units, not coin value or earnings. Separate from polled room-like totals.</p>
     </section>
     <section class="player-section" id="transcriptPanel" hidden>
       <div class="chart-title"><h3>Subtitles & transcript</h3><a class="btn btn-ghost" id="transcriptExport" hidden>Export VTT</a></div>
@@ -806,7 +814,7 @@ async function delRec(id){
 let highlightRequest=0,clipRequest=null;
 function closePlayer(){resetPlayerTranscript();highlightRequest++;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
 async function openPlayer(id){
-  closePlayer();playerId=id;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';$('playerOv').classList.add('open');await refreshPlayer();
+  closePlayer();playerId=id;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('engagementPanel').hidden=true;$('engagementMetric').value='likes';$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';$('playerOv').classList.add('open');await refreshPlayer();
 }
 async function refreshPlayer(){
   const id=playerId,generation=playerGeneration;if(!id||playerRequest)return;
@@ -919,8 +927,27 @@ function renderLikesData(){
   const peaks=[...windows].sort((a,b)=>b.per_minute-a.per_minute).slice(0,5);$('likesMoments').innerHTML=peaks.map((w,i)=>`<button class="peak-row" data-peak="${i}"><span>${i===0?'Peak · ':''}${fmtClock(w.start)}–${fmtClock(w.end)} · +${fmtViews(w.likes)} likes</span><b>${rate(w[unit])} ${label}</b></button>`).join('');
   $('likesMoments').querySelectorAll('button').forEach((b,i)=>b.onclick=()=>select(peaks[i]));
 }
+function renderEngagementData(){
+  const d=playerData,e=d?.engagement,box=$('engagementChart'),panel=$('engagementPanel');panel.hidden=!e;if(!e)return;
+  const metric=$('engagementMetric').value,stats=e.summary?.[metric]||{},rows=(e.windows||[]).filter(w=>Number.isFinite(w[metric]));
+  const fmt=n=>Number.isFinite(n)?n.toLocaleString(undefined,{maximumFractionDigits:2}):'—';
+  $('engagementTotal').textContent=fmt(stats.total);$('engagementRate').textContent=fmt(stats.per_minute);$('engagementPeak').textContent=fmt(stats.peak_per_minute);
+  $('engagementStatus').textContent=e.input_enabled?'Local input enabled. A separate trusted event collector must be running.':'Local event input disabled. Previously collected data is retained.';
+  $('engagementCoverage').textContent=rows.length+' measured intervals · '+fmtClock(stats.covered_seconds||0)+' covered'+(rows.length>1000?' · Showing latest 1,000 intervals in chart':'');
+  const peaks=$('engagementMoments');peaks.replaceChildren();box.replaceChildren();
+  if(!rows.length){box.className='viewer-empty';box.textContent='No received event data for this metric. No zero values have been assumed.';return}
+  box.className='';
+  const visible=rows.slice(-1000),width=Math.max(280,Math.round(box.clientWidth||800)),height=170,left=58,right=12,top=12,bottom=30;
+  const span=Math.max(1,d.elapsed_seconds||0,visible.at(-1).end),max=Math.max(1,...visible.map(w=>w[metric]*60/(w.end-w.start)));
+  const x=t=>left+(width-left-right)*t/span,y=n=>top+(height-top-bottom)*(1-n/max);
+  const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 '+width+' '+height);svg.setAttribute('role','img');svg.setAttribute('aria-label',metric+' per minute in received intervals');box.append(svg);
+  for(const n of [0,max/2,max]){const line=document.createElementNS(ns,'line');for(const [k,v] of Object.entries({x1:left,x2:width-right,y1:y(n),y2:y(n),stroke:'var(--line2)'}))line.setAttribute(k,v);svg.append(line);const text=document.createElementNS(ns,'text');text.setAttribute('x',left-6);text.setAttribute('y',y(n)+4);text.setAttribute('text-anchor','end');text.setAttribute('font-size','11');text.setAttribute('fill','var(--dim)');text.textContent=fmt(n);svg.append(text)}
+  for(const w of visible){const rate=w[metric]*60/(w.end-w.start),bar=document.createElementNS(ns,'rect');for(const [k,v] of Object.entries({x:x(w.start),y:Math.min(y(rate),height-bottom-1),width:Math.max(.3,x(w.end)-x(w.start)),height:Math.max(1,height-bottom-y(rate)),fill:'var(--acc)'}))bar.setAttribute(k,v);const label=document.createElementNS(ns,'title');label.textContent=fmtClock(w.start)+' – '+fmtClock(w.end)+' · '+fmt(rate)+'/min';bar.append(label);bar.addEventListener('click',()=>seekObservation(w.start));svg.append(bar)}
+  for(const f of [0,.5,1]){const label=document.createElementNS(ns,'text');label.setAttribute('x',x(span*f));label.setAttribute('y',height-8);label.setAttribute('font-size','11');label.setAttribute('fill','var(--dim)');label.setAttribute('text-anchor',f===0?'start':f===1?'end':'middle');label.textContent=fmtClock(span*f);svg.append(label)}
+  for(const w of [...rows].sort((a,b)=>b[metric]/(b.end-b.start)-a[metric]/(a.end-a.start)).slice(0,5)){const b=document.createElement('button');b.className='peak-row';const label=document.createElement('span');label.textContent=fmtClock(w.start)+' – '+fmtClock(w.end)+' · '+fmt(w[metric])+' '+metric;const value=document.createElement('b');value.textContent=fmt(w[metric]*60/(w.end-w.start))+'/min';b.append(label,value);b.onclick=()=>seekObservation(w.start);peaks.append(b)}
+}
 function renderViewerData(){
-  const d=playerData;if(!d)return;renderLikesData();const summary=d.summary||{},samples=d.samples||[],video=$('playerVideo');
+  const d=playerData;if(!d)return;renderLikesData();renderEngagementData();const summary=d.summary||{},samples=d.samples||[],video=$('playerVideo');
   $('statPeak').textContent=fmtViews(summary.peak_viewers);$('statAvg').textContent=fmtViews(summary.average_viewers);$('statSamples').textContent=(summary.samples||0).toLocaleString();
   const interval=d.interval_seconds||30,elapsed=Math.max(0,d.elapsed_seconds||0,samples.at(-1)?.seconds||0),expected=Math.max(1,Math.ceil(elapsed/interval));
   $('chartSample').textContent=d.status==='finalizing'?'Finalizing media…':`Target: every ${interval}s`;
@@ -1128,7 +1155,7 @@ async function loadSettingsUI(){
     $('in-interval').value=settings.monitor_interval??60;
     $('sw-autoall').classList.toggle('on',!!settings.record_on_add);
     $('in-retention').value=settings.retention_days??0;
-    $('in-reserve').value=settings.minimum_free_gib??0;
+    $('in-reserve').value=settings.minimum_free_gib??0;$('in-engagement').checked=!!settings.engagement_input;
     $('in-quality').value=settings.default_quality??'best';
     $('in-format').value=settings.default_format??'mp4';
     $('sw-conv').classList.toggle('on',!!settings.auto_convert_mp4);
@@ -1149,7 +1176,7 @@ async function saveSettings(){
   try{
     await api('/api/settings',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({
       pi_mode:$('sw-pi').classList.contains('on'),monitor_interval:+$('in-interval').value||60,
-      record_on_add:$('sw-autoall').classList.contains('on'),retention_days:+$('in-retention').value||0,minimum_free_gib:+$('in-reserve').value||0,
+      record_on_add:$('sw-autoall').classList.contains('on'),retention_days:+$('in-retention').value||0,minimum_free_gib:+$('in-reserve').value||0,engagement_input:$('in-engagement').checked,
       default_quality:$('in-quality').value,default_format:$('in-format').value,
       auto_convert_mp4:$('sw-conv').classList.contains('on'),delete_original:$('sw-del').classList.contains('on'),
       max_duration:+$('in-maxdur').value||0,auto_stop_stalled:$('sw-stall').classList.contains('on'),

@@ -6,6 +6,7 @@ from recording_library import MEDIA_SUFFIXES
 from network_policy import approved_url
 from library_annotations import normalize_labels
 from transcript_tools import validate_cues
+from engagement import validate_windows
 from recording_library import media_duration
 
 def recover_record(payload, root):
@@ -54,6 +55,8 @@ def recover_record(payload, root):
         if key in raw:
             if normalize_labels(raw[key])!=raw[key]: raise ValueError('Non-canonical labels')
             record[key]=raw[key]
+    if 'engagement_windows' in raw:
+        record['engagement_windows']=validate_windows(raw['engagement_windows'],duration=media_duration(record.get('duration_seconds')))
     if 'transcript' in raw:
         if raw.get('transcript_source') not in ('imported','local_whisper'):raise ValueError('Invalid transcript source')
         record['transcript']=validate_cues(raw['transcript'],media_duration(record.get('duration_seconds')))

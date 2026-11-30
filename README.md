@@ -202,6 +202,18 @@ FastAPI auto-docs at `/docs`. Quick reference:
 - Import SRT or WebVTT subtitles (UTF-8, max 1 MiB) in the player, search a transcript or all recordings, jump to matching timestamps, and export VTT. Imported and locally generated subtitles are included in subsequent verified metadata backups. Search results are rendered as plain text. Transcript recognition may contain errors.
 - Enable backup completion/error notifications in Backup settings to receive in-app toasts while the dashboard is open and authenticated. No external webhook or private media is sent. Notifications reset on logout or page reload; job history remains persistent.
 
+### Optional local engagement input
+
+Live-event counts require a real, trusted collector. The built-in TikTok metadata probe does not supply reliable gift or chat events. StreamRec provides an authenticated, opt-in local ingestion interface, disabled by default; it makes no new outbound connections and does not send cookies, room IDs or session tokens to a signer. Only enable the setting **Local engagement input** if a trusted local adapter is available.
+
+Use the existing authenticated local API (the session bearer token stays on the machine). `GET /api/engagement/targets` lists current TikTok recording IDs, recently verified room IDs, media start times and the last accepted interval endpoint. `POST /api/recordings/{id}/engagement` accepts up to 60 windows in a request, for example this **synthetic schema illustration**:
+
+```json
+{"windows":[{"start":15,"end":30,"room_id":"123","likes":120,"gifts":3,"comments":8,"shares":null,"follows":null}]}
+```
+
+Intervals are seconds relative to captured media start, 1–60 seconds long, nonoverlapping, and must match the active room. Collectors must deduplicate provider events, count only completed gift streaks (gift units, not monetary value), and send null for unmeasured metrics; zero means measured and no events received. Identical batches can be retried safely. Late windows more than two minutes behind media time, conflicting duplicates, stale room observations and invalid counts are rejected. The player displays received counts, rates, peak intervals and coverage; gaps remain missing. Metadata backups and recovery preserve accepted windows. Clips retain only wholly included windows. This input interface is not a bundled live-event provider; no real engagement is collected until a compatible trusted collector supplies it.
+
 ### Optional local speech recognition
 
 StreamRec supports an operator-installed [whisper.cpp CLI](https://github.com/ggml-org/whisper.cpp/tree/master/examples/cli) and local model file. The recorder does not install dependencies, download models, or send audio to an external AI provider. On the host, install a trusted build of `whisper-cli` and a compatible multilingual model. Configure the host worker's systemd user service using `systemctl --user edit streamrec-backup.service` with a drop-in such as:

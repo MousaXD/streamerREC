@@ -31,6 +31,9 @@ try {
       renderHighlights([{start:600,end:660,moment:620,metric:'viewer_peak',value:166}]);
       $('highlightRows').querySelector('button').click();
       checks.highlights=!$('highlightPanel').hidden&&$('clipStart').value==='600'&&$('clipEnd').value==='660'&&!$('clipCreate').disabled;
+      playerData.engagement={input_enabled:true,windows:[{start:15,end:30,gifts:3,likes:null}],summary:{gifts:{total:3,per_minute:12,peak_per_minute:12,covered_seconds:15}}};
+      $('engagementMetric').value='gifts';renderEngagementData();checks.engagement=$('engagementTotal').textContent==='3'&&$('engagementRate').textContent==='12'&&$('engagementChart').querySelectorAll('rect').length===1;
+      $('engagementMetric').value='likes';renderEngagementData();checks.missingEngagement=$('engagementTotal').textContent==='—'&&$('engagementChart').textContent.includes('No received event data');
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}
