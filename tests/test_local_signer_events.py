@@ -37,6 +37,12 @@ class SignerAccumulatorTests(unittest.TestCase):
         a=ls.SignerAccumulator('123',T,T+1)
         with self.assertRaises(ValueError):a.frame(json.dumps([event('likes',1,1)]*8193),T+33)
 
+    def test_empty_batch_is_not_room_confirmation(self):
+        a=ls.SignerAccumulator('123',T,T+1)
+        self.assertFalse(a.frame(b'[]',T+33))
+        self.assertFalse(a.verified)
+        self.assertEqual(a.buckets,{})
+
     def test_invalid_batch_does_not_consume_dedup_ids(self):
         seen={}
         a=ls.SignerAccumulator('123',T,T+1,seen)
@@ -93,23 +99,40 @@ class SignerTransportTests(unittest.IsolatedAsyncioTestCase):
         return saved
 
     async def test_silent_connection_does_not_mature_pending_window(self):
+        first=(json.dumps([event('comments',1,9,stamp=T+1)])+'\n').encode()
         payload=(json.dumps([event('likes',120,1)])+'\n').encode()
         self.assertEqual(await self.collect_frames(iter([
-            (T+1,b'[]\n'),(T+33,payload),(T+80,None),(T+81,b'')
+            (T+1,first),(T+33,payload),(T+80,None),(T+81,b'')
         ])),[])
 
     async def test_new_complete_frame_confirms_mature_window(self):
+        first=(json.dumps([event('comments',1,9,stamp=T+1)])+'\n').encode()
         payload=(json.dumps([event('likes',120,1)])+'\n').encode()
+        confirmed=(json.dumps([event('comments',1,10,stamp=T+80)])+'\n').encode()
         self.assertEqual(await self.collect_frames(iter([
-            (T+1,b'[]\n'),(T+33,payload),(T+80,None),(T+81,b'[]\n'),(T+82,b'')
+            (T+1,first),(T+33,payload),(T+80,None),(T+81,confirmed),(T+82,b'')
         ])),[{'start':30,'end':45,'room_id':'123','likes':120,'gifts':None,
               'comments':None,'shares':None,'follows':None}])
 
+    async def test_empty_transport_frame_cannot_mature_room_window(self):
+        first=(json.dumps([event('comments',1,9,stamp=T+1)])+'\n').encode()
+        payload=(json.dumps([event('likes',120,1)])+'\n').encode()
+        self.assertEqual(await self.collect_frames(iter([
+            (T+1,first),(T+33,payload),(T+80,b'[]\n'),(T+81,b'')
+        ])),[])
+
+    async def test_exact_broker_payload_limit_excludes_newline(self):
+        maximum=b'[]'+b' '*(ls.MAX_FRAME-2)+b'\n'
+        self.assertEqual(await self.collect_frames(iter([(T+1,maximum),(T+2,b'')])),[])
+        with self.assertRaisesRegex(ValueError,'Broker batch exceeds limit'):
+            await self.collect_frames(iter([(T+1,maximum[:-1]+b' \n')]))
+
     async def test_stale_only_batch_does_not_confirm_coverage(self):
+        first=(json.dumps([event('comments',1,9,stamp=T+1)])+'\n').encode()
         payload=(json.dumps([event('likes',120,1)])+'\n').encode()
         stale=(json.dumps([event('comments',1,2,stamp=T+10)])+'\n').encode()
         self.assertEqual(await self.collect_frames(iter([
-            (T+1,b'[]\n'),(T+33,payload),(T+80,stale),(T+81,b'')
+            (T+1,first),(T+33,payload),(T+80,stale),(T+81,b'')
         ])),[])
 
     async def test_unterminated_broker_batch_rejected(self):

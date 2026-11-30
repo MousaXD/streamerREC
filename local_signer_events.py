@@ -48,8 +48,9 @@ class SignerAccumulator(Accumulator):
             if stamp>=10**12:
                 stamp/=1000
             events.append((metric,count,msg,stamp,group))
-        # An empty broker batch is a heartbeat; stale-only batches are not.
-        return self.accept_batch(events,now) or not rows
+        # The pinned broker emits [] after filtering a decoded upstream batch.
+        # That proves transport activity, not a fresh room-matched observation.
+        return self.accept_batch(events,now)
 
 
 async def collect(handle,room,media_start,key,current,save,status,seen):
@@ -90,7 +91,8 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                     return
                 if time.monotonic()-last_frame>75:
                     raise RuntimeError('Local broker timed out')
-                if len(raw)>MAX_FRAME:
+                # Broker limits the JSON payload before adding its newline.
+                if len(raw)>MAX_FRAME+1:
                     raise ValueError('Broker batch exceeds limit')
                 if not raw.endswith(b'\n'):
                     raise ValueError('Incomplete broker batch')
@@ -100,9 +102,12 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                     # Do not treat connection setup or the initial partial window
                     # as measured time.
                     candidate=SignerAccumulator(room,media_start,now,seen)
-                if candidate.frame(raw,now):
+                confirmed=candidate.frame(raw,now)
+                # A syntactically valid filtered batch keeps the transport
+                # alive even during a quiet room; it never matures windows.
+                last_frame=time.monotonic()
+                if confirmed:
                     acc=candidate
-                    last_frame=time.monotonic()
                     confirmed_at=now
                     if acc.verified:
                         status('receiving')
