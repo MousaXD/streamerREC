@@ -6,6 +6,10 @@ until it has itself been upgraded. A momentary zero active count is not a
 safe admission lock. Do not interrupt active recordings or silently change
 monitoring settings to bootstrap the first upgrade.
 
+For the optional monorepo signer profile, use the separate
+[unified signer deployment plan](unified-signer-deployment.md). Staging
+that service does not start it or change the recorder upgrade procedure.
+
 ## Preconditions
 
 1. Verify a clean integration branch and its tested candidate source commit.

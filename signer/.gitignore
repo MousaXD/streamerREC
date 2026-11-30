@@ -1,0 +1,47 @@
+/target
+/spikes/*/target
+/spikes/*/Cargo.lock
+# Generated from shim.mjs by scripts/headless/tools/build-bootstrap.mjs.
+/spikes/*/bootstrap.js
+/fuzz/Cargo.lock
+/fuzz/target
+/spikes/*/target
+/spikes/*/Cargo.lock
+# Generated from shim.mjs by scripts/headless/tools/build-bootstrap.mjs.
+/spikes/*/bootstrap.js
+**/node_modules
+/packages/tiktok-live/dist/
+/packages/tiktok-live/.test-dist/
+/packages/tiktok-live/.example-dist/
+/packages/live-sdk/dist/
+/packages/live-sdk/.test-dist/
+# fixtures and NOTES.md.
+/fixtures/*
+!/fixtures/NOTES.md
+# Event fixtures are versioned: the tests must run on a fresh clone, and unlike
+# the raw captures these files carry no cookies. See fixtures/NOTES.md.
+!/fixtures/events/
+!/fixtures/signing/
+!/fixtures/research/
+
+# The raw capture store: a signed URL is a replayable capability, never committed.
+/.local/
+
+# Downloaded TikTok signing bundle (see docs/15-direct-live-api.md). Fetch it with:
+# curl -fsS -o webmssdk.js https://sf16-website-login.neutral.ttwstatic.com/obj/tiktok_web_login_static/webmssdk/1.0.0.388/webmssdk.js
+/webmssdk.js
+
+# Android demo app (see android/README.md): build outputs, the local SDK path, and the
+# natively built libraries (rebuilt by scripts/android/build-native.sh).
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+
+# Locally generated fuzz smoke corpora; committed regression fixtures live in fixtures/.
+/fuzz/corpus/
+/fuzz/artifacts/
+
+# Java IDE compiler output; keep generated classes/resources out of commits.
+/sdk/java/**/bin/

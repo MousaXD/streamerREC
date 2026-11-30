@@ -1,0 +1,23 @@
+# Allow only the source/build inputs required by the dedicated Rust broker.
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!scripts/
+!scripts/bench/
+!scripts/bench/counting_allocator.rs
+!THIRD_PARTY_NOTICES.md
+!LICENSE
+# Never include local build outputs, raw captures, credentials or provider SDK.
+**/target/
+**/.git/
+**/.local/
+**/.local-signer/
+**/webmssdk.js
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/node_modules/

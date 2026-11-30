@@ -9,6 +9,7 @@ networks:
 
 services:
   egress:
+    image: ${STREAMREC_EGRESS_IMAGE:-streamerrec-egress:latest}
     build:
       context: .
       dockerfile: Dockerfile.egress
@@ -29,6 +30,7 @@ services:
       retries: 5
 
   streamrec:
+    image: ${STREAMREC_RECORDER_IMAGE:-streamerrec-streamrec:latest}
     build: .
     container_name: streamrec
     restart: unless-stopped
@@ -42,8 +44,17 @@ services:
     tmpfs:
       - /tmp:size=128m,mode=1777
     volumes:
-      - ./recordings:/recordings
-      - ./backup-control:/backup-control:ro
+      - type: bind
+        source: ./recordings
+        target: /recordings
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./backup-control
+        target: /backup-control
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       RECORDINGS_DIR: /recordings
       STATIC_DIR: /app
@@ -62,10 +73,92 @@ services:
     dns: [127.0.0.1]
     networks: [isolated]
 
+  # Explicit opt-in. The fixed name also prevents coexistence with the
+  # separate legacy Compose project. Do not start without reviewed admission.
+  local-signer:
+    profiles: [signer]
+    image: ${STREAMREC_SIGNER_IMAGE:-streamerrec-local-signer:unified}
+    build:
+      context: ./signer
+    pull_policy: never
+    container_name: streamrec-local-signer
+    init: true
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "999:999"
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - type: bind
+        source: ./.local-signer/broker.key
+        target: /signer/broker.key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.local-signer/webmssdk.js
+        target: /signer/webmssdk.js
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.local-signer/state
+        target: /signer-state
+        bind:
+          create_host_path: false
+    environment:
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+      TTL_SESSION_FILE: /tmp/no-session
+      HTTP_PROXY: http://egress:3128
+      HTTPS_PROXY: http://egress:3128
+      http_proxy: http://egress:3128
+      https_proxy: http://egress:3128
+      NO_PROXY: localhost,127.0.0.1,::1
+      no_proxy: localhost,127.0.0.1,::1
+      MAX_CONCURRENT_SIGNS: "1"
+      MAX_CONCURRENT_DISCOVERY: "2"
+      MAX_CONCURRENT_REQUESTS: "4"
+      MAX_ACTIVE_RELAYS: "1"
+      MAX_RELAYS_PER_CUSTOMER: "1"
+      CONNECT_REQUESTS_PER_MINUTE: "4"
+      UNIQUE_CREATORS_PER_MINUTE: "2"
+      ROOM_CACHE_CAPACITY: "32"
+      REQUEST_TIMEOUT_MS: "10000"
+      TTL_EVENT_PROXY: egress:3128
+      RUST_LOG: warn
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        unset TTL_SESSION_COOKIE
+        key="$$(cat /signer/broker.key)"
+        case "$$key" in *[!0-9a-f]*|'') exit 1 ;; esac
+        [ "$${#key}" -eq 64 ]
+        printf '%s  %s\n' dee22566273d398e074df6db40f39cfd827f6b8efd6fc382de03c44c501299ac /signer/webmssdk.js | sha256sum --status -c
+        export API_KEYS="$$key=streamrec-local"
+        unset key
+        exec /usr/local/bin/ttl-live-api --bundle /signer/webmssdk.js --bind 0.0.0.0:18081
+    dns: [127.0.0.1]
+    networks:
+      isolated:
+        aliases: [local-signer]
+    healthcheck:
+      test: [CMD, curl, -fsS, --noproxy, "*", --max-time, "3", http://127.0.0.1:18081/readyz]
+      interval: 15s
+      timeout: 5s
+      retries: 2
+      start_period: 20s
+
   # Docker cannot publish ports on a container attached only to an internal
   # network. This fixed-target relay exposes the UI without giving the recorder
   # an outbound route. It accepts no arbitrary upstream addresses.
   ingress:
+    image: ${STREAMREC_INGRESS_IMAGE:-streamerrec-ingress:latest}
     build:
       context: .
       dockerfile: Dockerfile.ingress

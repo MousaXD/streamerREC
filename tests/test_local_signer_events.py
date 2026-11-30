@@ -1,7 +1,9 @@
 import asyncio
 import json
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 import main
 import local_signer_events as ls
@@ -224,7 +226,7 @@ class SignerBackendTests(unittest.IsolatedAsyncioTestCase):
         rec={'id':'r','status':'recording','url':url,'viewer_room_id':'123','media_started_at':now-100,'last_media_at':now,
              'viewer_samples':[{'seconds':99,'viewers':5,'room_id':'123','observed_at':now}]}
         row={'start':15,'end':30,'room_id':'123','likes':120,'gifts':3,'comments':None,'shares':None,'follows':None}
-        async def mock_collect(handle,room,start,key,current,save,status,seen):
+        async def mock_collect(handle,room,start,key,current,save,status,seen,accepted=None):
             self.assertEqual(handle,'fixture');self.assertEqual(room,'123')
             self.assertIsNotNone(current());status('receiving');save([row])
         with patch.object(main,'HARDENED',True),patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{'c':{'recording_id':'r','url':url}}),patch.object(main,'settings',{'signer_enabled':True,'euler_enabled':True,'engagement_input':True}),patch.object(main,'_signer_states',{}),patch.object(ls,'read_key',return_value='a'*64),patch.object(ls,'collect',side_effect=mock_collect),patch.object(main,'_save_state_sync',return_value=True):
@@ -238,3 +240,101 @@ class SignerBackendTests(unittest.IsolatedAsyncioTestCase):
                 await main.ingest_engagement('r',main.EngagementInput(windows=[main.EngagementWindow(**row)]))
             rec['engagement_source']='euler_stream'
             self.assertFalse(main._signer_target(rec))
+
+
+class SignerAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        now=time.time()
+        url='https://www.tiktok.com/@fixture/live'
+        self.rec={'id':'r','status':'recording','url':url,'viewer_room_id':'123',
+                  'media_started_at':now-60,'last_media_at':now,
+                  'viewer_samples':[{'room_id':'123','observed_at':now,'seconds':60,'viewers':5}]}
+        self.other={**self.rec,'id':'other'}
+        for name,value in [('HARDENED',True),('_state_load_failed',False),('_state_export_current',False),
+                           ('_signer_block',None),('_signer_states',{}),('_maintenance_state',{'enabled':False,'generation':0}),
+                           ('recordings',{'r':self.rec,'other':self.other}),
+                           ('channels',{'c':{'recording_id':'r','url':url},'other':{'recording_id':'other','url':url}}),
+                           ('settings',{'signer_enabled':True,'engagement_input':True}),
+                           ('STATE_FILE',Path(directory.name)/'state.json')]:
+            p=patch.object(main,name,value);p.start();self.addCleanup(p.stop)
+        p=patch.object(ls,'read_key',return_value='a'*64);p.start();self.addCleanup(p.stop)
+
+    async def test_refusal_blocks_other_recordings_and_survives_load(self):
+        self.assertTrue(main._signer_target(self.other))
+        with patch.object(ls,'collect',AsyncMock(side_effect=ls.BrokerRefusal(403))) as collect:
+            await main._signer_one(self.rec,'a'*64,{})
+            await main._signer_one(self.other,'a'*64,{})
+            collect.assert_awaited_once()
+        self.assertEqual((await main.signer_status())['blocked'],'broker_refused')
+        self.assertEqual(self.rec['status'],'recording')
+        main.settings.update(signer_enabled=False,euler_enabled=True)
+        self.assertFalse(main._euler_target(self.rec))
+        self.assertNotIn('r',[r['recording_id'] for r in (await main.engagement_targets())['targets']])
+        main.settings['signer_enabled']=True
+        self.assertFalse(main._signer_target(self.other))
+        # Refusal metadata survives even independently of recording rows.
+        main.recordings.clear()
+        self.assertTrue(main._save_state_sync(durable=True))
+        main._signer_block=None
+        main.settings['signer_enabled']=False
+        main._load_state()
+        self.assertIs(main.settings['signer_enabled'],True)
+        self.assertEqual(main._signer_block,'broker_refused')
+        self.assertNotIn(main._SIGNER_BLOCK_KEY,await main.get_settings())
+
+    async def test_refusal_save_failure_still_blocks_in_memory(self):
+        with patch.object(ls,'collect',AsyncMock(side_effect=ls.BrokerRefusal(429))),patch.object(main,'_save_state_sync',return_value=False):
+            await main._signer_one(self.rec,'a'*64,{})
+        self.assertEqual(main._signer_block,'broker_rate_limited')
+        self.assertFalse(main._signer_target(self.other))
+
+    async def test_stale_or_refused_room_cannot_start_collector(self):
+        self.assertTrue(main._signer_target(self.rec))
+        for reasons in ({'access_refused':1},{'room_changed':1}):
+            self.rec['viewer_miss_reasons']=reasons
+            with patch.object(ls,'collect',AsyncMock()) as collect:
+                await main._signer_one(self.rec,'a'*64,{})
+                collect.assert_not_awaited()
+            self.assertFalse(main._engagement_room_fresh(self.rec))
+            self.assertEqual(main._signer_states['r'],'stopped')
+        self.rec.pop('viewer_miss_reasons')
+        self.rec['viewer_samples']=[{'room_id':'123','observed_at':self.rec['media_started_at']-1}]
+        self.assertFalse(main._signer_target(self.rec))
+
+    async def test_configured_key_is_not_opt_in_and_malformed_block_fails_closed(self):
+        main.settings['signer_enabled']=False
+        self.assertFalse(main._signer_target(self.rec))
+        self.assertTrue((await main.signer_status())['configured'])
+        data={'channels':{},'recordings':{},'settings':{main._SIGNER_BLOCK_KEY:None}}
+        with patch.object(main.state_store,'load',return_value=data):
+            main._load_state()
+        self.assertEqual(main._signer_block,'broker_blocked_unknown')
+        main.settings['signer_enabled']=True
+        self.assertFalse(main._signer_target(self.rec))
+
+    async def test_import_preserves_explicit_collection_settings_and_block(self):
+        main.settings.update(signer_enabled=False,euler_enabled=False,engagement_input=True)
+        main._signer_block='broker_refused'
+        with patch.object(main,'_save_state'):
+            result=await main.import_config(main.ImportRequest(settings={
+                'signer_enabled':True,'euler_enabled':True,'engagement_input':False,
+                main._SIGNER_BLOCK_KEY:None}))
+        self.assertEqual(result['skipped_settings'],['engagement_input','euler_enabled','signer_enabled'])
+        self.assertIs(main.settings['signer_enabled'],False)
+        self.assertIs(main.settings['euler_enabled'],False)
+        self.assertIs(main.settings['engagement_input'],True)
+        self.assertEqual(main._signer_block,'broker_refused')
+        self.assertNotIn(main._SIGNER_BLOCK_KEY,(await main.export_config())['settings'])
+
+    async def test_status_does_not_report_receiving_after_eligibility_is_lost(self):
+        main._signer_states['r']='receiving'
+        self.assertEqual((await main.signer_status())['states']['r'],'receiving')
+        self.rec['last_media_at']-=100
+        self.assertEqual((await main.signer_status())['states']['r'],'stopped')
+        self.rec['viewer_miss_reasons']={'access_refused':1}
+        self.assertEqual((await main.recording_viewers('r'))['engagement']['signer_status'],'room_access_refused')
+        self.rec['status']='completed'
+        self.assertNotIn('r',(await main.signer_status())['states'])
+        self.assertEqual((await main.recording_viewers('r'))['engagement']['signer_status'],'not_recording')

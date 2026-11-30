@@ -1,0 +1,45 @@
+[package]
+name = "ttl-sign-mobile"
+description = "On-device TikTok LIVE signing for Android: QuickJS engine plus a JNI boundary. No tokio, no HTTP client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[example]]
+name = "live_tail"
+required-features = ["live"]
+
+[features]
+default = []
+# JNI entry points for `com.example.ttlsigner.TtlNative`. Off by default so the
+# core (engine + URL builders) builds and tests as plain Rust anywhere.
+jni = ["dep:jni"]
+# Live event streaming: the reused transport (`ttl-live-ws`) and event decoding
+# (`ttl-live-events`) behind a blocking handle with a push callback. Carries its
+# own tokio runtime on the worker thread; the signing core stays runtime-free.
+live = ["dep:ttl-live-core", "dep:ttl-live-events", "dep:tokio"]
+
+[dependencies]
+ttl-sign-core = { workspace = true }
+ttl-live-core = { workspace = true, optional = true }
+ttl-live-events = { workspace = true, optional = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rquickjs = { version = "0.14" }
+jni = { version = "0.22", optional = true }
+tokio = { workspace = true, features = ["rt"], optional = true }
+# rquickjs ships pre-generated C bindings per host platform, and Android is not
+# among them — without this the aarch64-linux-android build fails in
+# rquickjs-sys with "No such file or directory" on its bindings include.
+# `bindgen` generates them at build time from the NDK headers instead. Host
+# builds keep the fast prebuilt path; see docs/14-android-signing.md.
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.14", features = ["bindgen"] }
+
+[dev-dependencies]
+sha2 = { workspace = true }

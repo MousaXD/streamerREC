@@ -114,6 +114,7 @@ async def lifespan(app: FastAPI):
     viewer_task = asyncio.create_task(_viewer_monitor())
     euler_task = asyncio.create_task(_euler_monitor())
     signer_task = asyncio.create_task(_local_signer_monitor())
+    signer_health_task = asyncio.create_task(_signer_health_monitor())
     duration_task = asyncio.create_task(_library_duration_worker())
     backup_monitor_task = asyncio.create_task(_backup_monitor())
     yield
@@ -128,8 +129,9 @@ async def lifespan(app: FastAPI):
     viewer_task.cancel()
     euler_task.cancel()
     signer_task.cancel()
+    signer_health_task.cancel()
     duration_task.cancel()
-    await asyncio.gather(viewer_task, euler_task, signer_task, duration_task, return_exceptions=True)
+    await asyncio.gather(viewer_task, euler_task, signer_task, signer_health_task, duration_task, return_exceptions=True)
     task.cancel()
     try:
         await asyncio.wait_for(task, timeout=5)
@@ -423,7 +425,7 @@ settings: dict = {
     "minimum_free_gib": int(os.environ.get("STREAMREC_MIN_FREE_GIB", "0")),
     "engagement_input": False,
     "euler_enabled": False,
-    "signer_enabled": bool(local_signer_events.read_key()) if HARDENED else False,
+    "signer_enabled": False,  # A configured key alone is not consent to collect.
 }
 
 # ── Cross-platform process helpers ────────────────────────────────────────────
@@ -616,6 +618,9 @@ def _kill_proc(pid: int, force: bool = False) -> None:
 _state_load_failed = False
 _maintenance_state = {"enabled": False, "generation": 0}
 _MAINTENANCE_KEY = "_maintenance_drain"
+_SIGNER_BLOCK_KEY = "_signer_block"
+_SIGNER_REFUSALS = ("broker_refused", "broker_rate_limited")
+_signer_block = None
 
 
 def _maintenance_enabled():
@@ -674,6 +679,8 @@ def _save_state_sync(*, durable=False):
             saved_recordings[rid] = {k: v for k, v in rec.items() if k not in ("pid", "_viewer_probe_at")}
     try:
         saved_settings = dict(settings)
+        if _signer_block is not None:
+            saved_settings[_SIGNER_BLOCK_KEY] = _signer_block
         if _maintenance_state["generation"]:
             saved_settings[_MAINTENANCE_KEY] = dict(_maintenance_state)
         data = {"channels": saved_channels, "settings": saved_settings, "recordings": saved_recordings}
@@ -702,7 +709,7 @@ def _save_state():
 
 
 def _load_state():
-    global settings, _state_load_failed, _maintenance_state
+    global settings, _state_load_failed, _maintenance_state, _signer_block
     try:
         data = state_store.load(STATE_FILE)
         maintenance = (data or {}).get("settings", {}).get(_MAINTENANCE_KEY, {"enabled": False, "generation": 0})
@@ -713,6 +720,14 @@ def _load_state():
         _maintenance_state = dict(maintenance)
         if data is None:
             return
+        # Internal admission state is not editable through settings or import.
+        # Legacy per-recording refusals also constitute evidence to stop.
+        block = data.get("settings", {}).get(_SIGNER_BLOCK_KEY)
+        if _SIGNER_BLOCK_KEY in data.get("settings", {}):
+            _signer_block = block if block in _SIGNER_REFUSALS else "broker_blocked_unknown"
+        elif _signer_block is None:
+            _signer_block = next((r["signer_refusal"] for r in data.get("recordings", {}).values()
+                                  if r.get("signer_refusal") in _SIGNER_REFUSALS), None)
         for cid, ch in data.get("channels", {}).items():
             ch["recording_id"] = None
             ch["is_live"]      = False
@@ -4165,16 +4180,20 @@ class EngagementInput(BaseModel):
 def _engagement_room_fresh(rec):
     # A room ID from an old broadcast must not authorize new event data.
     room=rec.get("viewer_room_id")
-    if not room or not rec.get("media_started_at"):
+    if (_viewer_access_refused(rec) or rec.get("signer_refusal") or
+            (rec.get("viewer_miss_reasons") or {}).get("room_changed") or
+            not isinstance(room, str) or not re.fullmatch(r"[1-9][0-9]{0,29}", room) or
+            not rec.get("media_started_at")):
         return False
     now=time.time()
     points=rec.get("viewer_samples",[])
     if points and points[-1].get("room_id")==room:
         observed=points[-1].get("observed_at",0)
-        if 0<=now-observed<=90:
+        if rec["media_started_at"] <= observed <= now and now-observed<=90:
             return True
     likes=rec.get("like_samples",[])
     return bool(likes and likes[-1].get("room_id")==room and
+                likes[-1]["seconds"] >= 0 and
                 0<=now-(rec["media_started_at"]+likes[-1]["seconds"])<=90)
 
 
@@ -4200,7 +4219,7 @@ def _persist_engagement_windows(rec, rows, source):
 def _euler_target(rec):
     if settings.get("signer_enabled") or not settings.get("euler_enabled") or rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
         return False
-    if platform_key(rec.get("url") or "")!="tiktok" or not rec.get("last_media_at") or not 0<=time.time()-rec["last_media_at"]<=60:
+    if platform_key(rec.get("url") or "")!="tiktok" or not rec.get("last_media_at") or rec["last_media_at"] < rec["media_started_at"] or not 0<=time.time()-rec["last_media_at"]<=60:
         return False
     if rec.get("engagement_windows") and rec.get("engagement_source")!="euler_stream":
         return False
@@ -4277,19 +4296,72 @@ async def _euler_monitor():
 
 
 _signer_states = {}
+_signer_last_accepted = {}
+_signer_health = None
+_signer_slots = None
+_signer_attempted = set()
+_SIGNER_SLOT_LIMIT = 1
+_SIGNER_POLL_SECONDS = 5
+
+
+async def _signer_health_monitor():
+    # This independent, fixed local GET never launches an engagement request.
+    # Keep dashboard requests read-only and do not gate recording on readiness.
+    global _signer_health
+    try:
+        while True:
+            if HARDENED and local_signer_events.read_key():
+                state = await local_signer_events.probe_readiness()
+                _signer_health = (state, time.time(), time.monotonic())
+            else:
+                _signer_health = None
+            await asyncio.sleep(15)
+    finally:
+        _signer_health = None
+
+
+def _signer_readiness(configured):
+    health = _signer_health
+    if not configured:
+        readiness, checked_at = "not_configured", None
+    elif health is None:
+        readiness, checked_at = "not_checked", None
+    else:
+        readiness, checked_at, checked_mono = health
+        if not 0 <= time.monotonic()-checked_mono <= 35:
+            readiness = "stale"
+    return readiness, checked_at
+
+
+def _signer_diagnostics(configured):
+    readiness, checked_at = _signer_readiness(configured)
+    # These are recorder scheduling slots, not measured provider capacity.
+    slots = _signer_slots
+    enabled = settings.get("signer_enabled") is True
+    waiting = None
+    if slots is not None and configured and enabled and _signer_block is None:
+        waiting = sum(rid not in _signer_attempted and _signer_target(rec)
+                      for rid, rec in recordings.items())
+    return {"readiness": readiness, "checked_at": checked_at,
+            "reachable": True if readiness in ("startup_ready", "not_ready", "unexpected_response") else None,
+            "scheduler": {"limit": _SIGNER_SLOT_LIMIT,
+                          "occupied": len(slots) if slots is not None else None,
+                          "eligible_waiting": waiting}}
 
 
 def _signer_target(rec):
-    if not HARDENED or not settings.get("signer_enabled") or rec.get("status")!="recording" or rec.get("stopping") or rec.get("signer_refusal") or not _engagement_room_fresh(rec):
+    if not HARDENED or _state_load_failed or _signer_block is not None or settings.get("signer_enabled") is not True or rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
         return False
-    if platform_key(rec.get("url") or "")!="tiktok" or not rec.get("last_media_at") or not 0<=time.time()-rec["last_media_at"]<=60:
+    if platform_key(rec.get("url") or "")!="tiktok" or not rec.get("last_media_at") or rec["last_media_at"] < rec["media_started_at"] or not 0<=time.time()-rec["last_media_at"]<=60:
         return False
-    if rec.get("engagement_windows") and rec.get("engagement_source")!="local_signer":
+    windows = rec.get("engagement_windows", [])
+    if len(windows)>=MAX_ENGAGEMENT_WINDOWS or (windows and rec.get("engagement_source")!="local_signer"):
         return False
     return any(c.get("recording_id")==rec.get("id") and c.get("url")==rec.get("url") for c in channels.values())
 
 
 async def _signer_one(rec,key,seen):
+    global _signer_block
     rid,room,started=rec["id"],rec["viewer_room_id"],rec["media_started_at"]
     handle=euler_events.re.fullmatch(r"/@([A-Za-z0-9_.]{1,64})(?:/live)?/?",urlparse(rec["url"]).path)
     if not handle:
@@ -4314,16 +4386,27 @@ async def _signer_one(rec,key,seen):
         return _persist_engagement_windows(rec, rows, "local_signer")
     def status(value):
         _signer_states[rid]=value
+    def accepted(observed_at):
+        # Runtime observation only, not a guarantee of persistence or coverage.
+        _signer_last_accepted[rid] = observed_at
     try:
-        await local_signer_events.collect(handle.group(1),room,started,key,current,save,status,seen)
-        status("disconnected")
+        if current() is None:
+            status("stopped")
+            return
+        await local_signer_events.collect(handle.group(1),room,started,key,current,save,status,seen,accepted=accepted)
+        status("stopped" if current() is None else "disconnected")
     except asyncio.CancelledError:
+        status("stopped")
         raise
     except local_signer_events.BrokerRefusal as exc:
         refusal = "broker_rate_limited" if exc.status_code == 429 else "broker_refused"
+        # A local refusal may be authentication, capacity or upstream policy.
+        # Stop all new local broker requests, even if the room has changed.
+        _signer_block = refusal
         if recordings.get(rid) is rec:
             rec["signer_refusal"] = refusal
-            _save_state_sync(durable=True)
+        if not _save_state_sync(durable=True):
+            logger.warning("Local broker admission blocked in memory; durable state save failed")
         status(refusal)
         logger.warning("Local signer broker refused engagement request")
     except Exception:
@@ -4333,45 +4416,82 @@ async def _signer_one(rec,key,seen):
 
 async def _local_signer_monitor():
     # One concurrent guest connection. A completed/failed attempt is not
-    # automatically repeated for the same recording; explicit toggle or a new
-    # recording permits another attempt. Never rotate guest identities.
+    # automatically repeated for the same recording. An explicit local broker
+    # refusal blocks all subsequent attempts, including new recordings/toggles.
+    global _signer_slots, _signer_attempted
     tasks={}
     attempted=set()
+    _signer_slots=tasks
+    _signer_attempted=attempted
     seen={}
     try:
         while True:
-            key=local_signer_events.read_key() if HARDENED and settings.get("signer_enabled") else None
+            key=local_signer_events.read_key() if HARDENED and settings.get("signer_enabled") is True and _signer_block is None else None
             for rid,task in list(tasks.items()):
                 if task.done():
                     await asyncio.gather(task,return_exceptions=True)
                     tasks.pop(rid,None)
                 elif not key or not _signer_target(recordings.get(rid,{})):
+                    _signer_states[rid] = "stopped"
                     task.cancel()
             active={rid for rid,r in recordings.items() if r.get("status")=="recording"}
-            for rid in set(attempted)|set(seen)|set(_signer_states):
+            for rid in set(attempted)|set(seen)|set(_signer_states)|set(_signer_last_accepted):
                 if rid not in active and rid not in tasks:
-                    attempted.discard(rid);seen.pop(rid,None);_signer_states.pop(rid,None)
+                    attempted.discard(rid);seen.pop(rid,None);_signer_states.pop(rid,None);_signer_last_accepted.pop(rid,None)
             if not settings.get("signer_enabled") and not tasks:
                 attempted.clear()
                 _signer_states.clear()
-            if key and not tasks:
+            if key and len(tasks)<_SIGNER_SLOT_LIMIT and _signer_readiness(True)[0] == "startup_ready":
                 for rid,rec in list(recordings.items()):
                     if rid not in attempted and _signer_target(rec):
                         attempted.add(rid)
                         tasks[rid]=asyncio.create_task(_signer_one(rec,key,seen.setdefault(rid,{})))
                         break
-            await asyncio.sleep(5)
+            await asyncio.sleep(_SIGNER_POLL_SECONDS)
     finally:
         for task in tasks.values():
             task.cancel()
         await asyncio.gather(*tasks.values(),return_exceptions=True)
+        _signer_slots=None
+        _signer_attempted=set()
+        _signer_last_accepted.clear()
+
+
+def _signer_recording_status(rec):
+    if rec.get("signer_refusal") in _SIGNER_REFUSALS:
+        return rec["signer_refusal"]
+    if rec.get("status") != "recording" or rec.get("stopping"):
+        return "not_recording"
+    if _viewer_access_refused(rec):
+        return "room_access_refused"
+    if (rec.get("viewer_miss_reasons") or {}).get("room_changed"):
+        return "room_changed"
+    state = _signer_states.get(rec.get("id"))
+    if state in ("connecting", "waiting_for_room_events", "receiving"):
+        # Status is a snapshot; do not present an old receiving state once
+        # media or room eligibility has been lost, even before the monitor tick.
+        if not _signer_target(rec) or not local_signer_events.read_key():
+            return "stopped"
+    if state is None and _signer_slots is not None:
+        if rec.get("id") not in _signer_attempted and _signer_target(rec):
+            configured = bool(local_signer_events.read_key())
+            if configured and len(_signer_slots)>=_SIGNER_SLOT_LIMIT:
+                return "waiting_capacity"
+            if configured and _signer_readiness(configured)[0] != "startup_ready":
+                return "waiting_broker"
+    return state
 
 
 @app.get("/api/engagement/signer/status")
 async def signer_status():
-    states = dict(_signer_states)
-    states.update({rid: rec["signer_refusal"] for rid, rec in recordings.items() if rec.get("status") == "recording" and rec.get("signer_refusal") in ("broker_refused", "broker_rate_limited")})
-    return {"configured":bool(local_signer_events.read_key()) if HARDENED else False,"enabled":bool(settings.get("signer_enabled")),"states":states}
+    configured = bool(local_signer_events.read_key()) if HARDENED else False
+    states = {rid: state for rid, rec in recordings.items()
+              if rec.get("status") == "recording" and platform_key(rec.get("url") or "") == "tiktok"
+              and (state := _signer_recording_status(rec)) is not None}
+    return {"configured":configured, "enabled":settings.get("signer_enabled") is True,
+            "states":states, "blocked":_signer_block,
+            "last_accepted_at": {rid: _signer_last_accepted.get(rid) for rid in states},
+            **_signer_diagnostics(configured)}
 
 
 @app.get("/api/engagement/euler/status")
@@ -4460,7 +4580,7 @@ async def recording_viewers(rec_id: str):
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
-            "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id), "signer_enabled":bool(settings.get("signer_enabled")), "signer_configured":bool(local_signer_events.read_key()) if HARDENED else False, "signer_status":rec.get("signer_refusal") or _signer_states.get(rec_id)} if platform_key(rec.get("url") or "")=="tiktok" else None,
+            "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id), "signer_enabled":settings.get("signer_enabled") is True, "signer_configured":bool(local_signer_events.read_key()) if HARDENED else False, "signer_status":_signer_recording_status(rec), "signer_blocked":_signer_block, "signer_last_accepted_at":_signer_last_accepted.get(rec_id), "signer_diagnostics":_signer_diagnostics(bool(local_signer_events.read_key()) if HARDENED else False)} if platform_key(rec.get("url") or "")=="tiktok" else None,
             "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,
             "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec)),
             "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),
@@ -5819,9 +5939,9 @@ async def import_config(req: ImportRequest):
     skipped_settings = []
     for k, v in req.settings.items():
         if k in settings:
-            # Backup configuration must pass destination validation and explicit
-            # cleanup confirmation, not the generic configuration import path.
-            if k.startswith("backup_") or k == "minimum_free_gib":
+            # Backup and engagement consent require explicit local settings.
+            # Generic imports must not activate collection or paid services.
+            if k.startswith("backup_") or k in ("minimum_free_gib", "engagement_input", "euler_enabled", "signer_enabled"):
                 if v != settings[k]:
                     skipped_settings.append(k)
                 continue
