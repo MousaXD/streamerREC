@@ -284,3 +284,37 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/rehearse_compose_staging.py \
 The create-only rehearsal passed on rootless Docker Compose v5.3.1 at source baseline `1749662`. A partial installation was completed without recreating egress; repeat staging preserved all four container IDs and configuration hashes; an alternate signer image ID was refused without replacement. The rehearsal used an existing local ingress image as an inert signer stand-in. All containers remained `created`, and exact-ID cleanup removed only four fixture containers and their empty internal network. No image was deleted. Disk reserve and RAM checks passed. Complete local fixture IDs and operational evidence are retained in the private integration audit history.
 
 This closes the create-only identity and no-recreation check on that Compose version. It does not verify a compiled signer image, mapped container UID access, readiness after startup, provider interaction, production topology or migration authorization.
+
+## Hosted CI: canonical signer fail-closed startup
+
+After the hosted Linux job builds the canonical signer runtime image,
+exercise its actual image ID (no pulls or builds in the smoke script):
+
+```sh
+image_id="$(docker image inspect --format '{{.Id}}' streamrec-signer:ci)"
+bash scripts/check_signer_runtime.sh "$image_id"
+```
+
+The script verifies the image's nonroot user and canonical binary
+entrypoint, and checks effective nonroot identity, zero capabilities,
+no-new-privileges and read-only root mount in a network-none container.
+It requires exit status 1 and the exact Rust errors for absent proxy,
+absent API keys and absent startup admission. For the third case, it
+uses a public non-secret sentinel and inert nonempty JavaScript bytes
+solely to reach the actual startup guard; no provider SDK or credentials
+are supplied. The private writable fixture state directory has no permit
+and must remain empty after the failed invocation. The script requires
+a rootful local Docker daemon and passwordless sudo on the hosted runner
+to provision fixture ownership as UID/GID 999.
+
+The Rust binary checks the proxy and API keys, binds loopback, reads the
+bundle and constructs its HTTP client before calling
+`RuntimeGate::start`. The required error is
+`Isolated broker startup admission blocked`, before session loading or
+guest bootstrap. The synthetic SDK is never executed. This is a
+negative startup test, not an authorized broker start, valid-permit
+exercise, provider test or production UID mapping check.
+
+The hosted runtime test must execute successfully before claiming this
+gate has passed; source review and shell syntax checks alone do not
+establish runtime behavior.
