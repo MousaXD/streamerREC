@@ -720,6 +720,7 @@ function validStorageReview(d){return !!d&&Array.isArray(d.items)&&d.items.lengt
 function renderStorageReview(d){
   const box=$('storageReviewRows');box.replaceChildren();const partial=d.truncated;
   function add(label,value){const row=document.createElement('div');row.className='backup-row';const title=document.createElement('b'),detail=document.createElement('small');title.textContent=label;detail.textContent=value;row.append(title,detail);box.append(row)}
+  for(const [key,label] of [['indexed_local','Indexed local recordings'],['backup_only','Backup-only receipt sizes']]){const totals=d[key];if(totals&&storageCount(totals.count)&&storageCount(totals.known_bytes)&&storageCount(totals.unknown_sizes)){const limited=d.scope?.indexed_truncated===true;add(label,storageMeasure(totals.count,limited)+' entries · '+storageMeasure(totals.known_bytes,limited||totals.unknown_sizes>0,true)+' known logical bytes · '+storageMeasure(totals.unknown_sizes,limited)+' unknown sizes')}}
   add('Capture review evidence',storageMeasure(d.total,partial)+' diagnostic items · '+storageMeasure(d.known_bytes,partial||d.unknown_sizes>0,true)+' known logical bytes · '+storageMeasure(d.unknown_sizes,partial)+' unknown sizes');
   const reasons=new Map();for(const item of d.items){const reason=captureReviewReason(item.reason);reasons.set(reason,(reasons.get(reason)||0)+1)}
   for(const [reason,count] of reasons)add(reason,storageMeasure(count,partial)+' items in returned evidence');
