@@ -1,4 +1,49 @@
-# StreamerREC development handoff — cycle 1
+# StreamerREC development handoff — cycle 2
+
+**Date:** 2026-11-30 (Asia/Dubai). **Status:** integrated, tested, source-layer candidate built and smoke-checked; deployment remains gated by an active recording and high disk utilization. Cycle 1 history is preserved below.
+
+## Cycle 2 current checkpoint
+
+- Integration branch `integration/cycle-2` started at `64ee619` (cycle 1 handoff). Candidate source revision `45cfefafbc038abd51673df48255cfb6b807d5a8`. Main and remote HEAD remain `d18984c`; signer remote HEAD and installed pin remain `e7866d477bc169b63354e20fd22a6db24e64bb22`. No pushes or production restarts.
+- Final health check: 11 channels, 205 recording entries, 1 active recording, 75 primary backup receipts; SQLite integrity ok. Recorder, ingress, egress and signer healthy during cycle. Backup worker ping ok/idle; local transcription configured/idle. No production data changes, deletes or credential output.
+- Host 460 GB total / 415 GB used / 23 GB available / 95% utilized. Read-only inventory: recorder media about 14.1 GiB; 75 local indexed entries with receipt (~12.191 GiB), 32 local without receipt (~1.742 GiB), 98 with neither local path nor receipt detected (many failed records; do not delete). Receipt presence does not establish current remote integrity. Docker reports images 7.906 GB (3.439 GB reclaimable) and cache 9.671 GB (3.496 GB reclaimable); figures may overlap. No prune or deletion. Investigate broader storage separately before changing anything.
+
+## Cycle 2 agent and integration commits
+
+Four independent worker chats resumed in parallel, from clean baseline, with separate `agent/{backend,frontend,security,qa}-cycle-2` branches and `.agent-worktrees/{backend,frontend,security,qa}-cycle-2` worktrees. Keep existing worktrees. All commits integrated without conflicts.
+
+| Role | Scope and result | Original commit | Integrated commit |
+| --- | --- | --- | --- |
+| Lead | `tiktok_viewers.py`, `recovery.py` and tests: explicit HTTP refusals, nested room identity validation, bounded IDs, recovered receipt/metadata and unsafe path validation | `5dfbcaf` | `5dfbcaf` |
+| Lead | `bigo_recorder.py` and tests: exclusive output creation, complete writes and safe CLI errors | `fa5d071` | `fa5d071` |
+| Lead | README: installer space preflight and manual recovery | `07090d7` | `07090d7` |
+| Security | Installer and Compose: read-only internal-network check, disk preflight, disposable build/stage cleanup, safe bind configuration, fixture tests | `401f18f` | `8cbde76` |
+| QA | Euler/signer: staged batch mutation, connection-local pending dedup IDs promoted only after save, conservative confirmed coverage and synthetic gift tests | `2c1e0cc` | `5a4c10d` |
+| Frontend | `index.html`, library browser smoke: 48-card client-side pagination, whole-library filters/sort, group counts, focus and mobile layout | `22d548d` | `423d570` |
+| Backend | SQLite commit authoritative; private atomic JSON rollback export with stale warning; durable mirror required before eviction; journal-wide automation gate; engagement save bool/rollback; refusal fallback guard; BIGO unique stem | `77b4c48` | `f79203b` |
+| Security follow-up | Installer `--check` verifies revision, SDK checksum, executable and matching well-formed non-world-accessible keys without output; invalidate marker until staged installation complete | `a3b368f` | `2a92c5f` |
+| Backend follow-up | Stop viewer probing for a recording after an explicit refusal, without counting unattempted misses; new recording independent | `f94d5f0` | `45cfefa` |
+
+Cross-review: frontend reviewed signer installer usability and viewer refusal handling; security reviewed QA callback protocol; backend reviewed QA and lead changes; QA reviewed signer fixture isolation and asset-check gaps. Material findings were addressed via callback bool/rollback, stricter signer asset check, and refusal latch. Lead reviewed integrated diffs and ran final suite. Security and QA fixtures never operated on production assets. Backend noted a residual narrow BIGO race if an unrelated local writer deliberately creates the exact unique capture stem after preflight; exclusive creation preserves bytes, but parent glob could associate the foreign file. Next cycle should track capture ownership explicitly.
+
+## Cycle 2 validation and candidate
+
+- Final isolated Python discovery `Ran 235 tests in 10.971s`, OK (9 host-worker skips, 226 passes). Host worker rerun using a temporary empty Rclone config and disposable local media/alias: 9/9 passed in 7.476s. Combined 235 unique tests, zero failures and no remaining skips across these runs. No real cloud destination or live TikTok access.
+- Three integrated synthetic browser suites passed (library including 123 records, page size 48, grouping/filter/focus/narrow layout; viewer; backup). Authenticated account browser smoke passed in worker's isolated network-none container with Uvicorn Unix socket and loopback socat relay, synthetic account, lifespan off: password change, old session/password rejection, new password login. Initial internal-network host port publication failed; corrected via Unix socket relay and fixture cleanup verified. JS syntax and CRLF-aware git diff checks passed; shell syntax and Compose config passed. Eight signer installation tests passed; new live read-only installer `--check` passed, no services changed. The check is not binary cryptographic attestation nor a guarantee of future connectivity.
+- Candidate `streamerrec-streamrec:candidate-45cfefa`, image `sha256:031a55e9a946c71d2503d95e125199eca982fb23d1f7baabace38e126661c9ee`, revision label matches source. Source-layer build from verified local `streamerrec-streamrec:rollback-d18984c` (same image as running recorder: `sha256:5cc3855a9224b8b8836fa96860f592288bb309d3b0e18c00472c494c6aee259e`); `--network none --pull=false`, no dependency rebuild; temp build context contained only the 17 committed runtime files from Dockerfile COPY plus generated minimal Dockerfile; all 17 SHA256 matched Git. Reported image size 1,031,961,102 bytes vs base 1,031,248,092 (difference 713,010 bytes). Candidate smoke: real Uvicorn loopback `/api/health` returned HTTP 200 with synthetic empty state, read-only container, tmpfs fixture, no network, lifespan off. TestClient attempt failed because httpx2 not installed; used actual Uvicorn instead, no dependency install. Candidate is not a canonical fresh dependency build, not a full lifecycle test, and does not incorporate host installer as a runtime file; host scripts remain in Git.
+- Not tested: real gift delivery, Rust source/tests, live recording behavior on candidate, production resource/performance benchmarks, real cloud restore. Synthetic pagination establishes reduced rendered card count, not measured production speed. No automatic signer restart enabled; refusal recovery safety requires evidence first.
+
+## Cycle 2 deployment gate and next priorities
+
+1. Do not interrupt the remaining active recording. Before deploying, recheck active recordings, backup/transcription workers and free space; create a consistent private SQLite backup with SQLite backup API and verify it; confirm rollback image and candidate digest, review final branch, verify service configuration and preserve all media/receipts. Do not restore old DB over newer state. Candidate is staged but NOT deployed. Only synchronize remote main after a safe, verified deployment, as instructed. Do not delete data or prune images/caches to manufacture free space.
+2. Resolve adversarial/local capture-stem ownership race in parent recording cleanup and general yt-dlp capture collision protections; extend recording metadata/quality selection and bounded failure classification. Respect refusal latches; do not rotate identities or retry refused requests. Viewer UI should explicitly distinguish an access-refused sampling stop from ordinary unavailable counts.
+3. Inspect pinned Rust signer source in an approved isolated worktree, test real gift semantics only with genuinely received public events, investigate safe multi-broadcast architecture and durable refusal gating before proposing boot startup. No automatic identity rotation or external private credentials. Current signer supports one stream and manual start after reboot.
+4. Improve server-side library pagination/metadata and larger datasets; measure CPU/latency and resource usage. Consider surfacing stale JSON rollback-export health and policy stop diagnostics. Verify real cloud backup/restore only with authorized disposable remote and without deleting originals.
+5. Keep four independent scoped agents each cycle, cross-review before integration, verify current live state before assuming historical counts, document blockers, and avoid claiming ongoing background work after the chat turn ends.
+
+---
+
+# Historical cycle 1 handoff
 
 **Date:** 2026-11-30 (Asia/Dubai). **Status:** implementation integrated and synthetic validation passed; deployment deliberately deferred to protect active recordings.
 
