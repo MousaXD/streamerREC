@@ -86,3 +86,13 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main,'call_backup',AsyncMock(return_value={'destination':'gdrive:fixture','identity':None})):
             await main.backup_settings(main.BackupSettingsRequest(destination='gdrive:fixture',auto_sync=False,interval_minutes=15))
         self.assertFalse(main.settings['backup_auto']);self.assertEqual(main.settings['backup_interval_minutes'],15)
+
+    async def test_folder_browser_delegates_to_restricted_worker(self):
+        data={'path':None,'parent':None,'selectable':False,'folders':[{'name':'Home','path':'/home/fixture'}]}
+        with patch.object(main,'call_backup',AsyncMock(return_value=data)) as call:
+            self.assertEqual(await main.backup_folders(),data)
+            call.assert_awaited_once_with('browse',timeout=15,path=None)
+        with patch.object(main,'call_backup',AsyncMock(side_effect=RuntimeError('Folder is outside the allowed locations'))):
+            with self.assertRaises(main.HTTPException) as exc:
+                await main.backup_folders('/etc')
+            self.assertEqual(exc.exception.status_code,400)

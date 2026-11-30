@@ -2923,6 +2923,16 @@ async def backup_destinations():
         raise HTTPException(503, str(exc)) from None
 
 
+@app.get("/api/backup/folders")
+async def backup_folders(path: str | None = None):
+    if _backup_progress["running"]:
+        raise HTTPException(409, "Wait for the running backup to finish")
+    try:
+        return await call_backup("browse", timeout=15, path=path)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
 @app.put("/api/backup/settings")
 async def backup_settings(req: BackupSettingsRequest):
     if _backup_task and not _backup_task.done():

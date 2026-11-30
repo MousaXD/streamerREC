@@ -35,3 +35,22 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.worker.destination(p)
         ref=self.sync();self.dest.rename(self.base/'old');self.dest.mkdir()
         with self.assertRaises(RuntimeError):self.worker.verify(ref)
+
+    def test_browse_only_visible_writable_directories_in_allowed_locations(self):
+        nested=self.dest/'Folder with spaces';nested.mkdir()
+        (self.dest/'ordinary.txt').write_text('not a folder')
+        (self.dest/'.private').mkdir()
+        (self.dest/'linked').symlink_to(self.source, target_is_directory=True)
+        roots=self.worker.execute({'op':'browse'})
+        self.assertIsNone(roots['path']);self.assertFalse(roots['selectable'])
+        self.assertIn({'name':'Home','path':str(self.base)},roots['folders'])
+        home=self.worker.execute({'op':'browse','path':str(self.base)})
+        self.assertFalse(home['selectable'])
+        self.assertEqual([f['name'] for f in home['folders']],['destination'])
+        row=self.worker.execute({'op':'browse','path':str(self.dest)})
+        self.assertTrue(row['selectable']);self.assertEqual(row['parent'],str(self.base))
+        self.assertEqual(row['folders'],[{'name':nested.name,'path':str(nested)}])
+        self.assertTrue(self.worker.execute({'op':'browse','path':str(nested)})['selectable'])
+        for bad in ('/','/etc',str(self.source),str(self.control),str(self.dest/'.private'),str(self.dest/'linked'),str(self.dest/'ordinary.txt')):
+            with self.subTest(bad=bad),self.assertRaises((ValueError,OSError)):
+                self.worker.execute({'op':'browse','path':bad})
