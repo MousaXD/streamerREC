@@ -465,6 +465,7 @@ let channels={}, recs={}, settings={}, acc={exists:false,authed:false}, hardened
 let pollTimer=null, logCh=null, playerId=null, playerData=null, pendingSeek=null, pairTimer=null;
 let channelPollBusy=false,channelReceivedAt=0,channelPollFailed=false,playerRequest=null,playerGeneration=0,playerMediaError=false,playerFetchFailed=false;
 let libraryAccounts=[], libraryAccount=null, librarySelected=null, libraryRequest=0, libraryLoaded=false;
+let authGeneration=0, libraryDetailLoaded=false, libraryError=null;
 const CONNECTOR_ID="nlbijnfgpedokplanlnhdjkbngfekdja";
 
 /* helpers */
@@ -476,7 +477,8 @@ function fmtClock(seconds){if(!Number.isFinite(seconds)||seconds<0)return "—";
 function fmtViews(n){return Number.isFinite(n)?Math.round(n).toLocaleString():"—"}
 function ago(t){if(!t)return'never';const s=~~(Date.now()/1e3-t);return s<60?s+'s':s<3600?~~(s/60)+'m':~~(s/3600)+'h'}
 let tt;function toast(m,e){const t=$('toast');t.textContent=m;t.style.borderColor=e?'var(--acc)':'var(--line2)';t.classList.add('show');clearTimeout(tt);tt=setTimeout(()=>t.classList.remove('show'),2800)}
-async function api(path,opt){const r=await fetch(API+path,opt);if(!r.ok){let d='';try{d=(await r.json()).detail||''}catch{}throw new Error(d||r.status)}return r.json()}
+async function api(path,opt){const generation=authGeneration,r=await fetch(API+path,opt);if(!r.ok){let d='';try{d=(await r.json()).detail||''}catch{}if(r.status===401&&generation===authGeneration&&!path.startsWith('/api/account')&&acc.authed)sessionExpired();throw new Error(d||r.status)}return r.json()}
+function sessionExpired(){if(!acc.authed)return;acc.authed=false;clearAccountViews();renderAcc();openAcc();$('alUser').value=acc.username||'';toast('Session expired — sign in again to access your recordings.',true)}
 
 /* theme */
 function toggleTheme(){document.documentElement.classList.toggle('light');localStorage.streamrecTheme=document.documentElement.classList.contains('light')?'light':'dark'}
@@ -545,7 +547,7 @@ function renderChannels(){
   $('grid').innerHTML=list.length?list.map(card).join(''):
     `<div class="empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/></svg><b>No channels</b><span>Click "Add Channel" to start monitoring streams.</span></div>`;
 }
-async function fetchChannels(){if(channelPollBusy){renderChannels();return}channelPollBusy=true;try{const l=await api('/api/channels',{signal:AbortSignal.timeout(10000)});channels={};l.forEach(c=>channels[c.id]=c);channelReceivedAt=performance.now();channelPollFailed=false;renderChannels()}catch{channelPollFailed=true;renderChannels()}finally{channelPollBusy=false}}
+async function fetchChannels(){if(channelPollBusy){renderChannels();return}if(acc.exists&&!acc.authed)return;const generation=authGeneration;channelPollBusy=true;try{const l=await api('/api/channels',{signal:AbortSignal.timeout(10000)});if(generation!==authGeneration)return;channels={};l.forEach(c=>channels[c.id]=c);channelReceivedAt=performance.now();channelPollFailed=false;renderChannels()}catch{if(generation===authGeneration){channelPollFailed=true;renderChannels()}}finally{channelPollBusy=false}}
 async function fetchSlots(){try{const d=await api('/api/health');$('slots').textContent=`${d.active}/${d.pi_mode?3:6}`} catch{}}
 
 const checkingChannels=new Set();
@@ -598,15 +600,16 @@ async function refreshLog(){
 function libraryTime(seconds){const n=Math.max(0,Math.round(Number(seconds)||0));const h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;return h?h+'h '+m+'m':m?m+'m '+s+'s':s+'s'}
 function totalTime(a){return (a.unknown_durations?'≥ ':'')+libraryTime(a.duration_seconds)}
 function libraryTotals(rows){return rows.reduce((t,a)=>({recordings:t.recordings+a.recordings,live_recordings:t.live_recordings+a.live_recordings,clips:t.clips+a.clips,duration_seconds:t.duration_seconds+a.duration_seconds,unknown_durations:t.unknown_durations+a.unknown_durations,bytes:t.bytes+a.bytes}),{recordings:0,live_recordings:0,clips:0,duration_seconds:0,unknown_durations:0,bytes:0})}
-function openLibraryRoot(){librarySelected=null;libraryAccount=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
-function openLibraryAccount(id){if(!/^[a-f0-9]{24}$/.test(id))return;librarySelected=id;libraryAccount=libraryAccounts.find(a=>a.id===id)||null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
+function openLibraryRoot(){librarySelected=null;libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
+function openLibraryAccount(id){if(!/^[a-f0-9]{24}$/.test(id))return;librarySelected=id;libraryAccount=libraryAccounts.find(a=>a.id===id)||null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
 async function fetchRecordings(){
+  if(acc.exists&&!acc.authed)return;
   const request=++libraryRequest,id=librarySelected;
   try{
-    if(id){const d=await api('/api/library/'+id+'/recordings');if(request!==libraryRequest||librarySelected!==id)return;libraryAccount=d.account;recs=d.recordings;}
+    if(id){const d=await api('/api/library/'+id+'/recordings');if(request!==libraryRequest||librarySelected!==id)return;libraryAccount=d.account;recs=d.recordings;libraryDetailLoaded=true;}
     else{const d=await api('/api/library');if(request!==libraryRequest||librarySelected!==null)return;libraryAccounts=d.accounts;libraryLoaded=true;recs=[];}
-    renderRecordings();
-  }catch(e){if(request!==libraryRequest)return;if(id&&e.message==='Account library not found'){openLibraryRoot();return}if(!libraryLoaded&&!id)$('libraryGroups').textContent='Could not load your library.'}
+    libraryError=null;renderRecordings();
+  }catch(e){if(request!==libraryRequest)return;if(id&&e.message==='Account library not found'){openLibraryRoot();return}libraryError='Could not load recordings. Check your connection and retry.';renderRecordings()}
 }
 function renderLibraryAccounts(q){
   let rows=libraryAccounts.filter(a=>!q||[a.name,a.handle,a.platform].some(v=>String(v||'').toLowerCase().includes(q)));
@@ -616,6 +619,7 @@ function renderLibraryAccounts(q){
   $('libraryHead').innerHTML=`<div class="library-header"><div><h1>Recording library</h1><p>Choose an account to see its recorded lives, clips and viewer peaks.</p></div><div class="library-totals"><div class="library-total"><b>${all.live_recordings.toLocaleString()}</b><span>Recorded lives</span></div><div class="library-total"><b>${totalTime(all)}</b><span>Total media time</span></div><div class="library-total"><b>${fmtB(all.bytes)}</b><span>Storage</span></div></div></div>`;
   const platforms=new Map();for(const a of rows){if(!platforms.has(a.platform))platforms.set(a.platform,[]);platforms.get(a.platform).push(a)}
   $('libraryGroups').innerHTML=rows.length?[...platforms].map(([p,accounts])=>{const t=libraryTotals(accounts);return `<section class="library-platform"><div class="library-platform-head"><h2>${esc(platEmoji(p))} ${esc(p==='Bigo'?'BIGO Live':p)}</h2><span>${accounts.length} ${accounts.length===1?'account':'accounts'} · ${t.live_recordings} recorded lives · ${totalTime(t)}</span></div><div class="library-list">${accounts.map(a=>`<button type="button" class="library-account" onclick="openLibraryAccount('${a.id}')"><span class="library-account-id"><span class="library-icon">${esc(platEmoji(a.platform))}</span><span class="library-account-name"><b>${esc(a.name)}</b><small>${esc(a.handle&&a.handle!==a.name?a.handle+' · ':'')}${a.monitoring?'Monitoring':'Not monitored'}${a.clips?' · '+a.clips+' clips':''}</small></span></span><span class="library-metric"><b>${a.live_recordings}</b><small>Recorded lives</small></span><span class="library-metric"><b>${totalTime(a)}</b><small>${a.unknown_durations?'Known duration':'Total duration'}</small></span><span class="library-metric library-size"><b>${fmtB(a.bytes)}</b><small>Storage</small></span><span class="library-arrow">›</span></button>`).join('')}</div></section>`}).join(''):`<div class="library-empty">${libraryLoaded?(q?'No accounts match your search.':'No accounts yet. Add a channel to start recording.'):'Loading library…'}</div>`;
+  if(libraryError)$('libraryGroups').insertAdjacentHTML('afterbegin','<p class="error-note">'+esc(libraryError)+' <button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></p>');
   if(all.unknown_durations)$('libraryGroups').insertAdjacentHTML('beforeend',`<p class="library-sub">${all.unknown_durations} ${all.unknown_durations===1?'file has':'files have'} unknown duration. Totals include only measured media duration and may increase when analysis finishes.</p>`);
 }
 function renderRecordings(){
@@ -625,6 +629,7 @@ function renderRecordings(){
   if(!detail){$('recGrid').innerHTML='';renderLibraryAccounts(q);return}
   const a=libraryAccount;
   $('libraryHead').innerHTML=a?`<div class="library-header library-detail-head"><div><h2>${esc(a.name)}</h2><p>${esc(a.platform)} · ${a.live_recordings} recorded lives${a.clips?' · '+a.clips+' clips':''} · ${totalTime(a)} total</p>${a.unknown_durations?'<p>Some file durations are not yet available.</p>':''}</div><div class="library-totals"><div class="library-total"><b>${fmtB(a.bytes)}</b><span>Storage</span></div><div class="library-total"><b>${fmtViews(a.peak_viewers)}</b><span>Peak viewers</span></div></div></div>`:'<div class="library-detail-head"><h2>Loading account…</h2></div>';
+  if(!libraryDetailLoaded){$('recCount').textContent='';$('recGrid').innerHTML=libraryError?`<div class="empty"><b>${esc(libraryError)}</b><button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></div>`:'<div class="empty"><b>Loading recordings…</b></div>';return}
   const list=(Array.isArray(recs)?recs:[]).filter(r=>!q||((r.filename||'')+(r.channel_display_name||'')+(r.platform||'')).toLowerCase().includes(q));
   if(sort.value==='peak')list.sort((a,b)=>(b.viewer_summary?.peak_viewers??-1)-(a.viewer_summary?.peak_viewers??-1)||b.created_at-a.created_at);
   else if(sort.value==='duration')list.sort((a,b)=>(b.duration_seconds??-1)-(a.duration_seconds??-1)||b.created_at-a.created_at);
@@ -651,6 +656,7 @@ function renderRecordings(){
       <button class="ibtn" title="Delete" style="color:var(--acc)" onclick="delRec('${r.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/></svg></button>
     </div></div>`;
   }).join(''):'<div class="empty"><b>No saved recordings'+(q?' match your search':'')+'</b><span>Finished recordings for this account will appear here.</span></div>';
+  if(libraryError)$('recGrid').insertAdjacentHTML('afterbegin','<p class="error-note">'+esc(libraryError)+' <button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></p>');
 }
 async function favRec(id,v){try{await api(`/api/recordings/${id}/favorite`,{method:'POST'});fetchRecordings()}catch{}}
 async function archRec(id){try{await api(`/api/recordings/${id}/archive`,{method:'POST'});toast('Archived');fetchRecordings()}catch(e){toast(e.message,true)}}
@@ -806,7 +812,7 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){closePair();closePlayer();channels={};recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryRequest++;renderChannels();renderRecordings()}
+function clearAccountViews(){authGeneration++;closePair();closePlayer();channels={};recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;libraryRequest++;renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}
@@ -815,7 +821,7 @@ async function logoutAcc(){try{await api('/api/account/logout',{method:'POST'})}
 /* polling — pauses when tab hidden to stay light on resources */
 function startPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(()=>{
   if(document.hidden)return;
-  fetchChannels();fetchSlots();
+  fetchSlots();if(acc.exists&&!acc.authed)return;fetchChannels();
   if(logCh&&$('logDrawer').classList.contains('open'))refreshLog();
   if($('view-recordings').classList.contains('active'))fetchRecordings();
   if(playerId&&(!playerData||playerFetchFailed||['starting','recording','finalizing'].includes(playerData.status)))refreshPlayer();
