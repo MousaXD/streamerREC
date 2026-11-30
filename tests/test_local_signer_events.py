@@ -82,21 +82,100 @@ class SignerAccumulatorTests(unittest.TestCase):
                 self.assertEqual(set(seen),{('msg','1')})
 
 class SignerTransportTests(unittest.IsolatedAsyncioTestCase):
-    async def collect_frames(self,frames):
+    async def collect_frames(self,frames,headers=None,returncode=0):
         clock=[T+1]
         saved=[]
+        headers=iter(headers if headers is not None else (
+            b'HTTP/1.1 200 OK\r\n', b'Content-Type: application/x-ndjson\r\n', b'\r\n'))
         async def readline():
+            header=next(headers,None)
+            if header is not None:
+                return header
             clock[0],frame=next(frames)
             if frame is None:
                 raise asyncio.TimeoutError
             return frame
-        proc=Mock(returncode=0)
+        proc=Mock(returncode=returncode)
         proc.stdin.drain=AsyncMock()
         proc.stdout.readline=AsyncMock(side_effect=readline)
-        proc.wait=AsyncMock(return_value=0)
+        proc.wait=AsyncMock(return_value=returncode)
         with patch.object(ls.asyncio,'create_subprocess_exec',new=AsyncMock(return_value=proc)),patch.object(ls.time,'time',side_effect=lambda:clock[0]):
             await ls.collect('fixture','123',T,'a'*64,lambda:(clock[0]-T,0),saved.extend,lambda _:None,{})
         return saved
+
+    async def test_explicit_refusal_is_typed_and_does_not_read_body(self):
+        for code in (401,403,429):
+            with self.subTest(code=code):
+                with self.assertRaises(ls.BrokerRefusal) as error:
+                    await self.collect_frames(iter([]),[f'HTTP/1.1 {code} fixture-private-reason\r\n'.encode()])
+                self.assertEqual(error.exception.status_code,code)
+                self.assertNotIn('fixture-private-reason',str(error.exception))
+
+    async def test_non_success_and_bad_headers_fail_before_body(self):
+        for headers in (
+            [b'HTTP/1.1 302 Found\r\n'],
+            [b'HTTP/1.1 503 Unavailable\r\n'],
+            [b'HTTP/1.1 409 Conflict\r\n'],
+            [b'HTTP/1.1 200 OK\r\n',b'Content-Type: text/html\r\n',b'\r\n'],
+            [b'HTTP/1.1 200 OK\r\n',b'Content-Type: application/x-ndjson\r\n',
+             b'Content-Type: application/x-ndjson\r\n',b'\r\n'],
+            [b'HTTP/1.1 200 OK\r\n',b'X-Filler: '+b'x'*ls.MAX_RESPONSE_HEADERS+b'\r\n'],
+            [b'HTTP/1.1 200 OK\r\n',b''],
+            [b''],
+        ):
+            with self.subTest(headers=headers[:1]):
+                with self.assertRaises(RuntimeError) as error:
+                    await self.collect_frames(iter([]),headers)
+                self.assertNotIsInstance(error.exception,ls.BrokerRefusal)
+
+    async def test_transport_failure_after_success_headers_is_not_refusal(self):
+        with self.assertRaisesRegex(RuntimeError,'connection unavailable') as error:
+            await self.collect_frames(iter([(T+1,b'')]),returncode=18)
+        self.assertNotIsInstance(error.exception,ls.BrokerRefusal)
+
+    async def test_real_curl_local_http_status_and_no_redirect(self):
+        # Loopback-only server; no external provider or real credentials.
+        for code in (200,302,403,429,503):
+            requests=[]
+            async def serve(reader,writer):
+                try:
+                    header=await reader.readuntil(b'\r\n\r\n')
+                    requests.append(header.split(b'\r\n',1)[0])
+                    length=next(int(line.split(b':',1)[1]) for line in header.split(b'\r\n')
+                                if line.lower().startswith(b'content-length:'))
+                    await reader.readexactly(length)
+                    # A large refusal body must not block subprocess cleanup.
+                    body=b'x'*(3*ls.MAX_FRAME) if code==403 else b'[]\n'
+                    writer.write(f'HTTP/1.1 {code} Fixture\r\nContent-Type: application/x-ndjson\r\n'
+                                 f'Content-Length: {len(body)}\r\nLocation: /must-not-follow\r\n'
+                                 'Connection: close\r\n\r\n'.encode()+body)
+                    await writer.drain()
+                except ConnectionError:
+                    pass
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except ConnectionError:
+                        pass
+            server=await asyncio.start_server(serve,'127.0.0.1',0)
+            async with server:
+                endpoint=f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}/fixture'
+                saved=[]
+                with patch.object(ls,'ENDPOINT',endpoint):
+                    call=ls.collect('fixture','123',T,'a'*64,lambda:(100,0),saved.extend,lambda _:None,{})
+                    if code in (403,429):
+                        with self.assertRaises(ls.BrokerRefusal) as error:
+                            await call
+                        self.assertEqual(error.exception.status_code,code)
+                    elif code!=200:
+                        with self.assertRaises(RuntimeError) as error:
+                            await call
+                        self.assertNotIsInstance(error.exception,ls.BrokerRefusal)
+                    else:
+                        await call
+                self.assertEqual(requests,[b'POST /fixture HTTP/1.1'])
+                self.assertEqual(saved,[])
 
     async def test_silent_connection_does_not_mature_pending_window(self):
         first=(json.dumps([event('comments',1,9,stamp=T+1)])+'\n').encode()

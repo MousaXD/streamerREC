@@ -94,8 +94,8 @@ row-count cap can remain conservative.
 
 Source: [engagement.rs:172–206](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-api/src/api/engagement.rs#L172-L206),
 [ttl-live-ws/lib.rs:383–460](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-ws/src/lib.rs#L383-L460).
-At the StreamRec audit baseline, empty batches advance confirmation in
-`local_signer_events.py`; the collector correction is assigned separately.
+Since the audit baseline, StreamRec has separated empty-batch transport
+activity from confirmation and corrected the payload-plus-newline limit.
 
 ## Concurrency and refusal handling
 
@@ -123,6 +123,21 @@ reboot. Automatic restart could initiate a fresh bootstrap after refusal,
 so preserve Compose restart: no and explicit manual recovery. Do not restart
 to overcome provider refusal. The readiness endpoint only reports startup
 signer readiness, not live delivery or provider acceptance.
+
+The recorder now validates the local HTTP response before interpreting any
+NDJSON: HTTP 200 and a single expected content type are required. Local
+HTTP 401 (authentication), 403 (forbidden), and 429 (rate limit) are exposed
+as a typed broker refusal with only the numeric status. In particular, 403
+does not establish that TikTok itself refused the request, and 429 may be
+the local broker's limiter rather than an upstream quota. Other HTTP
+statuses, malformed responses, transport errors and timeouts fail closed
+as unavailable. The pinned broker can map upstream 401/403/429 and blocked
+handshakes to local 403; an upstream failure after headers may appear only
+as EOF. Never infer an upstream cause from the local status alone.
+No redirect, retry, session rotation or new bootstrap is initiated by this
+collector. Headers, error bodies and the bearer key are not logged. Local
+HTTP classification is not a durable refusal latch; backend policy must
+handle the typed refusal and retain the manual startup policy.
 
 Source: [relays.rs:19–77](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-api/src/limiter/relays.rs#L19-L77),
 [main.rs:53–99](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-api/src/main.rs#L53-L99),

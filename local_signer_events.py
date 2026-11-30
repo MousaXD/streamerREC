@@ -15,6 +15,48 @@ from euler_events import Accumulator, read_key as read_private_key, _number, MAX
 KEY_FILE = Path('/backup-control/local-signer.key')
 ENDPOINT = 'http://local-signer:18081/v1/engagement'
 FIELDS = {'room_id','msg_id','timestamp','metric','count','group_id'}
+MAX_RESPONSE_HEADERS = 16 * 1024
+REFUSAL_STATUSES = (401, 403, 429)
+
+
+class BrokerRefusal(RuntimeError):
+    """Explicit local broker refusal; not proof of an upstream provider refusal."""
+    def __init__(self, status_code):
+        self.status_code = status_code
+        super().__init__(f'Local broker refused the request (HTTP {status_code})')
+
+
+async def _require_stream_response(reader):
+    """Validate the HTTP response before accepting any engagement bytes.
+
+    curl includes response headers on stdout but still handles HTTP body framing.
+    Only the numeric status is exposed; never log headers, reasons or error bodies.
+    """
+    line = await reader.readline()
+    match = re.fullmatch(rb'HTTP/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?\r\n', line)
+    if not match or len(line) > MAX_RESPONSE_HEADERS:
+        raise RuntimeError('Invalid local broker HTTP response')
+    code = int(match.group(1))
+    if code in REFUSAL_STATUSES:
+        raise BrokerRefusal(code)
+    if code != 200:
+        raise RuntimeError('Local broker HTTP request unavailable')
+    total = len(line)
+    content_types = []
+    while True:
+        line = await reader.readline()
+        total += len(line)
+        if total > MAX_RESPONSE_HEADERS or not line.endswith(b'\r\n'):
+            raise RuntimeError('Invalid local broker HTTP headers')
+        if line == b'\r\n':
+            break
+        name, sep, value = line[:-2].partition(b':')
+        if not sep or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
+            raise RuntimeError('Invalid local broker HTTP headers')
+        if name.lower() == b'content-type':
+            content_types.append(value.strip().split(b';', 1)[0].strip().lower())
+    if content_types != [b'application/x-ndjson']:
+        raise RuntimeError('Invalid local broker stream content type')
 
 
 def read_key(path=KEY_FILE):
@@ -65,9 +107,10 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
         raise ValueError('Invalid local broker configuration')
     status('connecting')
     proc=await asyncio.create_subprocess_exec(
-        'curl','-q','--silent','--fail','--no-buffer','--noproxy','*',
+        'curl','-q','--silent','--include','--http1.1','--no-buffer','--noproxy','*',
         '--proto','=http','--connect-timeout','5','--speed-time','70',
         '--speed-limit','1','--header','@-','--header','Content-Type: application/json',
+        '--header','Expect:',
         '--data-binary',json.dumps({'uniqueId':handle,'roomId':str(room)}),
         '--',ENDPOINT,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,limit=MAX_FRAME+1)
@@ -75,9 +118,10 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
         proc.stdin.write(('Authorization: Bearer '+key+'\n').encode('ascii'))
         await proc.stdin.drain()
         proc.stdin.close()
+        last_frame=time.monotonic()
+        await asyncio.wait_for(_require_stream_response(proc.stdout), timeout=75)
         status('waiting_for_room_events')
         acc=None
-        last_frame=time.monotonic()
         confirmed_at=None
         while current() is not None:
             try:
@@ -87,7 +131,7 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
             else:
                 if not raw:
                     if await proc.wait()!=0:
-                        raise RuntimeError('Local broker connection refused or unavailable')
+                        raise RuntimeError('Local broker connection unavailable')
                     return
                 if time.monotonic()-last_frame>75:
                     raise RuntimeError('Local broker timed out')
@@ -124,12 +168,21 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                 acc.drain(min(elapsed,confirmed_at-media_start),previous,save)
     finally:
         if proc.returncode is None:
+            async def reap():
+                # A rejected HTTP response may already have filled the pipe.
+                # Discard bytes without parsing or retaining the error body.
+                while await proc.stdout.read(65536):
+                    pass
+                await proc.wait()
             try:
                 proc.terminate()
             except ProcessLookupError:
                 pass
             try:
-                await asyncio.wait_for(proc.wait(),timeout=3)
+                await asyncio.wait_for(reap(),timeout=3)
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await reap()
