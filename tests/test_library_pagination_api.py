@@ -110,7 +110,7 @@ class SignerRefusalApiTests(unittest.IsolatedAsyncioTestCase):
         rec={'id':'r','status':'recording','url':url,'viewer_room_id':'123','media_started_at':now-100,'last_media_at':now,
              'viewer_samples':[{'seconds':99,'viewers':5,'room_id':'123','observed_at':now}]}
         settings={'signer_enabled':True}
-        with patch.object(main,'HARDENED',True),patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{'c':{'recording_id':'r','url':url}}),patch.object(main,'settings',settings),patch.object(main,'_signer_states',{}),patch.object(main.local_signer_events,'read_key',return_value='fixture-key'),patch.object(main.local_signer_events,'collect',AsyncMock(side_effect=main.local_signer_events.BrokerRefusal(429))) as collect,patch.object(main,'_save_state_sync',return_value=True) as save:
+        with patch.object(main,'HARDENED',True),patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{'c':{'recording_id':'r','url':url}}),patch.object(main,'settings',settings),patch.object(main,'_signer_states',{}),patch.object(main,'_signer_block',None),patch.object(main.local_signer_events,'read_key',return_value='fixture-key'),patch.object(main.local_signer_events,'collect',AsyncMock(side_effect=main.local_signer_events.BrokerRefusal(429))) as collect,patch.object(main,'_save_state_sync',return_value=True) as save:
             self.assertTrue(main._signer_target(rec))
             await main._signer_one(rec,'fixture-key',{})
             collect.assert_awaited_once();save.assert_called_once_with(durable=True)

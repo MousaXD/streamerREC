@@ -1,0 +1,47 @@
+[package]
+name = "ttl-live-api"
+description = "A TikTok LIVE connection-ticket broker for direct SDK WebSocket connections."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ttl-live-api"
+path = "src/main.rs"
+
+[features]
+default = []
+
+[dependencies]
+ttl-sign-core = { workspace = true }
+ttl-live-discovery = { workspace = true }
+ttl-sign-headless = { workspace = true }
+ttl-sign-embedded = { workspace = true }
+ttl-live-ws = { workspace = true }
+ttl-live-events = { workspace = true }
+
+anyhow = { workspace = true }
+axum = { workspace = true }
+# The broker is a standalone executable and must have a TLS crypto provider.
+# The shared libraries deliberately use rustls-no-provider; enable reqwest's
+# standard rustls provider here without changing proxy or certificate policy.
+reqwest = { workspace = true, features = ["rustls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# Browser relay (`GET /v1/live`): the page cannot set Cookie/User-Agent on a
+# TikTok handshake, so the broker dials with the ticket headers and pipes bytes.
+futures-util = "0.3"
+http = "1"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde_urlencoded = "0.7"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

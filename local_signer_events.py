@@ -14,6 +14,7 @@ from euler_events import Accumulator, read_key as read_private_key, _number, MAX
 
 KEY_FILE = Path('/backup-control/local-signer.key')
 ENDPOINT = 'http://local-signer:18081/v1/engagement'
+READY_ENDPOINT = 'http://local-signer:18081/readyz'
 FIELDS = {'room_id','msg_id','timestamp','metric','count','group_id'}
 MAX_RESPONSE_HEADERS = 16 * 1024
 REFUSAL_STATUSES = (401, 403, 429)
@@ -64,6 +65,52 @@ def read_key(path=KEY_FILE):
     return key if key and re.fullmatch(r'[0-9a-f]{64}',key) else None
 
 
+async def probe_readiness():
+    """Bounded local GET. /readyz reports startup readiness, not provider access.
+
+    No credentials, redirects, provider requests or admission side effects.
+    A malformed or oversize reply is unavailable, never proof of readiness.
+    """
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            'curl', '-q', '--silent', '--noproxy', '*', '--proto', '=http',
+            '--connect-timeout', '1', '--max-time', '2', '--max-filesize', '1024',
+            '--write-out', '\n%{http_code}', '--', READY_ENDPOINT,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+        async def bounded_response():
+            try:
+                await proc.stdout.readexactly(2048)
+            except asyncio.IncompleteReadError as exc:
+                return exc.partial, await proc.wait()
+            raise ValueError('Oversize readiness response')
+        data, code = await asyncio.wait_for(bounded_response(), 3)
+        body, separator, status = data.rpartition(b'\n')
+        if code or not separator:
+            return 'unavailable'
+        if status == b'503':
+            return 'not_ready'
+        if status == b'200':
+            try:
+                if json.loads(body) == {'status': 'ok'}:
+                    return 'startup_ready'
+            except ValueError:
+                pass
+        if re.fullmatch(rb'[1-5][0-9]{2}', status):
+            return 'unexpected_response'
+    except (OSError, ValueError, asyncio.TimeoutError):
+        pass
+    finally:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.communicate()
+    return 'unavailable'
+
+
 class SignerAccumulator(Accumulator):
     def frame(self,raw,now):
         rows=json.loads(raw)
@@ -95,7 +142,7 @@ class SignerAccumulator(Accumulator):
         return self.accept_batch(events,now)
 
 
-async def collect(handle,room,media_start,key,current,save,status,seen):
+async def collect(handle,room,media_start,key,current,save,status,seen,accepted=None):
     """One bounded public-room connection, no direct or external fallback.
 
     curl handles HTTP framing. The local bearer key is passed on stdin, not
@@ -146,6 +193,7 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                     # Do not treat connection setup or the initial partial window
                     # as measured time.
                     candidate=SignerAccumulator(room,media_start,now,seen)
+                pending_before=len(candidate.pending)
                 confirmed=candidate.frame(raw,now)
                 # A syntactically valid filtered batch keeps the transport
                 # alive even during a quiet room; it never matures windows.
@@ -155,6 +203,10 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                     confirmed_at=now
                     if acc.verified:
                         status('receiving')
+                    # Only newly staged, deduplicated events qualify. Empty,
+                    # stale, replayed or initial partial-window frames do not.
+                    if accepted is not None and len(acc.pending)>pending_before and current() is not None:
+                        accepted(now)
             if time.monotonic()-last_frame>75:
                 raise RuntimeError('Local broker timed out')
             state=current()

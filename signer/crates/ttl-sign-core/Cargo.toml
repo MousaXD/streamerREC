@@ -1,0 +1,17 @@
+[package]
+name = "ttl-sign-core"
+description = "Types and request construction for the TikTok LIVE signer. No I/O, no WebView."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+proptest = { version = "1.12", default-features = false, features = ["std"] }

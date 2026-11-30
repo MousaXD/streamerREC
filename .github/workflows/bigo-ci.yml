@@ -11,7 +11,23 @@ permissions:
   contents: read
 
 jobs:
+  source-review:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check candidate source paths and reachable import history
+        run: |
+          python3 scripts/check_signer_release_tree.py HEAD
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_signer_release_tree.py -v
+
   test:
+    needs: source-review
+    if: ${{ github.event.repository.private == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -22,7 +38,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
@@ -30,19 +45,26 @@ jobs:
       - name: Compile Python
         run: python -m compileall -q -x '(^|/)(\.git|\.venv|__pycache__)(/|$)' .
 
-      - name: BIGO unit tests
-        run: python -m unittest discover -s tests -p "test_bigo*.py" -v
-
       - name: Host backup worker integration (local files only)
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y rclone ffmpeg
+          ffmpeg -version
+          ffprobe -version
           fixture=$(mktemp -d)
           trap 'rm -rf -- "$fixture"' EXIT
           touch "$fixture/rclone.conf"
           chmod 600 "$fixture/rclone.conf"
           RCLONE_CONFIG="$fixture/rclone.conf" python -m unittest discover -s tests -p 'test_backup_worker.py' -v
+
+      - name: Unified deployment configuration and installer fixtures
+        run: |
+          bash -n install.sh scripts/publish_ci_images.sh
+          ./install.sh --check
+          docker compose --profile signer config --quiet
+          python -m unittest discover -s tests -p 'test_unified_signer_deployment.py' -v
+          python -m unittest discover -s tests -p 'test_signer_deployment.py' -v
 
       - name: Docker build
         run: docker build -t streamerrec-bigo-audit .
@@ -74,7 +96,80 @@ jobs:
           node tests/smoke_frontend_design.mjs
 
 
+  signer:
+    needs: source-review
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The Dockerfile fetches locked build dependencies before its offline
+      # compile. All fixture execution has only a loopback interface.
+      - name: Build signer test environment
+        run: |
+          sudo df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          docker build --target builder -t streamrec-signer-builder:ci signer
+          sudo df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+
+      - name: Locked broker dependency license inventory (not redistribution approval)
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint cargo streamrec-signer-builder:ci \
+            tree --locked --offline -p ttl-live-api -e normal,build --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}' \
+            | python3 scripts/audit_signer_licenses.py
+
+      - name: Signer formatting check
+        run: docker run --rm --network none --entrypoint cargo streamrec-signer-builder:ci fmt --all -- --check
+
+      - name: Locked offline signer unit and API fixtures
+        run: |
+          set -euo pipefail
+          contract=$(mktemp -d "$RUNNER_TEMP/signer-contract.XXXXXXXX")
+          # The builder runs as UID 0 with all capabilities dropped. It cannot
+          # override permissions on the runner-owned bind mount. Give only
+          # this disposable synthetic fixture directory to that UID.
+          sudo chown 0:0 "$contract"
+          sudo chmod 755 "$contract"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --cpus 2 --memory 8g --memory-swap 8g --pids-limit 512 \
+            --mount type=bind,source="$contract",target=/contract \
+            -e SIGNER_CONTRACT_FIXTURES=/contract -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 \
+            --entrypoint sh streamrec-signer-builder:ci -ec 'export SIGNER_POLICY_FIXTURES=$(mktemp -d); cargo test --locked --offline -p ttl-live-api --lib --bin ttl-live-api --test api; cargo test --locked --offline -p ttl-live-discovery --lib successful_http_envelope_with_refusal_is_not_a_missing_user'
+          test -s "$contract/engagement.ndjson"
+          echo "SIGNER_CONTRACT_FIXTURES=$contract" >> "$GITHUB_ENV"
+          sudo df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install locked recorder dependencies for contract test
+        run: python -m pip install --no-cache-dir --require-hashes -r requirements.lock
+
+      - name: Rust to recorder contract (loopback network namespace only)
+        run: |
+          set -euo pipefail
+          test -s "$SIGNER_CONTRACT_FIXTURES/engagement.ndjson"
+          sudo unshare --net -- bash -ec 'ip link set lo up; exec setpriv --reuid "$1" --regid "$2" --clear-groups -- "${@:3}"' bash \
+            "$(id -u)" "$(id -g)" \
+            env SIGNER_CONTRACT_FIXTURES="$SIGNER_CONTRACT_FIXTURES" PYTHONDONTWRITEBYTECODE=1 \
+            "$(command -v python)" -m unittest discover -s tests -p test_signer_wire_contract.py -v
+
+      - name: Build and inspect signer runtime (no startup)
+        run: |
+          docker build -t streamrec-signer:ci signer
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint sh streamrec-signer:ci -ec 'test "$(id -u)" = 999; test "$(id -g)" = 999; command -v curl; command -v sha256sum; test -x /usr/local/bin/ttl-live-api'
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint /usr/local/bin/ttl-live-api streamrec-signer:ci --help
+          bash scripts/check_signer_runtime.sh "$(docker image inspect --format '{{.Id}}' streamrec-signer:ci)"
+
   test-windows:
+    needs: source-review
+    if: ${{ github.event.repository.private == false }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -85,10 +180,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
+
+      - name: Install FFmpeg for local HLS fixtures
+        shell: pwsh
+        run: |
+          choco install ffmpeg --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
+          "$env:ChocolateyInstall\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Compile Python
         run: python -m py_compile main.py bigo.py bigo_recorder.py tests/test_bigo.py tests/test_bigo_main.py tests/test_bigo_recorder.py

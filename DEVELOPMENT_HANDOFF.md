@@ -1,3 +1,11 @@
+# Unified signer — minimized source-review candidate
+
+**Status:** local candidate, not built as a complete broker image, released or deployed. The imported Rust workspace is pinned to `e7866d477bc169b63354e20fd22a6db24e64bb22` (tree `9dd6dc23922bd186bb113f84f46866492d50ebbb`). The complete exact import, local commits and operational evidence remain in the private integration audit history; this review tree deliberately excludes captured fixtures, unused SDKs, binary wrappers and private operational checkpoint additions.
+
+The recorder retains explicit consent, durable refusal protection, one collector slot and local readiness/last accepted event diagnostics. The isolated broker uses single-use startup admission, restricted proxy and a durable runtime refusal marker. The unified installer stages exact local image identities, preserves existing assets and refuses unsafe operations. A real create-only Compose fixture passed using a stand-in signer; no actual candidate broker start was tested. Pinned upstream MIT text and separate protobuf license are retained, with verified OCI base index digests. The full offline Python regression at the previous source checkpoint passed 412 of 444 discovered tests (32 skipped), and eight standalone Rust policy tests passed. Full locked Rust compilation, async API/transport and actual Rust-to-recorder fixture generation, independent redistribution review, image publication, production migration and genuine provider event verification remain unverified. See `docs/unified-release-audit.md` and `docs/unified-signer-deployment.md`. Do not assume a healthy service proves genuine gift delivery.
+
+---
+
 # StreamerREC — redesigned frontend deployed
 
 **Status:** production deployed and verified, operator-enabled maintenance drain remains enabled pending explicit release via authenticated dashboard. User confirmed drain activation on 2026-12-01 Asia/Dubai. Deployed runtime revision `a137a0ea650bb005fcf0b3378e7b45dd309f1d26`, image `streamerrec-streamrec:candidate-a137a0e`, ID `sha256:9f0e792877629c610db064a25bd6974c4d37cf4bd3f9c65e51d6ef0c4721a77e`. Prior image candidate-7da1d94 and original legacy rollback remain preserved.

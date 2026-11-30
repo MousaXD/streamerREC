@@ -1,0 +1,5 @@
+# StreamRec local signer — source-only review candidate
+
+This directory incorporates the Rust workspace from `MousaXD/tiktok-signer`, pinned to `e7866d477bc169b63354e20fd22a6db24e64bb22` (upstream tree `9dd6dc23922bd186bb113f84f46866492d50ebbb`). The original upstream project is `nglmercer/tiktok-signer`. The full exact snapshot and subsequent patch history are preserved separately in the local integration branch.
+
+This minimized review tree retains the Cargo manifests, lockfile, Rust crates, selected build files and upstream notices. It excludes captured fixture files, Android/Java/Node tooling, binary wrappers, unrelated examples and inherited live-probe workflows. Some unused upstream crate tests depend on excluded fixture assets and are not covered by the scoped broker CI. Do not run live examples. See [integration notes](STREAMREC_INTEGRATION.md), [upstream notices](THIRD_PARTY_NOTICES.md), and [release audit](../docs/unified-release-audit.md). The workspace declares MIT for most crates; the protobuf schema has separate modified AGPL terms. This branch is not redistribution approval and is not deployed.

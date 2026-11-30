@@ -1,0 +1,115 @@
+name: Publish versioned StreamRec images
+
+# Manual only: no image publication from a pull request or a routine push.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (vMAJOR.MINOR.PATCH; never reused)'
+        required: true
+        type: string
+      reviewed_sha:
+        description: 'Full commit SHA of the reviewed main revision with green CI'
+        required: true
+        type: string
+      license_reviewed:
+        description: 'Independent review approved redistribution of signer and dependencies'
+        required: true
+        default: false
+        type: boolean
+      source_privacy_reviewed:
+        description: 'Independent review cleared all reachable source history and fixture privacy for distribution'
+        required: true
+        default: false
+        type: boolean
+      no_cost_confirmed:
+        description: 'Operator reconfirmed public standard runner and current free GHCR usage'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: streamrec-image-publication
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require explicit reviewed main revision and successful CI
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          LICENSE_REVIEWED: ${{ inputs.license_reviewed }}
+          SOURCE_PRIVACY_REVIEWED: ${{ inputs.source_privacy_reviewed }}
+          NO_COST_CONFIRMED: ${{ inputs.no_cost_confirmed }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$RELEASE_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ ${#RELEASE_VERSION} -le 128 ]]
+          [[ "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEWED_SHA" == "$GITHUB_SHA" ]]
+          [[ "$LICENSE_REVIEWED" == true ]]
+          [[ "$SOURCE_PRIVACY_REVIEWED" == true && "$NO_COST_CONFIRMED" == true ]]
+          [[ $(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility) == public ]]
+          run_id=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/bigo-ci.yml/runs" \
+            -f head_sha="$GITHUB_SHA" -f branch=main -f event=push -f status=success \
+            --jq '[.workflow_runs[] | select(.conclusion == "success") | .id][0] // empty')
+          [[ "$run_id" =~ ^[0-9]+$ ]]
+          # Workflow success alone can include skipped jobs. Require every
+          # named test job to have succeeded on this exact revision.
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs | map({name, conclusion})')
+          jq -e 'all(["source-review", "test", "signer", "test-windows"][]; . as $name | $jobs | any(.name == $name and .conclusion == "success"))' --argjson jobs "$jobs" -n >/dev/null
+          echo "Verified CI run $run_id for $GITHUB_SHA."
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build reviewed images on the hosted runner
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          labels=(--label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+                  --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+                  --label "org.opencontainers.image.version=$RELEASE_VERSION")
+          docker build "${labels[@]}" -t "$image:$RELEASE_VERSION" .
+          docker build "${labels[@]}" -f Dockerfile.egress -t "$image-egress:$RELEASE_VERSION" .
+          docker build "${labels[@]}" -f Dockerfile.ingress -t "$image-ingress:$RELEASE_VERSION" .
+          docker build "${labels[@]}" -t "$image-signer:$RELEASE_VERSION" signer
+
+      - name: Verify signer image without bootstrap or network access
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-signer:$RELEASE_VERSION"
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --entrypoint /usr/local/bin/ttl-live-api "$image" --help
+
+      - name: Authenticate to GHCR using the workflow token
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Refuse existing tags and publish versioned images
+        run: bash scripts/publish_ci_images.sh

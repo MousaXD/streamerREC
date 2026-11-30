@@ -1,5 +1,6 @@
 import functools
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -14,6 +15,28 @@ from bigo import BigoError, BigoLoginRequired, BigoVerificationError, decrypt_we
 
 
 class BigoMainIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def test_publication_flushes_with_windows_write_access(self):
+        # Windows FlushFileBuffers requires a write-capable file handle. Model
+        # that requirement on Linux as well, without weakening ownership or
+        # no-overwrite checks and without modifying the source bytes.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'staged.mp4'
+            target = Path(tmp) / 'published.mp4'
+            source.write_bytes(b'fixture media')
+            identity = main._capture_file_info(source)[0]
+            real_fsync = os.fsync
+
+            def windows_fsync(fd):
+                self.assertEqual([os.fstat(fd).st_dev, os.fstat(fd).st_ino], identity)
+                os.write(fd, b'')  # EBADF for a read-only descriptor on Linux
+                real_fsync(fd)
+
+            with patch.object(main, 'IS_WINDOWS', True), patch.object(os, 'fsync', side_effect=windows_fsync) as sync:
+                main._publish_capture(source, identity, target)
+                sync.assert_called_once()
+                self.assertTrue(source.samefile(target))
+                self.assertEqual(target.read_bytes(), b'fixture media')
+
     async def test_monitor_hands_off_fresh_resolution_without_persisting_source(self):
         url = 'https://www.bigo.tv/fixture'
         ch = {'id': 'channel', 'url': url, 'platform': 'Bigo', 'is_live': False, 'monitoring': True}
