@@ -1,3 +1,48 @@
+# StreamerREC development handoff — cycle 3
+
+**Date:** 2026-11-30 (Asia/Dubai). **Status:** integrated, cross-reviewed, tested, candidate built and full isolated lifecycle smoke passed. Production deployment intentionally gated. Cycles 2 and 1 are preserved below.
+
+## Current checkpoint
+
+- Integration branch `integration/cycle-3`, baseline `388afd0`, candidate source `0df329c926773e63fc1a3655fde725a0eb2b4109`. Local `main` and cached `origin/main` remain `d18984c804a6b769f9f04f9abaed6c6aadba464d`; no push or production restart. Running recorder remains original rollback image `sha256:5cc3855a9224b8b8836fa96860f592288bb309d3b0e18c00472c494c6aee259e`.
+- Final health: 11 channels, 212 recording entries, 2 active recordings, 75 primary backup receipts; SQLite integrity ok, zero journal jobs. Recorder, ingress, egress, signer healthy. Backup ping and transcription status ok/idle; transcription configured. Receipt presence is not proof of current remote integrity. Host filesystem 460 GB total, 415 GB used, 23 GB available, 95% utilized. No pruning or production data deletion. Project footprint is not the principal host disk consumer.
+- Private online snapshot `.deployment-snapshots/online-20261130T181233Z-zcu8ZH/state.sqlite3`: mode 0600, enclosing private directory, 688128 bytes, 11 channels, 208 recording entries, one active at snapshot, 75 receipts, zero jobs. SQLite online backup from read-only source, copied by private redirected stream, verified via `python3 scripts/snapshot_database.py <private-snapshot> --check` after final validator changes. Snapshot ignored by Git and Docker. Contains sensitive state: never print, upload, commit or expose it. It is an earlier checkpoint, not current production state; create a fresh verified private snapshot immediately before any safe deployment. Never overwrite newer production state with it.
+
+## Workstreams and integration
+
+Four independent workers resumed with separate `agent/{backend,frontend,security,qa}-cycle-3` branches and `.agent-worktrees/{backend,frontend,security,qa}-cycle-3` worktrees. Existing worktrees retained. Lead coordinated scope transfers, reviewed findings and integrated fixes.
+
+| Role | Scope | Original commits | Integrated commits |
+| --- | --- | --- | --- |
+| Backend | Private capture workspace, unique stems, exclusive no-overwrite publication, private remux, measured metadata and refusal API; verified startup ownership and marker retirement | `0cf0c3d`, `a2e0630` | `265723d`, `a71fcbb` |
+| Frontend | Measured technical metadata, legacy/partial/unknown states, explicit sampling-refusal UI, historical peaks preserved | `4e49cb8` | `6011588` |
+| Security | Audit pinned Rust signer protocol, capacity, proxy and refusal limits; docs | `019f782` | `0df329c` |
+| QA | 13 offline metadata fixtures, real generated video/audio probes, strict bounds, timeout/cancellation, recovery representation and changed identity | `4675b9b` | `4e72267` |
+| Lead | Exclusive BIGO confirmation marker, bounded local-only Linux fd-pinned media probe and strict recovered duration consistency | `dc3bd79`, `e4b9fb2`, `b45e9f1`, `ec59d36` | same |
+| Lead | Online private SQLite snapshot utility, complete schema/JSON validation, essential pending-job fields; recovered file size refreshed | `27af850`, `6ac8b3e`, `2e19a64` | same |
+| Lead | Signer transport activity separated from verified room event coverage, correct JSON newline limit | `764a912` | same |
+
+QA reviewed capture ownership, frontend, snapshot and pinned signer protocol. Material findings (startup marker retirement, stale recovered size, incomplete resumable jobs, signed metadata representation and collector semantics) addressed before final validation. Security worker delivered source audit; collector implementation transferred to lead after worker delay. No unreviewed live deployment.
+
+Capture staging never adopts unrelated pre-existing media; cleanup of owned staged media only follows authoritative SQLite commit and current durable JSON mirror. Ambiguous/failed stages and pre-first-poll orphan media remain for inspection, not automatic deletion. Same-UID adversarial filesystem changes are not fully sandboxed; unsupported hardlinks retain the private stage. Backfill is bounded and uses measured metadata, not guessed values. Frontend pagination remains client-side.
+
+## Final validation and image
+
+- Final isolated Python discovery: 269 tests in 11.499s, OK, 9 host-worker skips (260 passes). Separate disposable host Rclone-worker run: 9/9 in 8.166s. Combined 269 unique passing tests, no remaining skips or failures across the two runs. Backend targeted runs 65 and 28 passes; BIGO 14; collector 15; QA metadata 13; snapshot 6 (included in final discovery). Three synthetic browser suites (library, viewer, backup) passed; inline JS syntax and CRLF-aware Git diff checks passed. Authenticated browser smoke passed cycle 2, not rerun cycle 3.
+- Candidate `streamerrec-streamrec:candidate-0df329c`, image ID `sha256:40ae6621cfc1a19e508549d25be1e15c7ac5c96b8760c49dacd0c4c22e8d6fed`, revision label matches full candidate commit. Reported size 1,031,986,698 bytes. Offline source-layer build from retained `streamerrec-streamrec:rollback-d18984c`, no pull or network, no dependency rebuild. All 18 committed runtime-file SHA256 values matched. Prior cycle candidate preserved; no retag of production image. Not a canonical fresh dependency build.
+- Candidate Uvicorn startup with lifespan on, hardened mode, read-only filesystem, disposable tmpfs, no network and deliberately unreachable fixture proxy: HTTP 200, zero channels/recordings/active, clean shutdown and SQLite integrity ok. Initial fixture omitted required egress proxy and correctly failed closed; corrected fixture, no security changes. No production mounts or real outbound requests in smoke. This verifies isolated lifecycle, not live candidate capture or migration of actual production state.
+- Signer audit: exact pinned source `e7866d477bc169b63354e20fd22a6db24e64bb22` inspected in ignored isolated worker checkout, not live asset directory. `docs/signer-architecture.md` documents protocol and unresolved constraints. Empty filtered batches establish transport only, not verified room identity; gift filtering accepts completed positive streaks with positive group IDs; real standalone/ungrouped gift coverage unresolved. Production supports one relay; automatic restart disabled; actual HTTP proxy routing requires verification before changes. At read-only intermediate checkpoint two engagement-bearing recordings and 169 windows, zero positive gift windows. No claim of real gift verification, no Rust build/test or runtime binary change. No actual cloud restore, production performance benchmark or live capture on candidate.
+
+## Remaining gates and priorities
+
+1. **Deployment P0:** two active recordings at final check; do not interrupt them or disable monitoring. Recheck all active/in-flight work, backup/transcription activity and disk space, create a fresh verified private online snapshot, preserve original rollback image, confirm exact candidate and service configuration before a genuinely safe deployment. Do not assume a momentary zero count makes a restart race-free. Verify health, data/receipt continuity and live behavior after deployment before synchronizing remote main. No push this cycle. Disk remains 95%; investigate broader storage safely, never prune/delete to manufacture space.
+2. **Signer P1:** verify actual isolation/proxy behavior and live gift semantics with legitimately received events; design safe multi-broadcast and durable refusal/reboot handling before enabling anything. No identity rotation, refused-request retry loops, external credentials or weakened isolation.
+3. **Capture P1:** pre-first-poll durable capture journal/orphan recovery, bounded retry and cleanup diagnostics; preserve unowned/ambiguous media. Verify real engine captures and safe upgrades on authorized fixtures before rollout.
+4. **Library/operations P2:** server-side pagination and scalable analytics, resource/latency benchmarks, scheduling/transcription, authorized disposable cloud restoration, stale rollback-export diagnostics. Do not claim all roadmap items complete.
+5. Continue only from verified live and Git state with four independent workstreams and cross-review. No background work is claimed after the chat turn ends.
+
+---
+
 # StreamerREC development handoff — cycle 2
 
 **Date:** 2026-11-30 (Asia/Dubai). **Status:** integrated, tested, source-layer candidate built and smoke-checked; deployment remains gated by an active recording and high disk utilization. Cycle 1 history is preserved below.
