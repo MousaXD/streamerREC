@@ -114,6 +114,18 @@ class StorageReviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(result['worker'])
                 self.assertEqual(result['scope']['backup_staging'],'unavailable')
 
+    async def test_transcription_status_requires_safe_worker_protocol(self):
+        for capabilities in ({}, {'worker_status_protocol':True}, {'worker_status_protocol':'1'}, None):
+            with self.subTest(capabilities=capabilities), patch.object(main,'call_backup',AsyncMock(return_value=capabilities)) as call:
+                with self.assertRaises(main.HTTPException) as error:
+                    await main.transcription_status()
+                self.assertEqual(error.exception.status_code,503)
+                call.assert_awaited_once_with('ping',timeout=2)
+        status={'configured':True,'busy':False}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'worker_status_protocol':1},status])) as call:
+            self.assertEqual(await main.transcription_status(),status)
+            self.assertEqual([c.args for c in call.await_args_list],[('ping',),('transcription_status',)])
+
     async def test_auth_policy_and_no_write_method(self):
         path='/api/operations/storage-review'
         self.assertFalse(main._is_auth_exempt('GET',path))

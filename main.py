@@ -4703,9 +4703,13 @@ def _store_transcript(rec,cues,source):
 @app.get("/api/transcription/status")
 async def transcription_status():
     try:
+        capabilities = await call_backup("ping", timeout=2)
+        protocol = capabilities.get("worker_status_protocol") if isinstance(capabilities, dict) else None
+        if type(protocol) is not int or protocol != 1:
+            raise HTTPException(503, "Safe transcription status unavailable; compatible backup worker required")
         return await call_backup("transcription_status",timeout=3)
     except RuntimeError:
-        return {"configured":False,"busy":False}
+        raise HTTPException(503, "Transcription status unavailable") from None
 
 
 @app.get("/api/recordings/{rec_id}/transcript")
