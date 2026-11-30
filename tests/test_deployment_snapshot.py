@@ -17,7 +17,7 @@ class SnapshotTests(unittest.TestCase):
         self.source = self.root / 'state.sqlite3'
         self.target = self.root / 'snapshot.sqlite3'
         with sqlite3.connect(self.source) as db:
-            db.executescript('CREATE TABLE entities(kind TEXT,id TEXT,payload TEXT); CREATE TABLE jobs(id TEXT,payload TEXT); CREATE TABLE revisions(id INTEGER,saved REAL);')
+            db.executescript('CREATE TABLE entities(kind TEXT,id TEXT,payload TEXT); CREATE TABLE jobs(id TEXT,updated REAL,payload TEXT); CREATE TABLE revisions(id INTEGER,saved REAL);')
             db.execute('INSERT INTO revisions VALUES(1,1)')
             db.execute('INSERT INTO entities VALUES(?,?,?)', ('channels','c','{}'))
             db.execute('INSERT INTO entities VALUES(?,?,?)', ('recordings','a',json.dumps({'status':'completed','backup':{'md5':'fixture'}})))
@@ -50,10 +50,23 @@ class SnapshotTests(unittest.TestCase):
     def test_invalid_schema_is_not_published(self):
         with sqlite3.connect(self.source) as db:
             db.execute('DROP TABLE jobs')
-        with self.assertRaises(sqlite3.Error):
+        with self.assertRaises((sqlite3.Error, ValueError)):
             snapshot_database(self.source, self.target)
         self.assertFalse(self.target.exists())
         self.assertFalse(list(self.root.glob('.snapshot-*')))
+
+    def test_invalid_entity_or_job_payload_is_not_published(self):
+        with sqlite3.connect(self.source) as db:
+            db.execute('INSERT INTO entities VALUES(?,?,?)', ('settings','x','not-json'))
+        with self.assertRaises(ValueError):
+            snapshot_database(self.source, self.target)
+        self.assertFalse(self.target.exists())
+        with sqlite3.connect(self.source) as db:
+            db.execute("DELETE FROM entities WHERE kind='settings'")
+            db.execute('INSERT INTO jobs VALUES(?,?,?)', ('bad',1,'[]'))
+        with self.assertRaises(ValueError):
+            snapshot_database(self.source, self.target)
+        self.assertFalse(self.target.exists())
 
     def test_symlink_source_and_destination_are_rejected(self):
         if os.name == 'nt':

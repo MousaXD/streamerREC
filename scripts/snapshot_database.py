@@ -32,18 +32,30 @@ def _read_only(path: Path):
 def _summary(db: sqlite3.Connection) -> dict:
     if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
         raise ValueError('SQLite integrity check failed')
+    for table, required in (('entities', {'kind', 'id', 'payload'}),
+                            ('jobs', {'id', 'updated', 'payload'}),
+                            ('revisions', {'id', 'saved'})):
+        columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+        if not required <= columns:
+            raise ValueError('Unexpected SQLite state schema')
     # Verify the expected schema and count receipts without emitting any
     # record payload, creator identity, setting, cookie or password hash.
-    channels = db.execute("SELECT COUNT(*) FROM entities WHERE kind='channels'").fetchone()[0]
-    total = active = receipts = 0
-    for (payload,) in db.execute("SELECT payload FROM entities WHERE kind='recordings'"):
+    channels = total = active = receipts = 0
+    for kind, payload in db.execute('SELECT kind,payload FROM entities'):
         record = json.loads(payload)
-        if not isinstance(record, dict):
+        if kind in ('channels', 'recordings') and not isinstance(record, dict):
             raise ValueError('Invalid record in snapshot')
-        total += 1
-        active += record.get('status') in ('starting', 'recording')
-        receipts += bool(record.get('backup'))
-    jobs = db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0]
+        if kind == 'channels':
+            channels += 1
+        elif kind == 'recordings':
+            total += 1
+            active += record.get('status') in ('starting', 'recording')
+            receipts += bool(record.get('backup'))
+    jobs = 0
+    for (payload,) in db.execute('SELECT payload FROM jobs'):
+        if not isinstance(json.loads(payload), dict):
+            raise ValueError('Invalid job in snapshot')
+        jobs += 1
     revision = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
     if revision is None:
         raise ValueError('No committed state revision')
