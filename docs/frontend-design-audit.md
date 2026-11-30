@@ -167,6 +167,42 @@ cascade must be checked. This finding and the baseline priorities were
 reported to the lead. Contrast values do not establish focus-state,
 hover-state, disabled-state, composited surface or rendered conformance.
 
+### Follow-up source snapshot
+
+The subsequent frontend source blob
+`6274e504ff1ca7f29b353843e227867dac50687e` resolves the dark accent
+finding. It uses #f06a84 for the foreground accent, a 10% tint of
+#e64969 for accent surfaces, and #c52d50 for the solid action fill.
+Recalculated contrast:
+
+| Foreground / background | Ratio |
+| --- | ---: |
+| Dark accent / card | 5.76 |
+| Dark accent / tinted card | 5.22 |
+| Dark accent / panel | 5.89 |
+| Dark accent / tinted panel | 5.33 |
+| Dark accent / panel2 | 5.37 |
+| Dark accent / tinted panel2 | 4.85 |
+| White / dark primary | 5.43 |
+
+The reviewed cascade now applies the primary fill to solid action and
+stop buttons, broadens focus-visible outlines to inputs, selects,
+summary and links, and adds reduced-motion handling. It removes the
+continuous recording pulse. The responsive desktop sidebar and mobile
+navigation preserve existing view controls; card spacing, typography
+and analytics grouping are substantially improved in source. Desktop
+icon actions are 36px and mobile 40px, while the monitoring switch
+remains 38×22px. Mobile account metric text can still be 10px. These
+remain usability targets for rendered verification. The add/channel/
+account dialog semantics, focus management and some form-label
+associations remain baseline limitations in this snapshot.
+
+No added external URL, font/import, script/link, fetch or dynamic src
+assignment was found in the changed lines of this snapshot. No
+production or provider requests were performed. The snapshot remained
+uncommitted at inspection, so record its exact blob rather than
+claiming it is the final integrated release.
+
 ### Validation limits
 
 Source review, deterministic color arithmetic and Git diff checks only.
