@@ -614,6 +614,17 @@ def _kill_proc(pid: int, force: bool = False) -> None:
 # ── State persistence ─────────────────────────────────────────────────────────
 
 _state_load_failed = False
+_maintenance_state = {"enabled": False, "generation": 0}
+_MAINTENANCE_KEY = "_maintenance_drain"
+
+
+def _maintenance_enabled():
+    return _maintenance_state["enabled"]
+
+
+def _require_new_work_allowed():
+    if _maintenance_enabled():
+        raise HTTPException(409, "Maintenance drain is enabled; new work is paused")
 _state_export_current = False
 
 
@@ -662,7 +673,10 @@ def _save_state_sync(*, durable=False):
         if rec.get("status") in ("completed", "error", "archived", "recording", "starting"):
             saved_recordings[rid] = {k: v for k, v in rec.items() if k not in ("pid", "_viewer_probe_at")}
     try:
-        data = {"channels": saved_channels, "settings": dict(settings), "recordings": saved_recordings}
+        saved_settings = dict(settings)
+        if _maintenance_state["generation"]:
+            saved_settings[_MAINTENANCE_KEY] = dict(_maintenance_state)
+        data = {"channels": saved_channels, "settings": saved_settings, "recordings": saved_recordings}
         state_store.save(STATE_FILE, data)
     except Exception as e:
         logger.warning("Failed to commit SQLite state: %s", e)
@@ -688,9 +702,15 @@ def _save_state():
 
 
 def _load_state():
-    global settings, _state_load_failed
+    global settings, _state_load_failed, _maintenance_state
     try:
         data = state_store.load(STATE_FILE)
+        maintenance = (data or {}).get("settings", {}).get(_MAINTENANCE_KEY, {"enabled": False, "generation": 0})
+        if (not isinstance(maintenance, dict) or set(maintenance) != {"enabled", "generation"}
+                or type(maintenance["enabled"]) is not bool or type(maintenance["generation"]) is not int
+                or not 0 <= maintenance["generation"] < 2**53 or (maintenance["enabled"] and not maintenance["generation"])):
+            raise ValueError("Invalid maintenance drain state")
+        _maintenance_state = dict(maintenance)
         if data is None:
             return
         for cid, ch in data.get("channels", {}).items():
@@ -1385,12 +1405,15 @@ _finalizing_ids = set()
 _clip_busy = set()
 _transcription_busy = set()
 _transcription_task = None
+_metadata_backfill_busy = set()
 
 
 async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoResolution | None = None) -> Optional[str]:
     # Per-channel lock prevents double-recording from concurrent calls
     lock = _get_recording_lock(ch_id)
     async with lock:
+        if _maintenance_enabled():
+            return None
         ch = channels.get(ch_id)
         if not ch:
             return None
@@ -1645,6 +1668,17 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *, 
 async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution: _BigoResolution | None = None):
     rec = recordings[rec_id]
     ch  = channels.get(rec["channel_id"], {})
+    def defer_start():
+        if not _maintenance_enabled():
+            return False
+        rec.update(status="error", ended_at=time.time(), error="Recording start deferred by maintenance drain")
+        if ch.get("recording_id") == rec_id:
+            ch["recording_id"] = None
+        _save_state()
+        return True
+
+    if defer_start():
+        return
     quality      = rec.get("quality") or settings["default_quality"]
     fmt          = rec.get("format")  or settings["default_format"]
     url          = rec["url"]
@@ -1752,6 +1786,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             rec["stream_title"] = bigo_info["stream_title"]
             ch["stream_title"] = bigo_info["stream_title"]
 
+    # Provider resolution can await. Recheck just before synchronous capture
+    # preparation and spawn; once spawn is invoked, let that attempt finish.
+    if defer_start():
+        return
     username     = ch.get("display_name") or ch.get("username") or rec_id
     safe_plat    = re.sub(r'[^\w\-]', '_', platform_raw)
     safe_user    = re.sub(r'[^\w\-]', '_', username)
@@ -2311,6 +2349,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         )
         should_retry = (
             not rec.get("stopping")
+            and not _maintenance_enabled()
             and not natural_end
             and rec.get("status") == "error"
             and rec.get("live_check_status") != "unknown"
@@ -2410,6 +2449,8 @@ async def _send_webhook(event: str, payload: dict):
 
 
 def _prune_channel_recordings(ch_id: str):
+    if _maintenance_enabled():
+        return
     """Enforce max_streams per channel: keep the N newest recordings (never deleting favorites)."""
     ch = channels.get(ch_id)
     if not ch:
@@ -2444,6 +2485,8 @@ def _prune_channel_recordings(ch_id: str):
 
 async def _run_retention_cleanup():
     """Delete recordings older than retention_days (shielding favorites)."""
+    if _maintenance_enabled():
+        return
     days = int(settings.get("retention_days", 0))
     if days <= 0:
         return
@@ -2468,6 +2511,8 @@ async def _check_one_channel(ch_id: str) -> None:
 
     Runs per-channel error handling so one bad URL can't take down the tick.
     """
+    if _maintenance_enabled():
+        return
     ch = channels.get(ch_id)
     if not ch:
         return
@@ -2539,6 +2584,8 @@ async def monitor_loop():
     while True:
         interval = max(5, int(settings.get("monitor_interval", 60)))
         await asyncio.sleep(interval)
+        if _maintenance_enabled():
+            continue
         auto_record = settings.get("record_on_add", False)
         ids = [cid for cid, c in channels.items() if c.get("monitoring", True) or auto_record]
         if not ids:
@@ -2651,6 +2698,8 @@ def _stop_rec(rec: dict, force: bool = False):
 
 @app.post("/api/channels")
 async def add_channel(req: AddChannelRequest):
+    if req.record_now:
+        _require_new_work_allowed()
     if req.platform or req.handle:
         if req.url:
             raise HTTPException(400, "Use a platform username or a URL, not both")
@@ -2823,6 +2872,7 @@ async def update_channel(ch_id: str, req: UpdateChannelRequest):
 
 @app.post("/api/channels/{ch_id}/record")
 async def record_channel(ch_id: str):
+    _require_new_work_allowed()
     ch = channels.get(ch_id)
     if not ch:
         raise HTTPException(404, "Channel not found")
@@ -2833,6 +2883,7 @@ async def record_channel(ch_id: str):
         raise HTTPException(507, "Free disk space below recording reserve")
     rec_id = await _start_recording_for_channel(ch_id)
     if not rec_id:
+        _require_new_work_allowed()
         raise HTTPException(409, "Already recording or finalizing")
     return {"rec_id": rec_id}
 
@@ -2945,6 +2996,8 @@ async def reorder_channels(req: ReorderRequest):
 
 @app.post("/api/channels/bulk")
 async def bulk_action(req: BulkActionRequest):
+    if req.action == "record":
+        _require_new_work_allowed()
     results = []
     for ch_id in req.ids:
         try:
@@ -3026,14 +3079,23 @@ async def _library_duration_worker():
     # recording on every dashboard request. Avoid files still being finalized.
     while True:
         await asyncio.sleep(5)
+        if _maintenance_enabled():
+            continue
         busy = {c.get("recording_id") for c in channels.values()}
         pending = [r for r in recordings.values() if r.get("status") in FINISHED
                    and r.get("id") not in busy and r.get("id") not in _backup_busy
                    and not _recording_finalizing(r.get("id"), r)
                    and not r.get("media_metadata_checked") and not r.get("media_metadata") and _library_media_path(r)]
         for rec in pending[:8]:
+            if _maintenance_enabled():
+                break
             if recordings.get(rec.get("id")) is rec:
-                await _measure_recording_duration(rec)
+                rid = rec.get("id")
+                _metadata_backfill_busy.add(rid)
+                try:
+                    await _measure_recording_duration(rec)
+                finally:
+                    _metadata_backfill_busy.discard(rid)
 
 
 def _library_has_media_or_backup(rec: dict) -> bool:
@@ -3639,6 +3701,7 @@ async def _run_backup(job):
 
 def _launch_backup(job):
     global _backup_task, _backup_job
+    _require_new_work_allowed()
     _backup_job = job
     job.update(state="running", finished_at=None, error=None)
     try:
@@ -3651,6 +3714,7 @@ def _launch_backup(job):
 
 
 def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=False):
+    _require_new_work_allowed()
     if _backup_task and not _backup_task.done():
         raise HTTPException(409, "Backup job already running")
     destination = settings.get("backup_destination", "")
@@ -3782,6 +3846,8 @@ async def backup_cleanup_plan():
 
 
 def _automatic_backup_ready():
+    if _maintenance_enabled():
+        return False
     # The displayed job is only one of potentially several unfinished jobs.
     # Do not bypass a pending review by completing/cancelling a newer job.
     pending_states = ("running", "pausing", "cancelling", "paused", "interrupted")
@@ -4692,6 +4758,7 @@ async def _run_transcription(rec_id,rec,language):
 @app.post("/api/recordings/{rec_id}/transcribe")
 async def start_transcription(rec_id: str, req: TranscriptionRequest):
     global _transcription_task
+    _require_new_work_allowed()
     rec=_transcript_record(rec_id)
     if not re.fullmatch(r"auto|[a-z]{2,3}",req.language):
         raise HTTPException(400,"Invalid language code")
@@ -4703,6 +4770,7 @@ async def start_transcription(rec_id: str, req: TranscriptionRequest):
     if not _library_media_path(rec) or duration is None or duration>4*3600 or not _space_available(256*1024*1024):
         raise HTTPException(409,"Local media up to four hours and sufficient free space are required")
     status=await transcription_status()
+    _require_new_work_allowed()
     if not status.get("configured") or status.get("busy"):
         raise HTTPException(409,"Local speech engine is not configured or is busy")
     if (_transcription_task and not _transcription_task.done()) or rec_id in _backup_busy or _recording_finalizing(rec_id,rec) or recordings.get(rec_id) is not rec:
@@ -4731,6 +4799,7 @@ async def recording_highlights(rec_id: str, length: int = 60):
 
 @app.post("/api/recordings/{rec_id}/cut")
 async def cut_recording(rec_id: str, req: CutRecordingRequest):
+    _require_new_work_allowed()
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
@@ -5149,6 +5218,63 @@ async def operations_status():
             1 for rec in recordings.values() if rec.get("capture_recovery_review")
         ),
     }
+
+
+class MaintenanceDrainRequest(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    enabled: bool
+    confirm: bool
+    expected_generation: int = Field(ge=0, lt=2**53 - 1)
+
+
+def _maintenance_status():
+    active = {rid for rid, rec in recordings.items() if rec.get("status") in ("starting", "recording")}
+    starting = {rid for rid in active if recordings[rid].get("status") == "starting" or not recordings[rid].get("pid")}
+    finalizing = set(_finalizing_ids) | {rid for rid, rec in recordings.items() if rec.get("capture_journal") and rid not in active}
+    backup_running = bool(_backup_busy or _backup_progress.get("running") or (_backup_task and not _backup_task.done()))
+    transcription_running = bool(_transcription_busy or (_transcription_task and not _transcription_task.done()))
+    clips_running = len(_clip_busy)
+    metadata_running = len(_metadata_backfill_busy)
+    return {**_maintenance_state,
+            "active_recordings": len(active), "in_flight_starts": len(starting),
+            "finalizing_recordings": len(finalizing), "backup_running": backup_running,
+            "transcription_running": transcription_running, "clips_running": clips_running,
+            "metadata_running": metadata_running,
+            "ready": bool(_maintenance_enabled() and not _state_load_failed and not active and not finalizing
+                          and not backup_running and not transcription_running and not clips_running and not metadata_running)}
+
+
+def _require_maintenance_auth(request):
+    # This operational control requires an actual authenticated account,
+    # even in legacy non-hardened guest mode.
+    if not _load_account():
+        raise HTTPException(401, "Authentication required")
+    require_auth(request)
+
+
+@app.get("/api/operations/maintenance")
+async def maintenance_status(request: Request):
+    _require_maintenance_auth(request)
+    return _maintenance_status()
+
+
+@app.post("/api/operations/maintenance")
+async def maintenance_control(req: MaintenanceDrainRequest, request: Request):
+    _require_maintenance_auth(request)
+    if not req.confirm:
+        raise HTTPException(400, "Explicit maintenance drain confirmation required")
+    if req.expected_generation != _maintenance_state["generation"]:
+        raise HTTPException(409, "Maintenance state changed; refresh and confirm again")
+    if req.enabled == _maintenance_enabled():
+        return _maintenance_status()
+    previous = dict(_maintenance_state)
+    _maintenance_state.update(enabled=req.enabled, generation=previous["generation"] + 1)
+    # No await between changing admission and the commit; a concurrent
+    # request cannot observe an uncommitted gate in this event loop.
+    if not _save_state_sync(durable=True):
+        _maintenance_state.update(previous)
+        raise HTTPException(507, "Could not persist maintenance drain")
+    return _maintenance_status()
 
 
 _CAPTURE_REVIEW_MAX_ROWS = 100
