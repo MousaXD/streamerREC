@@ -165,6 +165,7 @@ jobs:
             --entrypoint sh streamrec-signer:ci -ec 'test "$(id -u)" = 999; test "$(id -g)" = 999; command -v curl; command -v sha256sum; test -x /usr/local/bin/ttl-live-api'
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --entrypoint /usr/local/bin/ttl-live-api streamrec-signer:ci --help
+          bash scripts/check_signer_runtime.sh "$(docker image inspect --format '{{.Id}}' streamrec-signer:ci)"
 
   test-windows:
     needs: source-review
