@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -46,10 +48,16 @@ jobs:
         run: docker build -t streamerrec-bigo-audit .
 
       - name: Offline full regression suite
-        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="${{ github.workspace }}",target=/src,readonly --tmpfs /tmp:rw,mode=1777,size=128m -w /src -e RECORDINGS_DIR=/tmp/fixture -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python streamerrec-bigo-audit -m unittest discover -s tests -p "test_*.py" -v
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d)
+          trap 'rm -rf -- "$fixture"' EXIT
+          chmod 755 "$fixture"
+          git archive HEAD | tar -x -C "$fixture"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="$fixture",target=/src,readonly --tmpfs /tmp:rw,exec,mode=1777,size=128m -w /src -e RECORDINGS_DIR=/tmp/fixture -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python streamerrec-bigo-audit -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Offline viewer and media integration smoke
-        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="${{ github.workspace }}/tests",target=/app/tests,readonly --tmpfs /tmp:rw,mode=1777,size=128m --entrypoint python streamerrec-bigo-audit tests/smoke_live_features.py
+        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="${{ github.workspace }}/tests",target=/app/tests,readonly --tmpfs /tmp:rw,exec,mode=1777,size=128m -e RECORDINGS_DIR=/tmp/fixture --entrypoint python streamerrec-bigo-audit tests/smoke_live_features.py
 
       - name: Hardened offline lifecycle smoke
         run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="${{ github.workspace }}/scripts",target=/validation,readonly --tmpfs /tmp:rw,mode=1777,size=64m -e STREAMREC_HARDENED=1 -e STREAMREC_EGRESS_PROXY=http://127.0.0.1:9 -e RECORDINGS_DIR=/tmp/fixture --entrypoint python streamerrec-bigo-audit /validation/smoke_candidate.py
@@ -70,6 +78,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
