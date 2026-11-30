@@ -1,11 +1,27 @@
 import unittest
 from pathlib import Path
 
-from scripts.deployment_preflight import blockers, recorder_isolation
+from scripts.deployment_preflight import blockers, recorder_isolation, assess_worker, expected_worker_fingerprint, WORKER_SOURCES
 from scripts.build_candidate import MIN_FREE_BYTES
 
 
 class DeploymentPreflightTests(unittest.TestCase):
+    def test_worker_identity_and_all_activity_fail_closed(self):
+        digest='a'*64
+        status={'protocol_version':1,'source_fingerprint':digest,'busy':{'transfer':False,'transcription':False,'playback':False}}
+        self.assertEqual(assess_worker(status,digest),('matches_candidate',True))
+        self.assertEqual(assess_worker(status,'b'*64),('different_source',True))
+        self.assertEqual(assess_worker({**status,'busy':{**status['busy'],'playback':True}},digest),('matches_candidate',False))
+        for value in ({},{**status,'protocol_version':True},{**status,'source_fingerprint':None},{**status,'busy':{'transfer':False,'transcription':False}}):
+            self.assertEqual(assess_worker(value,digest),('unavailable',None))
+
+    def test_worker_fingerprint_matches_fixed_source_contract(self):
+        import hashlib
+        from unittest.mock import patch
+        payloads={name:name.encode()*2 for name in WORKER_SOURCES}
+        expected=hashlib.sha256(b''.join(n.encode()+b'\0'+len(payloads[n]).to_bytes(8,'big')+payloads[n] for n in WORKER_SOURCES)).hexdigest()
+        with patch('scripts.deployment_preflight.images.source',side_effect=lambda rev,name:payloads[name]):
+            self.assertEqual(expected_worker_fingerprint('fixture'),expected)
     def test_missing_and_active_state_fail_closed(self):
         kwargs=dict(isolated=True,rollback_matches=True,candidate_verified=True,disk_free=MIN_FREE_BYTES,
                     backup_idle=True,transcription_idle=True)
