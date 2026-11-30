@@ -49,7 +49,7 @@ from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
     viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status,
     add_like_sample, like_analytics)
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -2659,6 +2659,38 @@ class CutRecordingRequest(BaseModel):
     end_time:         float  # in seconds
     title:            Optional[str] = None
 
+_SETTINGS_CAS_BOOLS = frozenset({"pi_mode", "record_on_add", "auto_convert_mp4", "delete_original",
+                                "auto_retry", "auto_stop_stalled", "engagement_input", "euler_enabled",
+                                "signer_enabled"})
+_SETTINGS_CAS_RANGES = {"monitor_interval": (10, 3600), "retention_days": (0, 3650),
+                        "minimum_free_gib": (0, 1024), "max_duration": (0, 1440),
+                        "max_retries": (1, 50), "retry_delay": (5, 300)}
+_SETTINGS_CAS_ENUMS = {"default_quality": ("best", "1080p", "720p", "480p", "worst"),
+                       "default_format": ("mp4", "mkv", "ts")}
+
+
+def _valid_settings_cas_value(key, value):
+    if key in _SETTINGS_CAS_BOOLS:
+        return type(value) is bool
+    if key in _SETTINGS_CAS_RANGES:
+        low, high = _SETTINGS_CAS_RANGES[key]
+        return type(value) is int and low <= value <= high
+    if key in _SETTINGS_CAS_ENUMS:
+        return type(value) is str and value in _SETTINGS_CAS_ENUMS[key]
+    if key == "cookies_file":
+        return type(value) is str and len(value) <= 255
+    return False
+
+
+def _settings_cas_matches(saved, expected):
+    # JSON has one number type. Legacy import may have stored retry_delay
+    # as 15.0, which a browser serializes back as 15. Never equate bools
+    # with integers, and do not coerce strings or other malformed values.
+    if type(expected) is int:
+        return type(saved) in (int, float) and saved == expected
+    return type(saved) is type(expected) and saved == expected
+
+
 class UpdateSettingsRequest(BaseModel):
     pi_mode:          Optional[bool] = None
     monitor_interval: Optional[int]  = None
@@ -2681,6 +2713,24 @@ class UpdateSettingsRequest(BaseModel):
     engagement_input: Optional[bool] = None
     euler_enabled: Optional[bool] = None
     signer_enabled: Optional[bool] = None
+    expected: Optional[dict] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_expected_fields(cls, data):
+        # Preserve legacy parsing when no CAS was requested. Validate the raw
+        # values in CAS mode before Pydantic can coerce bools, numbers or nulls.
+        if not isinstance(data, dict) or "expected" not in data:
+            return data
+        expected = data["expected"]
+        updates = {key: value for key, value in data.items() if key != "expected"}
+        if (not isinstance(expected, dict) or not updates or set(expected) != set(updates)
+                or any(not _valid_settings_cas_value(key, value) for key, value in updates.items())
+                or any(not _valid_settings_cas_value(key, value) for key, value in expected.items())):
+            # A malformed CAS request may contain secret or unsupported fields;
+            # never return their names or submitted values in the error.
+            raise HTTPException(400, "Invalid expected settings fields or values")
+        return data
 
 class ReorderRequest(BaseModel):
     order: list[str]
@@ -4998,13 +5048,34 @@ async def get_settings():
 
 @app.patch("/api/settings")
 async def update_settings(req: UpdateSettingsRequest):
-    _validate_hardened_options(req.model_dump(exclude_none=True))
+    updates = req.model_dump(exclude_none=True, exclude={"expected"})
+    try:
+        _validate_hardened_options(updates)
+    except (OSError, RuntimeError) as exc:
+        if req.expected is None:
+            raise
+        raise HTTPException(400, "Invalid settings values") from exc
     if req.minimum_free_gib is not None and not 0 <= req.minimum_free_gib <= 1024:
         raise HTTPException(400, "Free space reserve must be 0–1024 GiB")
-    for field, val in req.model_dump(exclude_none=True).items():
-        settings[field] = val
-    _save_state()
-    return settings
+    if req.expected is not None and any(
+            key not in settings or not _settings_cas_matches(settings[key], value)
+            for key, value in req.expected.items()):
+        raise HTTPException(409, "Saved settings changed; reload before retrying")
+    if not updates:
+        return dict(settings)
+    # No awaits between comparison, mutation and commit. The state store uses
+    # SQLite FULL synchronous transactions; the compatibility export is only
+    # a best-effort mirror, not a second source of truth.
+    previous = {key: settings[key] for key in updates if key in settings}
+    settings.update(updates)
+    if not _save_state_sync(durable=True):
+        for key in updates:
+            if key in previous:
+                settings[key] = previous[key]
+            else:
+                settings.pop(key, None)
+        raise HTTPException(507, "Could not persist settings changes")
+    return dict(settings)
 
 
 @app.post("/api/settings/test-webhook")
@@ -5282,6 +5353,7 @@ async def version():
         "poll_interval": get_frontend_poll_hint(),
         "hardened": HARDENED,
         "egress_policy": "public-web" if HARDENED else "compatibility",
+        "settings_cas_version": 1,
     }
 
 
