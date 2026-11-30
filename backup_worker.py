@@ -728,7 +728,11 @@ class Handler(socketserver.StreamRequestHandler):
             req=json.loads(data)
             if not isinstance(req,dict): raise ValueError('Invalid backup request')
             if req.get('op')=='ping':
-                result={'busy':self.server.transfer_lock.locked(),'transfer':self.server.worker.progress()}
+                # Legacy ping bypasses execute too. Advertise capability here
+                # so callers never probe unsupported operations on an older
+                # worker whose execute path implicitly reaps staged files.
+                result={'busy':self.server.transfer_lock.locked(),'transfer':self.server.worker.progress(),
+                        'worker_status_protocol':WORKER_PROTOCOL_VERSION}
             elif req.get('op')=='worker_status':
                 result=self.server.worker_status()
             elif req.get('op')=='browse':

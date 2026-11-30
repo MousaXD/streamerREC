@@ -117,7 +117,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(result['source_fingerprint'],expected.hexdigest())
                 self.assertEqual(result['busy'],{'transfer':True,'transcription':True,'playback':True})
                 self.assertEqual(result['staging']['state'],'missing')
-                self.assertEqual(send({'op':'ping'}),{'ok':True,'busy':True,'transfer':None})
+                self.assertEqual(send({'op':'ping'}),{'ok':True,'busy':True,'transfer':None,'worker_status_protocol':1})
             finally:
                 release.set();playback.join(5)
                 server.transfer_lock.release();self.worker.transcription_lock.release()
