@@ -3115,11 +3115,11 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                         copy.get("metadata_md5") != primary.get("metadata_md5") or
                         not (await call_backup("verify", timeout=240, ref=copy))["verified"]):
                     raise RuntimeError("Backup verification failed; local media retained")
+            _check_eviction_policy(rec, eviction_job)
             if recordings.get(rid) is not rec or not _backup_eligible(rec) or _library_media_path(rec) != local or _backup_signature(local) != result["signature"]:
                 raise RuntimeError("Recording changed; local media retained")
             if _backup_metadata(rec) != metadata:
                 raise RuntimeError("Recording metadata changed; sync again before removing the local file")
-            _check_eviction_policy(rec, eviction_job)
             local.unlink()
             rec["local_removed_at"] = time.time()
             _save_state_sync()
@@ -4812,7 +4812,7 @@ async def import_config(req: ImportRequest):
         if k in settings:
             # Backup configuration must pass destination validation and explicit
             # cleanup confirmation, not the generic configuration import path.
-            if k.startswith("backup_"):
+            if k.startswith("backup_") or k == "minimum_free_gib":
                 if v != settings[k]:
                     skipped_settings.append(k)
                 continue

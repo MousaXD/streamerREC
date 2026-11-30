@@ -1216,7 +1216,7 @@ async function updYd(){const b=$('ydBtn');b.disabled=true;b.textContent='Updatin
 
 /* backup */
 async function exportCfg(){try{const d=await api('/api/export');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));a.download='streamrec-backup.json';a.click();toast('Exported')}catch{}}
-async function importCfg(inp){const f=inp.files[0];if(!f)return;try{const d=JSON.parse(await f.text());const result=await api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({channels:d.channels||{},settings:d.settings||{},merge:true})});toast(result?.skipped_settings?.length?'Imported; backup settings preserved. Review them in Backup settings.':'Imported');fetchChannels();loadSettingsUI()}catch(e){toast('Import failed: '+e.message,true)}inp.value=''}
+async function importCfg(inp){const f=inp.files[0];if(!f)return;try{const d=JSON.parse(await f.text());const result=await api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({channels:d.channels||{},settings:d.settings||{},merge:true})});toast(result?.skipped_settings?.length?'Imported; protected backup or disk reserve settings preserved. Review them in Settings.':'Imported');fetchChannels();loadSettingsUI()}catch(e){toast('Import failed: '+e.message,true)}inp.value=''}
 
 /* account */
 async function loadAcc(){

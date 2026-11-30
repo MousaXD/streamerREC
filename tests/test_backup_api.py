@@ -110,12 +110,13 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.media.exists())
 
     async def test_import_cannot_change_backup_authorization(self):
-        main.settings.update(backup_auto_cleanup=False,backup_auto=False)
-        result=await main.import_config(main.ImportRequest(settings={'backup_destination':'other:fixture','backup_auto_cleanup':True,'backup_auto':True}))
-        self.assertEqual(result['skipped_settings'],['backup_auto','backup_auto_cleanup','backup_destination'])
+        main.settings.update(backup_auto_cleanup=False,backup_auto=False,minimum_free_gib=5)
+        result=await main.import_config(main.ImportRequest(settings={'backup_destination':'other:fixture','backup_auto_cleanup':True,'backup_auto':True,'minimum_free_gib':10**10}))
+        self.assertEqual(result['skipped_settings'],['backup_auto','backup_auto_cleanup','backup_destination','minimum_free_gib'])
         self.assertEqual(main.settings['backup_destination'],'gdrive:fixture')
         self.assertFalse(main.settings['backup_auto_cleanup'])
         self.assertFalse(main.settings['backup_auto'])
+        self.assertEqual(main.settings['minimum_free_gib'],5)
 
     async def test_legacy_verified_eviction_requires_fresh_confirmation(self):
         job={'id':'legacy','state':'paused','action':'evict','verified_only':True,'destination':'gdrive:fixture'}
