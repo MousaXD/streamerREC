@@ -1,3 +1,43 @@
+# StreamerREC development handoff — cycle 4
+
+**Date:** 2026-11-30 (Asia/Dubai). **Status:** four-agent implementation integrated and tested; new offline candidate built, verified and passed lifecycle and end-to-end fixture smoke. Deployment still gated. Earlier cycles preserved below.
+
+## Current production checkpoint
+
+- Branch `integration/cycle-4`, baseline `861ccc6`; candidate source `62762089d0e4a578740b02f4953be91f7f361546`. Local main/cached origin/main remain `d18984c`; no production restart, push, or monitoring change. Running recorder still image `sha256:5cc3855a9224b8b8836fa96860f592288bb309d3b0e18c00472c494c6aee259e`.
+- Final read-only check: 12 channels (one more than initial check), 214 recording entries, 2 active recordings, 75 primary backup receipts, SQLite integrity ok, zero journal jobs. Two engagement-bearing recordings, zero positive gift windows. Recorder, ingress, egress and signer healthy. Backup worker and configured transcription idle. Host 460 GB total, 415 GB used, 23 GB available, 95% utilization. No pruning/deletion, actual cloud verification, credential output or production data writes by this cycle. Cycle 3 private snapshot remains an older checkpoint; fresh private snapshot required immediately before any safe deployment.
+
+## Agent results and integration
+
+Four workers resumed in separate `.agent-worktrees/{backend,frontend,security,qa}-cycle-4` and corresponding branches. All owned commits integrated; dependencies cherry-picked in backend branch were not duplicated in integration. Backend had small uncommitted operations endpoint changes just before scope transfer; preserved untouched in its own worktree, equivalent independently tested lead implementation is in integration.
+
+| Scope | Original commits | Integrated commits |
+| --- | --- | --- |
+| Backend: pre-spawn durable capture journal, private namespace/identity recovery, file and directory fsync, paged library endpoint, persisted broker refusal latch | `a105430` | `bb11114` |
+| Frontend: server-backed 48-record pages and legacy fallback, global search/filters/facets/group counts, stale data and backup action safety, capture and operational status | `22b142f` | `50c0138` |
+| Security: strict HTTP response validation and typed local broker refusal before event ingestion, audit notes | `8d5ff32` | `d16e4fb` |
+| QA: pure bounded library query, stable sorts and global facet/group tests | `f5f125c` | `8d0e92c` |
+| Lead: candidate builder, lifecycle smoke and CI tracked-source export/credential isolation, exact layer/config verification, authenticated operations status and observed capture timestamps | `efedc30`, `b9e0e2a`, `d5a4106`, `6276208` | same |
+
+Security/QA cross-review addressed journal ambiguity, unverified legacy paths, publication fsync, refusal latch and CI credentials. Frontend/backend contract reviewed both ways. Lead tests ensure operations status requires auth in hardened mode and returns summary without private journal paths. Pre-spawn journal commits before subprocess starts; ambiguous artifacts are preserved for manual review, never automatically deleted. BIGO crash before persisted exclusive-open marker can still leave unindexed media; same-UID adversarial filesystem writers are not sandboxed. Old orphan-process sweep unchanged. Broker 401/403/429 classified as local refusal/rate limit, not proof of upstream refusal; refusal flag prevents another attempt for the same recording even after toggle. No Rust runtime change, live requests, increased relay capacity or automatic signer restart.
+
+## Verification and measurements
+
+- Final complete isolated regression from committed tracked-source export: 299 discovered, 290 pass, 9 host-worker skips, 10.654s; host worker fixture run 9/9 pass in 7.567s. Combined 299 unique Python tests pass, zero remaining skips across the two runs. Backend 66 targeted tests, signer 19 targeted, QA query 8 new plus 6 legacy, candidate builder 4 and auth 6 included. All three synthetic browser suites pass; inline JS and Git whitespace checks pass.
+- Earlier CI fixture had 11 test failures due to noexec tmpfs (stub executables denied, Streamlink fixture fell back to real CLI but no network). Corrected **test-only** exec tmpfs and source export, subsequent suite passed. One operations test fixture initially lacked required channel created_at; corrected, final tests pass. No production isolation changes. CI workflow edited but not run on GitHub; locally reproduced isolated commands. No checkout token mounted into test containers.
+- QA synthetic query median ms (5 repeats x10, 100 / 1,000 / 10,000 rows; one viewer sample per row, 5 per group, one tag/collection, q=fixture, 48/page): recent 0.495 / 6.024 / 45.296; peak 0.791 / 9.094 / 51.323; broadcast 2.025 / 20.851 / 122.804. Pure in-memory helper, excludes API/FS/serialization, concurrent host load. No production latency/speed claim. New endpoint serializes only page but still scans eligible records and account summary; backup/root account lists still fetched whole. Legacy endpoint compatibility retained.
+- Candidate `streamerrec-streamrec:candidate-6276208`, ID `sha256:d1b4f12e7cb10553cc71d555a5071726600169bc1783f24a2da72f7040c59138`, size 1,032,023,333 bytes, label full source revision. Built with `python3 scripts/build_candidate.py --base-image streamerrec-streamrec:rollback-d18984c --base-revision d18984c --revision <candidate-commit>` from clean current HEAD. Verified base source hashes, unchanged dependency/build recipe, candidate 18 runtime hashes, exact base+1 filesystem layer, inherited image runtime config except revision label. No network/pull or full dependency rebuild. Base tag must not be concurrently retagged; not cryptographic build provenance or bit-for-bit reproducibility; host disk check may differ from Docker data filesystem.
+- Candidate hardened isolated lifecycle smoke HTTP 200, empty fixture, shutdown and SQLite integrity PASS. `tests/smoke_live_features.py` on actual candidate, network-none, read-only image, executable disposable tmpfs: platform templates, one-time pairing, scoped fixture cookie storage/replay denial, real FFmpeg capture with synthetic provider, viewer curve and peak, authenticated MP4 range, recording/viewer/like timelines and session disconnect persisted across restart all PASS. Not a real provider or production test. No production mounts. Earlier rollback/candidates preserved; no latest retag.
+
+## Next deployment and roadmap gates
+
+1. Two active recordings at final check. Do not stop them or disable monitoring without authorization. A momentary zero count is not a race-free deployment guarantee. Before any genuinely safe deployment, recheck active/in-flight work and disk, backup/transcription activity, create fresh verified private SQLite snapshot, confirm rollback and exact candidate/service config; compare post-deployment data/receipts, health, logs and genuine recording behavior before remote sync. No push this cycle.
+2. 95% disk utilization remains; investigate storage without deleting data or pruning images. Do not build Rust or full dependency layers until sufficient headroom is established.
+3. Signer: actual HTTP proxy route and gift semantics remain unverified, one relay, manual reboot recovery. Need isolated Rust tests/contract evidence before changes; no refusal bypass, identity rotation, repeated refusal attempts or topology weakening.
+4. Remaining roadmap: durable child ownership proof before BIGO parent reads marker, explicit manual-review workflow for ambiguous artifacts, bounded retry policy, scalable backup/root lists and deeper profiling, authorized disposable cloud restoration, other scheduling/transcription/analytics features. No background work promised. Resume from actual state with four independent scoped workers.
+
+---
+
 # StreamerREC development handoff — cycle 3
 
 **Date:** 2026-11-30 (Asia/Dubai). **Status:** integrated, cross-reviewed, tested, candidate built and full isolated lifecycle smoke passed. Production deployment intentionally gated. Cycles 2 and 1 are preserved below.
