@@ -61,7 +61,7 @@ raise SystemExit(subprocess.call(['ffmpeg','-hide_banner','-loglevel','error','-
 ''');exe.chmod(0o755)
             ch={'id':'testch','url':URL,'platform':'TikTok','display_name':'Fixture','recording_id':'testrec','capture_engine':'yt-dlp','engine_checked_at':time.time(),'monitoring':False}
             rec={'id':'testrec','channel_id':'testch','url':URL,'platform':'TikTok','quality':'best','format':'mp4','status':'starting','created_at':time.time(),'bytes':0,'log':[],'viewer_samples':[]}
-            with patch.object(main,'channels',{'testch':ch}),patch.object(main,'recordings',{'testrec':rec}),patch.object(main,'RECORDINGS_DIR',recordings_dir),patch.object(main,'HARDENED',True),patch.object(main,'EGRESS_PROXY','http://egress:3128'),patch.dict(main.settings,{'auto_retry':False,'auto_convert_mp4':False,'webhook_url':''}),patch.dict(os.environ,{'PATH':str(bin_dir)+':'+os.environ['PATH']}),patch('main._save_state'),patch('main._probe_tiktok_streamlink',AsyncMock(return_value={'is_live':True,'capture_engine':'streamlink'})) as choose:
+            with patch.object(main,'channels',{'testch':ch}),patch.object(main,'recordings',{'testrec':rec}),patch.object(main,'RECORDINGS_DIR',recordings_dir),patch.object(main,'STATE_FILE',root/'state.json'),patch.object(main,'_state_export_current',False),patch.object(main,'HARDENED',True),patch.object(main,'EGRESS_PROXY','http://egress:3128'),patch.dict(main.settings,{'auto_retry':False,'auto_convert_mp4':False,'webhook_url':''}),patch.dict(os.environ,{'PATH':str(bin_dir)+':'+os.environ['PATH']}),patch('main._save_state'),patch('main._probe_tiktok_streamlink',AsyncMock(return_value={'is_live':True,'capture_engine':'streamlink'})) as choose:
                 await main._run_recording('testrec')
                 self.assertEqual(rec['status'],'completed',rec.get('log'))
                 choose.assert_awaited_once()
@@ -69,5 +69,12 @@ raise SystemExit(subprocess.call(['ffmpeg','-hide_banner','-loglevel','error','-
                 self.assertTrue(rec['filepath'].endswith('.mp4'))
                 self.assertTrue(Path(rec['filepath']).stat().st_size>0)
                 self.assertAlmostEqual(rec['duration_seconds'],3,places=1)
+                self.assertEqual(rec['media_metadata']['video_codec'],'h264')
+                self.assertEqual((rec['media_metadata']['width'],rec['media_metadata']['height']),(64,64))
+                self.assertEqual(main._backup_metadata(rec)['media_metadata'],rec['media_metadata'])
+                self.assertEqual((await main.recording_viewers('testrec'))['media_metadata'],rec['media_metadata'])
+                self.assertTrue(rec['filename'].endswith('_testrec.mp4'))
+                self.assertFalse(Path(rec['filepath']).parent.name.startswith('.capture-'))
+                self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['testrec']['filepath'],rec['filepath'])
                 self.assertEqual(list(recordings_dir.rglob('*.flv')),[])
                 self.assertIsNone(ch['recording_id'])

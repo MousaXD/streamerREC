@@ -22,6 +22,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -41,7 +42,8 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, Up
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
-from recording_library import broadcast_key, build_library, probe_duration, media_duration, MEDIA_SUFFIXES, FINISHED
+from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED
+from media_metadata import probe_media, validate_media_metadata
 from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
 from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
@@ -609,26 +611,6 @@ def _kill_proc(pid: int, force: bool = False) -> None:
         pass
 
 
-def _safe_replace_file(src: Path, dst: Path, max_retries: int = 5, delay: float = 0.5) -> bool:
-    """Safely replace dst with src, handling transient Windows file locks."""
-    for attempt in range(max_retries):
-        try:
-            if IS_WINDOWS:
-                if dst.exists():
-                    dst.unlink()
-                src.rename(dst)
-            else:
-                src.replace(dst)
-            return True
-        except (PermissionError, OSError) as e:
-            if attempt < max_retries - 1:
-                time.sleep(delay)
-            else:
-                logger.warning("Failed to replace %s with %s after %d attempts: %s", src, dst, max_retries, e)
-                return False
-    return False
-
-
 # ── State persistence ─────────────────────────────────────────────────────────
 
 _state_load_failed = False
@@ -759,6 +741,15 @@ def _load_state():
                 if not rec.get("filepath") and rec.get("capture_path"):
                     rec["filepath"] = rec["capture_path"]
                     rec["filename"] = Path(rec["capture_path"]).name
+            if rec.get("capture_path") and "capture_identity" in rec:
+                capture = Path(rec["capture_path"])
+                if not _capture_file_matches(capture, rec["capture_identity"], allow_links=True):
+                    if rec.get("filepath") == str(capture):
+                        rec.pop("filepath", None)
+                        rec.pop("filename", None)
+                        rec["bytes"] = 0
+                    rec.pop("capture_path", None)
+                    rec.pop("capture_identity", None)
             if HARDENED and rec.get("filepath"):
                 try:
                     _media_path(rec["filepath"])
@@ -1362,6 +1353,8 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
             ch["live_check_message"] = "Recording paused: free disk space below configured reserve"
             return None
         rec_id = str(uuid.uuid4())[:8]
+        while rec_id in recordings:
+            rec_id = str(uuid.uuid4())[:8]
         recordings[rec_id] = {
             "id": rec_id, "channel_id": ch_id,
             "url": ch["url"], "platform": ch["platform"],
@@ -1405,6 +1398,85 @@ async def run_recording(rec_id: str, *, bigo_resolution: _BigoResolution | None 
         logger.exception("Recording %s failed before cleanup", rec_id)
     finally:
         _finalizing_ids.discard(rec_id)
+
+
+def _capture_file_info(path, *, allow_links=False):
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and (allow_links or info.st_nlink == 1) and info.st_size > 0:
+            return [info.st_dev, info.st_ino], info.st_size
+    except OSError:
+        pass
+    return None
+
+
+def _capture_file_matches(path, identity, *, allow_links=False):
+    info = _capture_file_info(path, allow_links=allow_links)
+    return info is not None and info[0] == identity
+
+
+def _capture_candidate(workspace, stem, preferred, *, exact=False):
+    """Only consider regular media files in the private capture workspace."""
+    if workspace.is_symlink() or not workspace.is_dir():
+        return None
+    if f".{preferred}" in MEDIA_SUFFIXES:
+        preferred_path = workspace / f"{stem}.{preferred}"
+        if _capture_file_info(preferred_path):
+            return preferred_path
+    if exact:
+        return None
+    try:
+        candidates = [p for p in workspace.iterdir() if p.stem == stem and p.suffix.lower() in MEDIA_SUFFIXES and _capture_file_info(p)]
+    except OSError:
+        return None
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _publish_capture(source, identity, target):
+    """Publish atomically without replacing an existing destination."""
+    if not _capture_file_matches(source, identity):
+        raise OSError("Capture source changed")
+    os.link(source, target, follow_symlinks=False)
+    if not _capture_file_matches(target, identity, allow_links=True):
+        raise OSError("Capture source changed during publication")
+
+
+def _unlink_owned_capture(path, identity):
+    if _capture_file_matches(path, identity, allow_links=True):
+        path.unlink()
+
+
+async def _remux_owned_capture(source, identity, workspace, suffix, threads, *, faststart=False):
+    """Use a fresh private output directory; never overwrite media paths."""
+    if not _capture_file_matches(source, identity):
+        return None
+    try:
+        output_dir = Path(tempfile.mkdtemp(prefix=".remux-", dir=workspace))
+    except OSError:
+        return None
+    output = output_dir / (source.stem + suffix)
+    try:
+        async with _proc_semaphore:
+            if not _capture_file_matches(source, identity):
+                return None
+            cmd = ["ffmpeg", "-n", "-protocol_whitelist", "file", "-i", str(source), "-c", "copy"]
+            if faststart:
+                cmd += ["-movflags", "+faststart"]
+            cmd += ["-threads", threads, str(output)]
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await _wait_media_process(proc, REMUX_TIMEOUT)
+        info = _capture_file_info(output)
+        if proc.returncode == 0 and info and _capture_file_matches(source, identity):
+            return output, info[0]
+    except (OSError, asyncio.TimeoutError):
+        pass
+    # A failed FFmpeg command cannot prove it created the output. Preserve
+    # any leftover rather than deleting a file that may have caused -n to fail.
+    try:
+        output_dir.rmdir()
+    except OSError:
+        pass
+    return None
 
 
 async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution: _BigoResolution | None = None):
@@ -1526,9 +1598,15 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     date_str     = now.strftime("%Y-%m-%d")
     time_str     = now.strftime("%H-%M-%S")
     rec_dir      = RECORDINGS_DIR / safe_plat / safe_user / date_str
+    stem         = f"{safe_user}_{date_str}_{time_str}_{rec_id}"
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", rec_id):
+        raise ValueError("Invalid recording identity")
+    if not rec_dir.resolve().is_relative_to(RECORDINGS_DIR.resolve()):
+        raise ValueError("Capture directory is outside recordings")
+    rec_dir = rec_dir.resolve()
     rec_dir.mkdir(parents=True, exist_ok=True)
-    stem         = f"{safe_user}_{date_str}_{time_str}" + (f"_{rec_id}" if platform == "bigo" or capture_engine == "streamlink" else "")
-    output_path  = rec_dir / f"{stem}.%(ext)s"
+    if any(rec_dir.glob(f"{stem}.*")):
+        raise FileExistsError("Capture destination already exists")
 
     _no_live_from_start = (
         "twitch", "tiktok", "kick", "stripchat", "bigo", "pandalive",
@@ -1559,7 +1637,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         # User specified explicit quality (1080p, 720p, etc.) for non-cam platforms
         effective_quality = quality
 
-    cmd = ["yt-dlp", "--no-part", "--ignore-config", "--no-plugin-dirs"]
+    cmd = ["yt-dlp", "--no-part", "--no-overwrites", "--ignore-config", "--no-plugin-dirs"]
     if platform not in _no_live_from_start:
         cmd += ["--live-from-start", "--hls-use-mpegts"]
 
@@ -1645,12 +1723,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         except Exception as e:
             logger.warning("Failed to parse extra_args %r: %s", extra, e)
 
+    workspace = Path(tempfile.mkdtemp(prefix=".capture-", dir=rec_dir))
+    workspace_info = workspace.lstat()
     if platform == "bigo":
-        bigo_output = rec_dir / f"{stem}.ts"
-        # Reject an occupied capture or remux stem before the subprocess and
-        # its cleanup paths can associate an older file with this recording.
-        if any(rec_dir.glob(f"{stem}.*")):
-            raise FileExistsError("Capture destination already exists")
+        bigo_output = workspace / f"{stem}.ts"
         cmd = [
             sys.executable,
             str(Path(__file__).with_name("bigo_recorder.py")),
@@ -1665,13 +1741,11 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         if cookie_path:
             cmd += ["--cookies-file", cookie_path]
     elif capture_engine == "streamlink":
-        capture_path = rec_dir / f"{stem}.flv"
-        if capture_path.exists():
-            raise FileExistsError("Capture destination already exists")
+        capture_path = workspace / f"{stem}.flv"
         cmd = [*_streamlink_options(proxy, cookie_path), "--output", str(capture_path),
                "--", source_url, _streamlink_quality(quality)]
     else:
-        cmd += ["-o", str(output_path), "--", source_url]
+        cmd += ["-o", str(workspace / f"{stem}.%(ext)s"), "--", source_url]
 
     rec["status"]     = "recording"
     rec["started_at"] = time.time()
@@ -1680,10 +1754,43 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     proc              = None
     duration_task     = None
     file_captured     = False  # pre-init so `finally` can read it even if we fail early
+    capture_opened = platform != "bigo"
+    preferred_ext = "ts" if platform == "bigo" else "flv" if capture_engine == "streamlink" else fmt.lower()
+
+    def owned_capture():
+        if not capture_opened:
+            return None
+        try:
+            info = workspace.lstat()
+            if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (workspace_info.st_dev, workspace_info.st_ino):
+                return None
+        except OSError:
+            return None
+        return _capture_candidate(workspace, stem, preferred_ext, exact=platform == "bigo" or capture_engine == "streamlink")
+
+    def progress_bytes():
+        if not capture_opened:
+            return 0
+        # yt-dlp may download separate format streams before merging. Count
+        # these for freshness, but never mistake them for final media.
+        if platform == "bigo" or capture_engine == "streamlink":
+            path = owned_capture()
+            info = _capture_file_info(path) if path else None
+            return info[1] if info else 0
+        try:
+            info = workspace.lstat()
+            if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (workspace_info.st_dev, workspace_info.st_ino):
+                return 0
+            return sum(item[1] for p in workspace.iterdir()
+                       if p.name.startswith(stem + ".") and p.suffix.lower() in MEDIA_SUFFIXES
+                       and (item := _capture_file_info(p)))
+        except OSError:
+            return 0
     logger.info("Recording started: %s for %s (%s)", rec_id, username, url)
 
     # If a stop/kill was requested before the task got scheduled, bail out now.
     if rec.get("stopping"):
+        workspace.rmdir()
         rec["status"]   = "completed"
         rec["ended_at"] = time.time()
         if (ch_id := rec.get("channel_id")) and ch_id in channels:
@@ -1709,9 +1816,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             last_change = time.time()
             while True:
                 await asyncio.sleep(get_size_poll_interval())
-                for f in rec_dir.glob(f"{stem}.*"):
+                f = owned_capture()
+                sz = progress_bytes()
+                if sz > 0:
                     try:
-                        sz = f.stat().st_size
                         if sz > 0:
                             now = time.time()
                             delta_bytes = sz - last_bytes
@@ -1731,14 +1839,19 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                             rec["bytes"] = sz
                             if delta_bytes > 0 or not rec.get("last_media_at"):
                                 rec["last_media_at"] = now
-                            if f.suffix.lower() in (".mp4", ".mkv", ".ts", ".flv", ".webm", ".m4a", ".mp3"):
+                            changed = False
+                            if f is not None and (info := _capture_file_info(f)):
+                                identity = info[0]
+                                changed = rec.get("capture_path") != str(f) or rec.get("capture_identity") != identity
                                 rec["capture_path"] = str(f)
+                                rec["capture_identity"] = identity
                             if not rec.get("media_started_at"):
                                 rec["media_started_at"] = now
+                                changed = True
+                            if changed:
                                 _save_state()
                     except Exception:
                         pass
-                    break
                 if not _space_available() and not rec.get("stopping"):
                     rec["log"].append("[StreamRec] Low disk space reserve reached — stopping gracefully")
                     rec["storage_stop"] = True
@@ -1770,12 +1883,14 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     _stop_rec(rec, force=False)
             duration_task = asyncio.create_task(_enforce_duration())
 
-        rec_dir_str = str(RECORDINGS_DIR)
         async for raw_line in proc.stdout:
             # ffmpeg uses \r to overwrite progress; split on both \r and \n
             for line in raw_line.decode("utf-8", errors="replace").replace("\r", "\n").split("\n"):
                 line = line.strip()
                 if not line:
+                    continue
+                if platform == "bigo" and line == "[BIGO] capture-opened":
+                    capture_opened = True
                     continue
                 rec["log"].append(line)
                 log_max, log_trim = get_log_limits()
@@ -1802,26 +1917,11 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     m2 = re.search(r"(\d+\.?\d*\s*(?:GiB|MiB|KiB|B)/s)", line)
                     if m2:
                         rec["speed"] = m2.group(1)
-                # Detect final filepath printed by --print after_move:filepath
-                if (not line.startswith("[") and not line.startswith("ERROR")
-                        and len(line) > 4 and rec_dir_str in line):
-                    p = Path(line)
-                    if p.suffix:
-                        rec["filepath"] = line
-                        rec["filename"] = p.name
-
         await proc.wait()
         rc = proc.returncode
-        # Resolve filepath now (before status check) in case --print didn't fire
-        if not rec.get("filepath"):
-            for f in rec_dir.glob(f"{stem}.*"):
-                rec["filepath"] = str(f)
-                rec["filename"] = f.name
-                break
         # Treat as completed if manually stopped OR if a file with real content was captured
         # (yt-dlp exits non-zero when broadcaster goes offline, even after a full capture)
-        file_captured = bool(rec.get("filepath") and Path(rec["filepath"]).exists()
-                             and Path(rec["filepath"]).stat().st_size > 0)
+        file_captured = owned_capture() is not None
         # yt-dlp can exit non-zero after a successful capture when a live stream ends.
         # The native BIGO helper is different: non-zero means the HLS reader hit an
         # actual error, so keep any partial file but mark the session failed so
@@ -1829,8 +1929,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         if platform == "bigo" and rc != 0 and not rec.get("stopping"):
             rec["status"] = "error"
         else:
-            rec["status"] = "completed" if (rc == 0 or rec.get("stopping") or file_captured) else "error"
-        if rc != 0 and not rec.get("stopping") and rec["status"] == "error":
+            rec["status"] = "completed" if (rec.get("stopping") or file_captured) else "error"
+        if rc == 0 and rec["status"] == "error":
+            rec["error"] = "Recorder exited without owned media"
+        elif rc != 0 and not rec.get("stopping") and rec["status"] == "error":
             rec["error"] = f"Exit code {rc}"
             if not file_captured and platform_key(url) == "tiktok":
                 status, message = live_probe_status(url, None, rc, "\n".join(rec.get("log", [])[-15:]))
@@ -1875,117 +1977,99 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         rec["ended_at"] = time.time()
         rec.pop("pid", None)
 
-        # Fall back to file glob if the recorder didn't report the path
-        if not rec.get("filepath"):
-            for f in rec_dir.glob(f"{stem}.*"):
-                rec["filepath"] = str(f)
-                rec["filename"] = f.name
-                break
-
-        if fp := rec.get("filepath"):
-            try:
-                rec["bytes"] = Path(fp).stat().st_size
-            except Exception:
-                pass
-
-        # Native BIGO and Streamlink capture to transport/FLV containers.
-        # Remux locally to the requested container, retaining the original on failure.
-        fp = rec.get("filepath", "")
-        target_fmt = fmt.lower() if fmt.lower() in ("mp4", "mkv", "ts") else "ts"
-        if (
-            (platform == "bigo" or capture_engine == "streamlink")
-            and rec.get("status") == "completed"
-            and fp
-            and Path(fp).exists()
-            and _space_available(Path(fp).stat().st_size)
-            and Path(fp).suffix.lower() != "." + target_fmt
-        ):
-            target_path = str(Path(fp).with_suffix(f".{target_fmt}"))
-            try:
-                async with _proc_semaphore:
-                    remux_cmd = ["ffmpeg", "-protocol_whitelist", "file", "-i", fp, "-c", "copy"]
-                    if target_fmt == "mp4":
-                        remux_cmd += ["-movflags", "+faststart"]
-                    remux_cmd += ["-threads", ffmpeg_threads, target_path, "-y"]
-                    remux_proc = await asyncio.create_subprocess_exec(
-                        *remux_cmd,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    await _wait_media_process(remux_proc, REMUX_TIMEOUT)
-                if remux_proc.returncode == 0 and Path(target_path).exists():
-                    (_media_path(fp) if HARDENED else Path(fp)).unlink(missing_ok=True)
-                    rec["filepath"] = target_path
-                    rec["filename"] = Path(target_path).name
-                    rec["bytes"] = Path(target_path).stat().st_size
-                else:
-                    Path(target_path).unlink(missing_ok=True)
-            except Exception:
-                try:
-                    Path(target_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
-
-        # Remux to fix containers and move moov atom to file start for
-        # smooth playback (faststart).  Run on ALL completed recordings —
-        # not just manual stops — so files play without lag on any device.
-        fp = rec.get("filepath", "")
-        if platform != "bigo" and capture_engine != "streamlink" and fp and Path(fp).exists() and _space_available(Path(fp).stat().st_size):
-            suffix    = Path(fp).suffix
-            fixed_path = str(Path(fp).with_name(Path(fp).stem + "_fixed" + suffix))
-            try:
-                async with _proc_semaphore:
-                    fix_proc = await asyncio.create_subprocess_exec(
-                        "ffmpeg", "-i", fp, "-c", "copy", "-movflags", "+faststart",
-                        "-threads", ffmpeg_threads, fixed_path, "-y",
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    await _wait_media_process(fix_proc, REMUX_TIMEOUT)
-                if fix_proc.returncode == 0 and Path(fixed_path).exists():
-                    if _safe_replace_file(Path(fixed_path), Path(fp)):
-                        try:
-                            rec["bytes"] = Path(fp).stat().st_size
-                        except Exception:
-                            pass
-                    else:
-                        Path(fixed_path).unlink(missing_ok=True)
-                else:
-                    Path(fixed_path).unlink(missing_ok=True)
-            except Exception:
-                try:
-                    Path(fixed_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
-
-        # Optional MP4 conversion
-        auto_convert = ch.get("auto_convert_mp4", settings["auto_convert_mp4"])
-        delete_orig  = ch.get("delete_original",  settings["delete_original"])
-        fp = rec.get("filepath", "")
-        if auto_convert and fp and not fp.endswith(".mp4") and Path(fp).exists() and _space_available(Path(fp).stat().st_size):
-            mp4_path = str(Path(fp).with_suffix(".mp4"))
-            try:
-                async with _proc_semaphore:
-                    conv = await asyncio.create_subprocess_exec(
-                        "ffmpeg", "-i", fp, "-c", "copy",
-                        "-movflags", "+faststart",
-                        "-threads", ffmpeg_threads,
-                        mp4_path, "-y",
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    await _wait_media_process(conv, REMUX_TIMEOUT)
-                if conv.returncode == 0 and Path(mp4_path).is_file() and Path(mp4_path).stat().st_size > 0:
+        # A private capture directory is the only source of media. Never
+        # accept a path printed by a downloader or glob the public directory.
+        captured = owned_capture() if proc is not None and proc.returncode is not None else None
+        rec.pop("filepath", None)
+        rec.pop("filename", None)
+        cleanup = []
+        if captured is not None and (info := _capture_file_info(captured)):
+            source, identity = captured, info[0]
+            # Track the original before any asynchronous remux. The persisted
+            # inode allows restart recovery to reject a replaced capture path.
+            rec["capture_path"] = str(source)
+            rec["capture_identity"] = identity
+            rec["filepath"] = str(source)
+            rec["filename"] = source.name
+            rec["bytes"] = info[1]
+            original = (source, identity)
+            _save_state_sync(durable=True)
+            target_fmt = fmt.lower() if fmt.lower() in ("mp4", "mkv", "ts") else "ts"
+            native = platform == "bigo" or capture_engine == "streamlink"
+            if _space_available(info[1]):
+                suffix = "." + target_fmt if native else source.suffix
+                if (native and rec.get("status") == "completed" and source.suffix.lower() != suffix) or not native:
+                    remuxed = await _remux_owned_capture(source, identity, workspace, suffix, ffmpeg_threads, faststart=suffix.lower() == ".mp4")
+                    if remuxed:
+                        cleanup.append((source, identity))
+                        source, identity = remuxed
+            auto_convert = ch.get("auto_convert_mp4", settings["auto_convert_mp4"])
+            delete_orig = ch.get("delete_original", settings["delete_original"])
+            retained = None
+            info = _capture_file_info(source)
+            if auto_convert and source.suffix.lower() != ".mp4" and info and _space_available(info[1]):
+                converted = await _remux_owned_capture(source, identity, workspace, ".mp4", ffmpeg_threads, faststart=True)
+                if converted:
                     if delete_orig:
-                        (_media_path(fp) if HARDENED else Path(fp)).unlink(missing_ok=True)
-                    rec["filepath"] = mp4_path
-                    rec["filename"] = Path(mp4_path).name
-                    try:
-                        rec["bytes"] = Path(mp4_path).stat().st_size
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                        cleanup.append((source, identity))
+                    else:
+                        retained = (source, identity)
+                    source, identity = converted
+            try:
+                # Preserve the optional original before publishing a conversion.
+                if retained:
+                    old, old_identity = retained
+                    _publish_capture(old, old_identity, rec_dir / old.name)
+                    cleanup.append(retained)
+                target = rec_dir / source.name
+                _publish_capture(source, identity, target)
+                cleanup.append((source, identity))
+                rec["filepath"] = str(target)
+                rec["filename"] = target.name
+                rec["bytes"] = target.stat().st_size
+                rec.pop("capture_path", None)
+                rec.pop("capture_identity", None)
+                # Do not remove the staged copies until the authoritative
+                # index names the published media. On failure preserve both.
+                if _save_state_sync(durable=True) and _state_export_current:
+                    for path, expected in cleanup:
+                        try:
+                            _unlink_owned_capture(path, expected)
+                            if path.parent != workspace:
+                                path.parent.rmdir()
+                        except OSError:
+                            pass
+            except OSError:
+                # The public name may have appeared while recording. Keep our
+                # own media at its private path, never adopt the other file.
+                original_path, original_identity = original
+                if _capture_file_matches(original_path, original_identity, allow_links=True):
+                    rec["filepath"] = str(original_path)
+                    rec["filename"] = original_path.name
+                    rec["bytes"] = original_path.stat().st_size
+                    # This is now the final indexed path, not an interrupted
+                    # capture. Backup restore may later legitimately change
+                    # its inode, just like any published recording.
+                    rec.pop("capture_path", None)
+                    rec.pop("capture_identity", None)
+                else:
+                    rec.pop("filepath", None)
+                    rec.pop("filename", None)
+                    rec.pop("capture_path", None)
+                    rec.pop("capture_identity", None)
+                    rec["bytes"] = 0
+                rec["log"].append("[StreamRec] Capture publication failed; staged media retained")
+        else:
+            rec.pop("capture_path", None)
+            rec.pop("capture_identity", None)
+            rec["bytes"] = 0
+            if rec.get("status") == "completed" and not rec.get("stopping"):
+                rec["status"] = "error"
+                rec["error"] = "Recorder exited without owned media"
+        try:
+            workspace.rmdir()  # Never recursively remove unknown leftovers.
+        except OSError:
+            pass
 
         await _measure_recording_duration(rec)
 
@@ -2027,7 +2111,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 "platform": rec.get("platform", ""),
                 "avatar": ch_data.get("avatar", ""),
                 "thumbnail": ch_data.get("thumbnail", ""),
-                "duration_seconds": int((rec.get("ended_at") or time.time()) - (rec.get("started_at") or time.time())),
+                "duration_seconds": media_duration(rec.get("duration_seconds")),
             }))
 
         # Auto-retry on unexpected disconnect
@@ -2110,8 +2194,7 @@ async def _send_webhook(event: str, payload: dict):
             if payload.get("status"):
                 fields.append({"name": "Status", "value": payload["status"].capitalize(), "inline": True})
             if payload.get("duration_seconds"):
-                mins = payload["duration_seconds"] // 60
-                secs = payload["duration_seconds"] % 60
+                mins, secs = divmod(int(payload["duration_seconds"]), 60)
                 fields.append({"name": "Duration", "value": f"{mins}m {secs}s", "inline": True})
             if payload.get("bytes"):
                 b = payload["bytes"]
@@ -2498,8 +2581,12 @@ async def list_channels():
         if not c.get("is_live") or not checked_at or c["viewer_age_seconds"] > SAMPLE_MAX_AGE:
             c["viewer_count"] = None
         rec_id = c.get("recording_id")
+        c["viewer_access_refused"] = False
         if rec_id and rec_id in recordings:
             r = recordings[rec_id]
+            c["viewer_access_refused"] = _viewer_access_refused(r)
+            if c["viewer_access_refused"]:
+                c["viewer_count"] = None
             c["rec_status"]  = r["status"]
             c["rec_engine"] = r.get("capture_engine")
             c["rec_bytes"]   = r.get("bytes", 0)
@@ -2724,13 +2811,19 @@ async def _measure_recording_duration(rec: dict):
     path = _library_media_path(rec)
     if path is None:
         return
-    # No duration estimate from a process clock; the media file is authoritative.
+    # Duration and technical metadata come from the same bounded local probe.
     try:
+        before = path.stat()
         async with _proc_semaphore:
-            duration = await probe_duration(path)
-        if rec.get("filepath") and _library_media_path(rec) == path:
-            rec["duration_seconds"] = duration
+            metadata = await probe_media(path)
+        after = path.stat()
+        if rec.get("filepath") and _library_media_path(rec) == path and (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            if metadata:
+                rec["media_metadata"] = validate_media_metadata(metadata)
+                if media_duration(metadata.get("duration_seconds")) is not None:
+                    rec["duration_seconds"] = metadata["duration_seconds"]
             rec["duration_checked"] = True
+            rec["media_metadata_checked"] = True
             _save_state()
     except Exception:
         logger.debug("Could not measure recording duration", exc_info=True)
@@ -2743,8 +2836,9 @@ async def _library_duration_worker():
         await asyncio.sleep(5)
         busy = {c.get("recording_id") for c in channels.values()}
         pending = [r for r in recordings.values() if r.get("status") in FINISHED
-                   and r.get("id") not in busy and not r.get("duration_checked")
-                   and media_duration(r.get("duration_seconds")) is None and _library_media_path(r)]
+                   and r.get("id") not in busy and r.get("id") not in _backup_busy
+                   and not _recording_finalizing(r.get("id"), r)
+                   and not r.get("media_metadata_checked") and not r.get("media_metadata") and _library_media_path(r)]
         for rec in pending[:8]:
             if recordings.get(rec.get("id")) is rec:
                 await _measure_recording_duration(rec)
@@ -2756,7 +2850,7 @@ def _library_has_media_or_backup(rec: dict) -> bool:
 
 def _public_recording(rec: dict) -> dict:
     r = dict(rec)
-    for key in ("log", "pid", "_viewer_probe_at", "duration_checked"):
+    for key in ("log", "pid", "_viewer_probe_at", "duration_checked", "media_metadata_checked", "capture_identity"):
         r.pop(key, None)
     r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
@@ -2958,6 +3052,8 @@ def _backup_metadata(rec):
             "status", "quality", "format", "is_favorite", "is_clip", "clip_duration_seconds", "source_recording_id",
             "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples", "tags", "collections", "transcript", "transcript_source", "engagement_windows", "engagement_source")
     out = {k: rec[k] for k in keys if k in rec}
+    if rec.get("media_metadata"):
+        out["media_metadata"] = validate_media_metadata(rec["media_metadata"])
     ch = channels.get(rec.get("channel_id"), {})
     for key, fallback in (("account_display_name", "display_name"), ("account_username", "username")):
         out[key] = out.get(key) or ch.get(fallback) or _username_from_url(rec.get("url") or "") or "unknown"
@@ -3919,7 +4015,7 @@ async def recording_viewers(rec_id: str):
     backup_playback = not finalizing and _mounted_backup_available(rec)
     return {"samples": samples, "summary": viewer_summary(samples), "interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
             "timing": "approximate", "status": "finalizing" if finalizing else rec.get("status"),
-            "elapsed_seconds": elapsed, "media_duration_seconds": duration,
+            "elapsed_seconds": elapsed, "media_duration_seconds": duration, "media_metadata": rec.get("media_metadata"),
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
