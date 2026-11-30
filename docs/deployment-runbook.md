@@ -16,7 +16,12 @@ monitoring settings to bootstrap the first upgrade.
    revisions. It checks image files/layers/configuration, the recorder's current
    isolation and expected mounts, SQLite integrity, runtime and persisted active
    counts, pending jobs, backup/transcription idle status, free space and a
-   persisted maintenance gate. It cannot authorize deployment or prove runtime
+   persisted maintenance gate. Worker discovery uses legacy-safe `ping` only;
+   `worker_status` is requested only when ping advertises integer
+   `worker_status_protocol: 1`. On an unidentified legacy worker, transcription,
+   playback and source identity are unknown. Do not probe unsupported status
+   operations: the old dispatcher may age-delete staged media before returning
+   a response. It cannot authorize deployment or prove runtime
    quiescence. It returns exit status 2 for a blocker or unverifiable result.
 
    ```sh
@@ -36,7 +41,12 @@ monitoring settings to bootstrap the first upgrade.
 4. For the **first** upgrade from the legacy recorder, coordinate a maintenance
    window with the operator to prevent new admissions using supported existing
    controls; verify all captures, starts, finalizers and jobs have ended before
-   replacing the container. Do not assume the new drain is already available,
+   replacing the container. Turning off monitoring and automatic retry is not
+   an admission lock: old probes or retry sleeps can complete after settings
+   change, and manual routes remain available. Do not raise the free-space
+   reserve to inhibit admission; the old capture loop uses it to stop active
+   recordings and the backup monitor can trigger cleanup. See
+   `docs/legacy-admission-audit.md` for the exact legacy races. Do not assume the new drain is already available,
    write a hidden state flag to the live database, or forcibly stop recordings.
    If admission cannot be safely prevented, defer the upgrade. Never alter the
    isolated network or signer restart policy to make the upgrade possible.
@@ -54,6 +64,11 @@ service configuration privately as well: its Python files execute on the host,
 not from the recorder image, and a running worker may predate the checkout.
 Do not run the worker installer merely to inspect its state; it restarts the
 worker.
+
+The service's source files in the current checkout may no longer be the files
+loaded by the running legacy process. Git retains the historical source set,
+but without an import-time fingerprint that is not proof of the loaded code.
+Preserve known-good source and reviewed service configuration before restarting.
 
 ## Replacement and post-checks
 
