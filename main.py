@@ -42,7 +42,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, Up
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
-from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED
+from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED, query_library, LIBRARY_PAGE_SIZE
 from media_metadata import probe_media, validate_media_metadata
 from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
 from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
@@ -733,15 +733,44 @@ def _load_state():
             rec.pop("_viewer_probe_at", None)
             if rec.get("transcript_status") == "running":
                 rec["transcript_status"] = "interrupted"
-            if rec.get("status") in ("recording", "starting"):
+            interrupted = rec.get("status") in ("recording", "starting")
+            if interrupted:
                 rec["status"] = "error"
                 rec["error"] = "Recording interrupted by server restart"
                 rec["ended_at"] = rec.get("last_media_at") or rec.get("created_at")
                 rec.setdefault("log", []).append("[StreamRec] Interrupted recording recovered from disk index")
-                if not rec.get("filepath") and rec.get("capture_path"):
+                if not rec.get("filepath") and rec.get("capture_path") and "capture_journal" not in rec and "capture_identity" in rec:
                     rec["filepath"] = rec["capture_path"]
                     rec["filename"] = Path(rec["capture_path"]).name
-            if rec.get("capture_path") and "capture_identity" in rec:
+            if "capture_journal" in rec:
+                # An unfinished capture or remux is recovered solely from
+                # the committed workspace and ownership evidence, never from
+                # a public destination or a recursive directory search.
+                recovered = _recover_capture_journal(rid, rec)
+                if recovered:
+                    path, size = recovered
+                    rec.update(filepath=str(path), filename=path.name, bytes=size)
+                else:
+                    rec.pop("filepath", None)
+                    rec.pop("filename", None)
+                    rec["bytes"] = 0
+                    rec["capture_recovery_review"] = rec["capture_journal"]
+                    rec.setdefault("log", []).append("[StreamRec] Capture ownership could not be verified; staged artifacts retained")
+                rec.pop("capture_journal", None)
+                rec.pop("capture_path", None)
+                rec.pop("capture_identity", None)
+            elif rec.get("capture_path") and "capture_identity" not in rec:
+                # Legacy in-progress entries did not prove file ownership.
+                # Keep an existing independent final filepath, but never
+                # promote an unverified interrupted capture path.
+                if interrupted:
+                    if rec.get("filepath") == rec["capture_path"] or not rec.get("filepath"):
+                        rec.pop("filepath", None)
+                        rec.pop("filename", None)
+                        rec["bytes"] = 0
+                    rec["capture_recovery_review"] = {"legacy_path": rec["capture_path"]}
+                rec.pop("capture_path", None)
+            elif rec.get("capture_path") and "capture_identity" in rec:
                 capture = Path(rec["capture_path"])
                 recovered_info = _capture_file_info(capture, allow_links=True)
                 if recovered_info is None or recovered_info[0] != rec["capture_identity"]:
@@ -1424,6 +1453,98 @@ def _capture_file_matches(path, identity, *, allow_links=False):
     return info is not None and info[0] == identity
 
 
+def _capture_workspace(journal, rid):
+    """Validate the journal's private namespace without scanning other paths."""
+    try:
+        if not isinstance(journal, dict) or type(journal.get("version")) is not int or journal["version"] != 1:
+            return None
+        workspace = Path(journal["workspace"])
+        root = RECORDINGS_DIR.resolve()
+        if (not workspace.is_absolute() or workspace.resolve(strict=True) != workspace
+                or not workspace.is_relative_to(root) or not workspace.name.startswith(".capture-")):
+            return None
+        relative = workspace.relative_to(root)
+        if len(relative.parts) != 4 or relative.parts[0] in ("cookies", "avatars"):
+            return None
+        stem = journal["stem"]
+        if not isinstance(stem, str) or not re.fullmatch(r"[\w-]+", stem) or not stem.endswith("_" + rid):
+            return None
+        if journal.get("engine") not in ("bigo", "streamlink", "yt-dlp"):
+            return None
+        info = workspace.lstat()
+        if not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != journal["workspace_identity"]:
+            return None
+        if not IS_WINDOWS and (stat.S_IMODE(info.st_mode) & 0o077 or info.st_uid != os.getuid()):
+            return None
+        return workspace
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+
+
+def _recover_capture_journal(rid, rec):
+    journal = rec.get("capture_journal")
+    workspace = _capture_workspace(journal, rid)
+    if workspace is None:
+        return None
+    stem, engine = journal["stem"], journal["engine"]
+    # A previously observed inode is stronger evidence than directory/name
+    # alone. If it was replaced, never fall back to a different candidate.
+    observed = rec.get("capture_path")
+    identity = rec.get("capture_identity")
+    try:
+        if observed is not None or identity is not None:
+            path = Path(observed)
+            if path.parent != workspace or path.stem != stem or path.suffix.lower() not in MEDIA_SUFFIXES:
+                return None
+            info = _capture_file_info(path, allow_links=True)
+            if not info or info[0] != identity:
+                return None
+        else:
+            # Before first size poll, require an unambiguous exact-stem file.
+            # Format fragments, directories, symlinks, hardlinks and empty
+            # files are not sufficient ownership evidence.
+            candidates = [p for p in workspace.iterdir() if p.stem == stem and p.suffix.lower() in MEDIA_SUFFIXES]
+            if len(candidates) != 1:
+                return None
+            path = candidates[0]
+            info = _capture_file_info(path)
+            if not info:
+                return None
+        if engine in ("bigo", "streamlink") and path.name != stem + (".ts" if engine == "bigo" else ".flv"):
+            return None
+        if engine == "bigo" and info[0] != journal.get("opened_identity"):
+            return None
+        return path, info[1]
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _persist_capture_journal(rec, workspace, stem, engine):
+    info = workspace.lstat()
+    journal = {"version": 1, "workspace": str(workspace),
+               "workspace_identity": [info.st_dev, info.st_ino],
+               "stem": stem, "engine": engine, "opened_identity": None}
+    if _capture_workspace(journal, rec["id"]) != workspace:
+        raise OSError("Invalid private capture workspace")
+    # Make the directory entries durable before committing a journal that
+    # refers to them. All ancestors within the recording root may be new.
+    if not IS_WINDOWS:
+        root = RECORDINGS_DIR.resolve()
+        for directory in (workspace, *workspace.parents):
+            fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if directory == root:
+                break
+    rec["capture_journal"] = journal
+    if not _save_state_sync(durable=True):
+        rec.pop("capture_journal", None)
+        raise OSError("Could not commit capture journal; recorder not started")
+    return journal
+
+
 def _capture_candidate(workspace, stem, preferred, *, exact=False):
     """Only consider regular media files in the private capture workspace."""
     if workspace.is_symlink() or not workspace.is_dir():
@@ -1443,11 +1564,25 @@ def _capture_candidate(workspace, stem, preferred, *, exact=False):
 
 def _publish_capture(source, identity, target):
     """Publish atomically without replacing an existing destination."""
+    fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size or [info.st_dev, info.st_ino] != identity:
+            raise OSError("Capture source changed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     if not _capture_file_matches(source, identity):
         raise OSError("Capture source changed")
     os.link(source, target, follow_symlinks=False)
     if not _capture_file_matches(target, identity, allow_links=True):
         raise OSError("Capture source changed during publication")
+    if not IS_WINDOWS:
+        fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _unlink_owned_capture(path, identity):
@@ -1733,7 +1868,6 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             logger.warning("Failed to parse extra_args %r: %s", extra, e)
 
     workspace = Path(tempfile.mkdtemp(prefix=".capture-", dir=rec_dir))
-    workspace_info = workspace.lstat()
     if platform == "bigo":
         bigo_output = workspace / f"{stem}.ts"
         cmd = [
@@ -1765,20 +1899,18 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     file_captured     = False  # pre-init so `finally` can read it even if we fail early
     capture_opened = platform != "bigo"
     preferred_ext = "ts" if platform == "bigo" else "flv" if capture_engine == "streamlink" else fmt.lower()
+    journal = None
 
     def owned_capture():
-        if not capture_opened:
+        if not capture_opened or _capture_workspace(journal, rec_id) != workspace:
             return None
-        try:
-            info = workspace.lstat()
-            if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (workspace_info.st_dev, workspace_info.st_ino):
-                return None
-        except OSError:
+        path = _capture_candidate(workspace, stem, preferred_ext, exact=platform == "bigo" or capture_engine == "streamlink")
+        if platform == "bigo" and (path is None or not _capture_file_matches(path, journal["opened_identity"])):
             return None
-        return _capture_candidate(workspace, stem, preferred_ext, exact=platform == "bigo" or capture_engine == "streamlink")
+        return path
 
     def progress_bytes():
-        if not capture_opened:
+        if not capture_opened or _capture_workspace(journal, rec_id) != workspace:
             return 0
         # yt-dlp may download separate format streams before merging. Count
         # these for freshness, but never mistake them for final media.
@@ -1787,9 +1919,6 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             info = _capture_file_info(path) if path else None
             return info[1] if info else 0
         try:
-            info = workspace.lstat()
-            if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (workspace_info.st_dev, workspace_info.st_ino):
-                return 0
             return sum(item[1] for p in workspace.iterdir()
                        if p.name.startswith(stem + ".") and p.suffix.lower() in MEDIA_SUFFIXES
                        and (item := _capture_file_info(p)))
@@ -1808,6 +1937,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         return
 
     try:
+        journal = _persist_capture_journal(rec, workspace, stem, "bigo" if platform == "bigo" else capture_engine)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -1858,7 +1988,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                                 rec["media_started_at"] = now
                                 changed = True
                             if changed:
-                                _save_state()
+                                _save_state_sync(durable=True)
                     except Exception:
                         pass
                 if not _space_available() and not rec.get("stopping"):
@@ -1899,7 +2029,17 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 if not line:
                     continue
                 if platform == "bigo" and line == "[BIGO] capture-opened":
-                    capture_opened = True
+                    # The helper emits this only after exclusive creation.
+                    # Pin the exact inode immediately, even if still empty.
+                    if not capture_opened and _capture_workspace(journal, rec_id) == workspace:
+                        try:
+                            opened = bigo_output.lstat()
+                            if stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
+                                journal["opened_identity"] = [opened.st_dev, opened.st_ino]
+                                capture_opened = True
+                                _save_state_sync(durable=True)
+                        except OSError:
+                            pass
                     continue
                 rec["log"].append(line)
                 log_max, log_trim = get_log_limits()
@@ -2038,6 +2178,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 rec["bytes"] = target.stat().st_size
                 rec.pop("capture_path", None)
                 rec.pop("capture_identity", None)
+                rec.pop("capture_journal", None)
                 # Do not remove the staged copies until the authoritative
                 # index names the published media. On failure preserve both.
                 if _save_state_sync(durable=True) and _state_export_current:
@@ -2066,15 +2207,24 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     rec.pop("filename", None)
                     rec.pop("capture_path", None)
                     rec.pop("capture_identity", None)
+                    rec["capture_recovery_review"] = journal
                     rec["bytes"] = 0
                 rec["log"].append("[StreamRec] Capture publication failed; staged media retained")
         else:
             rec.pop("capture_path", None)
             rec.pop("capture_identity", None)
             rec["bytes"] = 0
+            if journal is not None and _capture_workspace(journal, rec_id) == workspace:
+                try:
+                    if any(workspace.iterdir()):
+                        rec["capture_recovery_review"] = journal
+                except OSError:
+                    rec["capture_recovery_review"] = journal
             if rec.get("status") == "completed" and not rec.get("stopping"):
                 rec["status"] = "error"
                 rec["error"] = "Recorder exited without owned media"
+        if proc is None or proc.returncode is not None:
+            rec.pop("capture_journal", None)
         try:
             workspace.rmdir()  # Never recursively remove unknown leftovers.
         except OSError:
@@ -2857,9 +3007,14 @@ def _library_has_media_or_backup(rec: dict) -> bool:
     return bool(_library_media_path(rec) or rec.get("backup"))
 
 
+def _recording_display_name(rec):
+    ch = channels.get(rec.get("channel_id"), {})
+    return rec.get("account_display_name") or rec.get("account_username") or ch.get("display_name") or _username_from_url(rec.get("url") or "")
+
+
 def _public_recording(rec: dict) -> dict:
     r = dict(rec)
-    for key in ("log", "pid", "_viewer_probe_at", "duration_checked", "media_metadata_checked", "capture_identity"):
+    for key in ("log", "pid", "_viewer_probe_at", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review"):
         r.pop(key, None)
     r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
@@ -2873,7 +3028,7 @@ def _public_recording(rec: dict) -> dict:
     if ch_id := rec.get("channel_id"):
         ch = channels.get(ch_id, {})
         r["channel_thumbnail"] = ch.get("thumbnail", "")
-        r["channel_display_name"] = rec.get("account_display_name") or rec.get("account_username") or ch.get("display_name") or _username_from_url(rec.get("url") or "")
+        r["channel_display_name"] = _recording_display_name(rec)
         r["channel_avatar"] = ch.get("avatar", "")
     return r
 
@@ -2892,6 +3047,33 @@ async def list_library():
 @app.get("/api/library/all")
 async def all_library_recordings():
     return {"recordings": sorted((_public_recording(r) for r in recordings.values() if _backup_eligible(r)), key=lambda r:r.get("created_at",0), reverse=True)}
+
+
+@app.get("/api/library/page")
+async def library_page(account_id: str = "all", page: int = 0, page_size: int = LIBRARY_PAGE_SIZE,
+                       q: str = "", tag: str = "", collection: str = "", day_start: float | None = None,
+                       day_end: float | None = None, sort: str = "recent"):
+    """Bounded response; existing complete-library routes remain compatible."""
+    account = None
+    if account_id == "all":
+        rows = (rec for rec in recordings.values() if _backup_eligible(rec))
+    else:
+        if not re.fullmatch(r"[a-f0-9]{24}", account_id):
+            raise HTTPException(400, "Invalid account library identifier")
+        accounts, members = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
+        account = next((a for a in accounts if a["id"] == account_id), None)
+        if account is None:
+            raise HTTPException(404, "Account library not found")
+        rows = members[account_id]
+    try:
+        result = query_library(rows, q=q, tag=tag, collection=collection, day_start=day_start,
+                               day_end=day_end, sort=sort, page=page, page_size=page_size,
+                               display_name=_recording_display_name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    result["recordings"] = [_public_recording(rec) for rec in result["recordings"]]
+    result["account"] = account
+    return result
 
 
 @app.get("/api/library/transcripts")
@@ -3857,7 +4039,7 @@ _signer_states = {}
 
 
 def _signer_target(rec):
-    if not HARDENED or not settings.get("signer_enabled") or rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
+    if not HARDENED or not settings.get("signer_enabled") or rec.get("status")!="recording" or rec.get("stopping") or rec.get("signer_refusal") or not _engagement_room_fresh(rec):
         return False
     if platform_key(rec.get("url") or "")!="tiktok" or not rec.get("last_media_at") or not 0<=time.time()-rec["last_media_at"]<=60:
         return False
@@ -3896,6 +4078,13 @@ async def _signer_one(rec,key,seen):
         status("disconnected")
     except asyncio.CancelledError:
         raise
+    except local_signer_events.BrokerRefusal as exc:
+        refusal = "broker_rate_limited" if exc.status_code == 429 else "broker_refused"
+        if recordings.get(rid) is rec:
+            rec["signer_refusal"] = refusal
+            _save_state_sync(durable=True)
+        status(refusal)
+        logger.warning("Local signer broker refused engagement request")
     except Exception:
         status("unavailable")
         logger.warning("Local signer engagement connection unavailable")
@@ -3939,7 +4128,9 @@ async def _local_signer_monitor():
 
 @app.get("/api/engagement/signer/status")
 async def signer_status():
-    return {"configured":bool(local_signer_events.read_key()) if HARDENED else False,"enabled":bool(settings.get("signer_enabled")),"states":dict(_signer_states)}
+    states = dict(_signer_states)
+    states.update({rid: rec["signer_refusal"] for rid, rec in recordings.items() if rec.get("status") == "recording" and rec.get("signer_refusal") in ("broker_refused", "broker_rate_limited")})
+    return {"configured":bool(local_signer_events.read_key()) if HARDENED else False,"enabled":bool(settings.get("signer_enabled")),"states":states}
 
 
 @app.get("/api/engagement/euler/status")
@@ -4028,7 +4219,7 @@ async def recording_viewers(rec_id: str):
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
-            "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id), "signer_enabled":bool(settings.get("signer_enabled")), "signer_configured":bool(local_signer_events.read_key()) if HARDENED else False, "signer_status":_signer_states.get(rec_id)} if platform_key(rec.get("url") or "")=="tiktok" else None,
+            "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id), "signer_enabled":bool(settings.get("signer_enabled")), "signer_configured":bool(local_signer_events.read_key()) if HARDENED else False, "signer_status":rec.get("signer_refusal") or _signer_states.get(rec_id)} if platform_key(rec.get("url") or "")=="tiktok" else None,
             "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,
             "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec)),
             "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),

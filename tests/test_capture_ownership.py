@@ -63,6 +63,12 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('--no-overwrites',cmd)
             out=self.output(cmd); paths.append(out); out.write_bytes(b'owned fixture')
             self.assertEqual(out.parent.stat().st_mode & 0o777,0o700)
+            snapshot=main.state_store.load(main.STATE_FILE)['recordings']
+            rid=out.stem.rsplit('_',1)[-1]
+            journal=snapshot[rid]['capture_journal']
+            self.assertEqual(journal['workspace'],str(out.parent))
+            self.assertEqual(journal['stem'],out.stem)
+            self.assertEqual(journal['workspace_identity'],[out.parent.stat().st_dev,out.parent.stat().st_ino])
             return FixtureProcess()
         first,second=self.record('first'),self.record('second')
         with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn):
@@ -73,6 +79,7 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(path.read_bytes(),b'owned fixture')
             self.assertEqual(path.parent.name,'2026-01-01')
             self.assertTrue(record['filename'].endswith('_'+record['id']+'.mp4'))
+            self.assertNotIn('capture_journal',record)
         self.assertEqual(len({p.parent for p in paths}),2)
         self.assertTrue(all(not p.exists() for p in paths))
 
@@ -191,3 +198,100 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['viewer_access_refused']);self.assertIsNone(result['viewer_count'])
         self.channels['refused']['recording_id']=None
         self.assertFalse((await main.list_channels())[0]['viewer_access_refused'])
+
+    def journal_fixture(self, rid, engine='yt-dlp'):
+        rec=self.record(rid)
+        rec['status']='recording'
+        date=self.media_root/'YouTube'/'Fixture'/'2026-01-01'
+        date.mkdir(parents=True,exist_ok=True)
+        workspace=Path(tempfile.mkdtemp(prefix='.capture-',dir=date))
+        stem='Fixture_2026-01-01_12-00-00_'+rid
+        journal=main._persist_capture_journal(rec,workspace,stem,engine)
+        return rec,workspace,stem,journal
+
+    async def test_failed_pre_spawn_commit_never_starts_child(self):
+        rec=self.record('no-commit')
+        with patch.object(main.state_store,'save',side_effect=OSError('fixture failure')),patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn:
+            await main._run_recording(rec['id'])
+        spawn.assert_not_awaited()
+        self.assertEqual(rec['status'],'error')
+        self.assertIn('Could not commit capture journal',rec['error'])
+        self.assertNotIn('capture_journal',rec)
+
+    async def test_crash_before_first_poll_recovers_only_committed_workspace(self):
+        rec,workspace,stem,journal=self.journal_fixture('early')
+        media=workspace/(stem+'.mp4');media.write_bytes(b'owned early capture')
+        public=workspace.parent/media.name;public.write_bytes(b'unrelated public file')
+        (workspace/(stem+'.f140.m4a')).write_bytes(b'format fragment')
+        self.records.clear();main._load_state()
+        recovered=self.records['early']
+        self.assertEqual(recovered['status'],'error')
+        self.assertEqual((recovered['filepath'],recovered['bytes']),(str(media),len(media.read_bytes())))
+        self.assertNotIn('capture_journal',recovered)
+        self.assertEqual(public.read_bytes(),b'unrelated public file')
+
+    async def test_recovery_rejects_ambiguous_exact_stems_and_leaves_artifacts(self):
+        rec,workspace,stem,journal=self.journal_fixture('ambiguous')
+        paths=[workspace/(stem+ext) for ext in ('.mp4','.mkv')]
+        for path in paths:path.write_bytes(b'preserve')
+        self.records.clear();main._load_state()
+        recovered=self.records['ambiguous']
+        self.assertFalse(recovered.get('filepath'))
+        self.assertEqual(recovered['bytes'],0)
+        self.assertEqual(recovered['capture_recovery_review'],journal)
+        self.assertNotIn('capture_recovery_review',main._public_recording(recovered))
+        self.assertNotIn('capture_journal',recovered)
+        self.assertTrue(all(path.read_bytes()==b'preserve' for path in paths))
+
+    async def test_recovery_rejects_replaced_workspace(self):
+        rec,workspace,stem,journal=self.journal_fixture('replaced')
+        workspace.rename(workspace.with_name('.capture-old'))
+        workspace.mkdir(mode=0o700)
+        media=workspace/(stem+'.mp4');media.write_bytes(b'foreign')
+        self.records.clear();main._load_state()
+        self.assertFalse(self.records['replaced'].get('filepath'))
+        self.assertEqual(media.read_bytes(),b'foreign')
+
+    async def test_recovery_rejects_links_without_observed_identity(self):
+        for rid,link in [('symlink',True),('hardlink',False)]:
+            rec,workspace,stem,journal=self.journal_fixture(rid)
+            foreign=self.media_root/(rid+'.mp4');foreign.write_bytes(b'foreign')
+            media=workspace/(stem+'.mp4')
+            if link:media.symlink_to(foreign)
+            else:os.link(foreign,media)
+        self.records.clear();main._load_state()
+        for rid in ('symlink','hardlink'):
+            self.assertFalse(self.records[rid].get('filepath'))
+            self.assertEqual((self.media_root/(rid+'.mp4')).read_bytes(),b'foreign')
+
+    async def test_bigo_recovery_requires_persisted_opened_inode(self):
+        for rid,confirmed in [('unconfirmed',False),('confirmed',True)]:
+            rec,workspace,stem,journal=self.journal_fixture(rid,'bigo')
+            media=workspace/(stem+'.ts');media.write_bytes(b'owned fixture')
+            if confirmed:journal['opened_identity']=main._capture_file_info(media)[0]
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.records.clear();main._load_state()
+        self.assertFalse(self.records['unconfirmed'].get('filepath'))
+        self.assertTrue(self.records['confirmed']['filepath'].endswith('_confirmed.ts'))
+
+    async def test_observed_inode_mismatch_never_falls_back(self):
+        rec,workspace,stem,journal=self.journal_fixture('observed')
+        media=workspace/(stem+'.mp4');media.write_bytes(b'owned')
+        rec.update(capture_path=str(media),capture_identity=main._capture_file_info(media)[0])
+        self.assertTrue(main._save_state_sync(durable=True))
+        media.rename(workspace/'old.mp4')
+        media.write_bytes(b'foreign')
+        self.records.clear();main._load_state()
+        self.assertFalse(self.records['observed'].get('filepath'))
+        self.assertEqual(media.read_bytes(),b'foreign')
+
+    async def test_legacy_unverified_path_is_not_adopted(self):
+        media=self.media_root/'legacy.mp4';media.write_bytes(b'unknown ownership')
+        rec=self.record('legacy');rec.update(capture_path=str(media),status='recording',bytes=99)
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.records.clear();main._load_state()
+        recovered=self.records['legacy']
+        self.assertFalse(recovered.get('filepath'))
+        self.assertEqual(recovered['bytes'],0)
+        self.assertEqual(media.read_bytes(),b'unknown ownership')
+        self.assertEqual(recovered['capture_recovery_review'],{'legacy_path':str(media)})
