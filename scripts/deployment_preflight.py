@@ -63,8 +63,9 @@ def worker_response(op):
     return data
 
 
-def worker_status(op):
-    return worker_response(op).get('busy') is False
+def worker_capability(data):
+    """Only the legacy-safe ping may discover the worker protocol."""
+    return isinstance(data,dict) and type(data.get('worker_status_protocol')) is int and data['worker_status_protocol']==1
 
 
 WORKER_SOURCES=('backup_worker.py','offline_transcription.py','recording_library.py','transcript_tools.py')
@@ -92,6 +93,27 @@ def assess_worker(data, expected):
     if not isinstance(busy,dict) or any(type(busy.get(k)) is not bool for k in ('transfer','transcription','playback')):
         return 'unavailable',None
     return ('matches_candidate' if digest==expected else 'different_source'),not any(busy[k] for k in ('transfer','transcription','playback'))
+
+
+def probe_worker(rev):
+    # Old workers execute age-based staging deletion before dispatching
+    # unknown operations and transcription_status. Never probe either on an
+    # unidentified worker. Legacy ping bypasses that dispatcher entirely.
+    transfer_idle=False
+    transcription_idle=None
+    identity,all_idle='unavailable',None
+    try:
+        ping=worker_response('ping')
+        transfer_idle=ping.get('busy') is False
+        if worker_capability(ping):
+            status=worker_response('worker_status')
+            identity,all_idle=assess_worker(status,expected_worker_fingerprint(rev))
+            if identity!='unavailable':
+                transfer_idle=transfer_idle and status['busy']['transfer'] is False
+                transcription_idle=status['busy']['transcription'] is False
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        pass
+    return transfer_idle,transcription_idle,identity,all_idle
 
 
 def recorder_isolation(container, networks, root=ROOT):
@@ -150,24 +172,17 @@ def check(candidate_revision, rollback_image, rollback_revision):
     isolation=recorder_isolation(container,networks)
     rollback_matches=bool(base and base.get('Id')==container.get('Image'))
     state=command_json('docker','exec','streamrec','python','-c',STATE_PROBE)
-    idle={}
-    for op in ('ping','transcription_status'):
-        try: idle[op]=worker_status(op)
-        except (OSError,ValueError,TypeError): idle[op]=False
-    try:
-        identity,all_idle=assess_worker(worker_response('worker_status'),expected_worker_fingerprint(rev))
-    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
-        identity,all_idle='unavailable',None
+    transfer_idle,transcription_idle,identity,all_idle=probe_worker(rev)
     free=shutil.disk_usage(ROOT).free
     reasons=blockers(state,isolated=isolation,rollback_matches=rollback_matches,candidate_verified=candidate_verified,
-                     disk_free=free,backup_idle=idle['ping'],transcription_idle=idle['transcription_status'])
+                     disk_free=free,backup_idle=transfer_idle,transcription_idle=transcription_idle)
     if identity!='matches_candidate': reasons.append('host_worker_candidate_source_not_confirmed')
     if all_idle is not True: reasons.append('all_host_worker_activity_not_confirmed_idle')
     # Persisted gate alone cannot prove the running image enforces it; nor
     # does this sample lock out authenticated mutations or host-worker calls.
     return {'candidate':candidate_tag,'candidate_verified':candidate_verified,'rollback_matches':rollback_matches,
-            'isolation_verified':isolation,'disk_free_bytes':free,'state':state,'backup_idle':idle['ping'],
-            'transcription_idle':idle['transcription_status'],'worker_source_status':identity,
+            'isolation_verified':isolation,'disk_free_bytes':free,'state':state,'backup_idle':transfer_idle,
+            'transcription_idle':transcription_idle,'worker_source_status':identity,
             'worker_all_activity_idle':all_idle,'blockers':reasons,
             'deployment_authorized':False,'requires_runtime_gate_and_operator_confirmation':True}
 

@@ -1,11 +1,26 @@
 import unittest
 from pathlib import Path
 
-from scripts.deployment_preflight import blockers, recorder_isolation, assess_worker, expected_worker_fingerprint, WORKER_SOURCES
+from scripts.deployment_preflight import blockers, recorder_isolation, assess_worker, expected_worker_fingerprint, WORKER_SOURCES, probe_worker
 from scripts.build_candidate import MIN_FREE_BYTES
 
 
 class DeploymentPreflightTests(unittest.TestCase):
+    def test_legacy_worker_only_receives_safe_ping(self):
+        from unittest.mock import patch
+        for capability in ({},{'worker_status_protocol':True},{'worker_status_protocol':'1'},{'worker_status_protocol':2}):
+            with self.subTest(capability=capability),patch('scripts.deployment_preflight.worker_response',return_value={'ok':True,'busy':False,**capability}) as call:
+                self.assertEqual(probe_worker('fixture'),(True,None,'unavailable',None))
+                call.assert_called_once_with('ping')
+
+    def test_capable_worker_status_includes_playback_and_transcription(self):
+        from unittest.mock import patch,call
+        digest='a'*64
+        status={'protocol_version':1,'source_fingerprint':digest,'busy':{'transfer':False,'transcription':True,'playback':False}}
+        with patch('scripts.deployment_preflight.worker_response',side_effect=[{'ok':True,'busy':False,'worker_status_protocol':1},status]) as probe,patch('scripts.deployment_preflight.expected_worker_fingerprint',return_value=digest):
+            self.assertEqual(probe_worker('fixture'),(True,False,'matches_candidate',False))
+            self.assertEqual(probe.call_args_list,[call('ping'),call('worker_status')])
+
     def test_worker_identity_and_all_activity_fail_closed(self):
         digest='a'*64
         status={'protocol_version':1,'source_fingerprint':digest,'busy':{'transfer':False,'transcription':False,'playback':False}}
