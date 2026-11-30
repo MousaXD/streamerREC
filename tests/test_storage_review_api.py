@@ -88,19 +88,31 @@ class StorageReviewTests(unittest.IsolatedAsyncioTestCase):
         raw={'protocol_version':1,'source_fingerprint':'f'*64,'busy':{'transfer':False,'transcription':False,'playback':True},
              'staging':{'state':'available','scanned':3,'truncated':False,'token_files':1,'token_bytes':20,
                         'workspaces':1,'workspace_files':1,'workspace_bytes':5,'unrecognized':0},'extra':'secret fixture'}
-        with patch.object(main,'call_backup',AsyncMock(return_value=raw)) as call:
+        capabilities={'worker_status_protocol':1}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[capabilities,raw])) as call:
             result=await main.storage_review()
-        call.assert_awaited_once_with('worker_status',timeout=5)
+        self.assertEqual([c.args for c in call.await_args_list],[('ping',),('worker_status',)])
+        self.assertEqual([c.kwargs for c in call.await_args_list],[{'timeout':2},{'timeout':5}])
         self.assertEqual(result['worker'],{k:v for k,v in raw.items() if k!='extra'})
         self.assertEqual(result['scope']['backup_staging'],'available')
         raw['staging']['token_bytes']=True
-        with patch.object(main,'call_backup',AsyncMock(return_value=raw)):
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[capabilities,raw])):
             self.assertIsNone((await main.storage_review())['worker'])
         raw['staging']['token_bytes']=20;raw['staging']['scanned']=257
-        with patch.object(main,'call_backup',AsyncMock(return_value=raw)):
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[capabilities,raw])):
             self.assertIsNone((await main.storage_review())['worker'])
         with patch.object(main,'call_backup',AsyncMock(side_effect=RuntimeError('old worker'))):
             self.assertEqual((await main.storage_review())['scope']['backup_staging'],'unavailable')
+
+    async def test_legacy_worker_never_receives_unknown_storage_operation(self):
+        self.socket.touch()
+        for capabilities in ({'busy':False,'transfer':None}, {'worker_status_protocol':True},
+                             {'worker_status_protocol':'1'}, {'worker_status_protocol':2}, None):
+            with self.subTest(capabilities=capabilities), patch.object(main,'call_backup',AsyncMock(return_value=capabilities)) as call:
+                result=await main.storage_review()
+                call.assert_awaited_once_with('ping',timeout=2)
+                self.assertIsNone(result['worker'])
+                self.assertEqual(result['scope']['backup_staging'],'unavailable')
 
     async def test_auth_policy_and_no_write_method(self):
         path='/api/operations/storage-review'

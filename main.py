@@ -5567,7 +5567,14 @@ async def storage_review():
     worker = None
     if BACKUP_SOCKET.exists():
         try:
-            worker = _validated_worker_status(await call_backup("worker_status", timeout=5))
+            # Legacy workers handle ping without entering the mutating
+            # execute dispatcher. An unknown operation on those workers can
+            # reap aged stages before it reports an unsupported operation.
+            # Never discover support by trying worker_status directly.
+            capabilities = await call_backup("ping", timeout=2)
+            protocol = capabilities.get("worker_status_protocol") if isinstance(capabilities, dict) else None
+            if type(protocol) is int and protocol == 1:
+                worker = _validated_worker_status(await call_backup("worker_status", timeout=5))
         except (RuntimeError, OSError, ValueError):
             pass
     totals = _storage_totals(item["bytes"] for item in items)
