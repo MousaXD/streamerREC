@@ -54,7 +54,7 @@ jobs:
           trap 'rm -rf -- "$fixture"' EXIT
           chmod 755 "$fixture"
           git archive HEAD | tar -x -C "$fixture"
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="$fixture",target=/src,readonly --tmpfs /tmp:rw,exec,mode=1777,size=128m -w /src -e RECORDINGS_DIR=/tmp/fixture -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python streamerrec-bigo-audit -m unittest discover -s tests -p "test_*.py" -v
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="$fixture",target=/src,readonly --tmpfs /tmp:rw,exec,mode=1777,size=512m -w /src -e RECORDINGS_DIR=/tmp/fixture -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python streamerrec-bigo-audit -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Offline viewer and media integration smoke
         run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="${{ github.workspace }}/tests",target=/app/tests,readonly --tmpfs /tmp:rw,exec,mode=1777,size=128m -e RECORDINGS_DIR=/tmp/fixture --entrypoint python streamerrec-bigo-audit tests/smoke_live_features.py

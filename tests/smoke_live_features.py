@@ -99,17 +99,26 @@ else: sys.exit(1)
         assert next(c for c in req('/api/channels') if c['id']==bigo)['url']=='https://www.bigo.tv/fixture123'
         assert next(c for c in req('/api/channels') if c['id']==cid)['url']=='https://www.tiktok.com/@fixture/live'
         print('Platform templates, one-time pairing, scoped cookie storage, replay denial: PASS',flush=True)
-        rid=None; live_samples=0
+        rid=None; live_samples=0; drain_enabled=False
         deadline=time.monotonic()+55
         while time.monotonic()<deadline:
             channel=next(c for c in req('/api/channels') if c['id']==cid)
             rid=rid or channel.get('rec_id') or channel.get('last_rec_id')
             if rid:
                 d=req('/api/recordings/'+rid+'/viewers'); live_samples=max(live_samples,d['summary']['samples'])
+                if not drain_enabled and d['status']=='recording' and live_samples>=2:
+                    req('/api/operations/maintenance',401,auth=False)
+                    gate=req('/api/operations/maintenance')
+                    assert not gate['enabled']
+                    gate=req('/api/operations/maintenance',method='POST',body={'enabled':True,'confirm':True,'expected_generation':gate['generation']})
+                    assert gate['enabled'] and not gate['ready'] and gate['active_recordings']>=1
+                    req('/api/channels/'+cid+'/record',409,method='POST')
+                    drain_enabled=True
                 if d['status']=='completed': break
                 assert d['status']!='error',req('/api/recordings/'+rid+'/log')
             time.sleep(.7)
         else: raise RuntimeError('Recording did not finish')
+        assert drain_enabled, 'Fixture never exercised drain during active media capture'
         assert d['summary']['samples']>=2,d
         assert all(p.get('source')=='tiktok-room-info' for p in d['samples']),d
         assert d['viewer_attempts']>=d['summary']['samples']
@@ -124,12 +133,24 @@ else: sys.exit(1)
         assert indexed['viewer_summary']['peak_viewers']==d['summary']['peak_viewers'] and 'viewer_samples' not in indexed
         req('/api/recordings/'+rid+'/viewers',401,auth=False)
         print('Real FFmpeg media capture, sampled viewer curve, peak timestamp, authenticated MP4 range: PASS',flush=True)
+        gate=req('/api/operations/maintenance')
+        for _ in range(20):
+            if gate['ready']: break
+            time.sleep(.25);gate=req('/api/operations/maintenance')
+        assert gate['enabled'] and gate['ready'] and gate['active_recordings']==0
+        print('Maintenance drain blocked new capture without stopping existing media: PASS',flush=True)
         req('/api/platform-accounts/tiktok',method='DELETE'); assert not stored.exists()
         stop(); start()
         token=req('/api/account/login',method='POST',body={'username':'fixture','password':password},auth=False)['token']
         restored=req('/api/recordings/'+rid+'/viewers'); assert restored['samples']==d['samples']
         assert restored['summary']==d['summary'] and restored['playable']
         assert restored['likes']==d['likes']
+        persisted=req('/api/operations/maintenance')
+        assert persisted['enabled'] and persisted['generation']==gate['generation']
+        req('/api/operations/maintenance',409,method='POST',body={'enabled':False,'confirm':True,'expected_generation':0})
+        released=req('/api/operations/maintenance',method='POST',body={'enabled':False,'confirm':True,'expected_generation':persisted['generation']})
+        assert not released['enabled'] and released['generation']==persisted['generation']+1
+        print('Maintenance drain persisted across restart and required explicit generation-matched release: PASS',flush=True)
         print('Recording, viewer and like rate timelines survived restart; session disconnect persisted: PASS',flush=True)
     except BaseException:
         stop();log.seek(0);print(log.read()[-5000:],file=sys.stderr);raise
