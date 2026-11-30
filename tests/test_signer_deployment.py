@@ -138,8 +138,38 @@ test -z "${FIXTURE_FAIL_ACL:-}" || exit 43
         before = self.calls()
         checked = self.run_installer('--check')
         self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertNotIn('unverified', checked.stderr)
         self.assertEqual(self.calls()[len(before):], ['docker', 'docker', 'docker'])
+        self.assertEqual(self.run_installer('--check-strict').returncode, 0)
         self.assertNotEqual(self.run_installer('--check', FIXTURE_MISSING_IMAGE='1').returncode, 0)
+        self.assert_no_staging()
+
+    def test_binary_digest_is_verified_without_enrolling_legacy_assets(self):
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        signer = self.root / '.local-signer'
+        marker = signer / 'revision'
+        binary = signer / 'ttl-live-api'
+        installed = marker.read_bytes()
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest().encode()
+        self.assertEqual(installed.splitlines()[1], b'binary_sha256=' + digest)
+        binary.write_bytes(b'changed binary')
+        for option in ('--check', '--check-strict'):
+            result = self.run_installer(option)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('binary checksum', result.stderr)
+        binary.write_bytes(b'fixture binary')
+        marker.write_bytes(installed.splitlines()[0] + b'\nbinary_sha256=bad\n')
+        self.assertIn('Invalid signer binary digest', self.run_installer('--check').stderr)
+        legacy = installed.splitlines()[0] + b'\n'
+        marker.write_bytes(legacy)
+        result = self.run_installer('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('binary digest is unverified', result.stderr)
+        result = self.run_installer('--check-strict')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('strict check requires', result.stderr)
+        self.assertEqual(marker.read_bytes(), legacy)
         self.assert_no_staging()
 
     def test_check_rejects_missing_or_inconsistent_assets(self):

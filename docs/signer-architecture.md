@@ -136,8 +136,13 @@ handshakes to local 403; an upstream failure after headers may appear only
 as EOF. Never infer an upstream cause from the local status alone.
 No redirect, retry, session rotation or new bootstrap is initiated by this
 collector. Headers, error bodies and the bearer key are not logged. Local
-HTTP classification is not a durable refusal latch; backend policy must
-handle the typed refusal and retain the manual startup policy.
+HTTP classification is not a broker-wide durable refusal latch. As of
+StreamRec `cfe7f8c`, the backend records broker_refused or
+broker_rate_limited on the recording and excludes that recording from
+future signer attempts, including settings toggles. It requests a durable
+state save. This is not a global identity/bootstrap latch: another
+recording may still be selected, and the broker has no persistent refusal
+record. Retain the manual startup policy.
 
 Source: [relays.rs:19–77](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-api/src/limiter/relays.rs#L19-L77),
 [main.rs:53–99](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-api/src/main.rs#L53-L99),
@@ -151,31 +156,119 @@ source. Guest bootstrap, discovery and headless signing construct reqwest
 clients; the corresponding manifests disable default features and do not
 explicitly enable system-proxy. No explicit proxy builder was found in these
 paths. Compose proxy environment variables alone therefore do not prove
-that every HTTP client uses the egress proxy. The lockfile and source audit
-do not establish the final feature-unified executable behavior; a future
-offline build/feature audit and local mock-proxy tests should establish
-fail-closed routing without contacting TikTok. Do not add a direct route or
-relax isolation to address proxy failures.
+that every HTTP client uses the egress proxy.
+
+### Cycle 5 offline feature resolution
+
+The exact pinned source was fetched into a separate ignored shallow
+checkout (10 MiB), verified at the installer SHA, and inspected without
+compiling. Cargo 1.97.1 successfully resolved the existing cached locked
+dependency graph using:
+
+```sh
+CARGO_NET_OFFLINE=true cargo tree --locked --offline -p ttl-live-api -e features -i reqwest
+```
+
+The result was reqwest 0.13.5 with only __rustls, __tls, gzip and
+rustls-no-provider in the selected package's feature graph. No
+system-proxy or default feature appeared. The workspace and discovery/
+headless manifests explicitly disable default features. The source
+search for explicit HTTP Proxy builders in the discovery/bootstrap and
+headless paths found none. This is stronger than the earlier static
+manifest observation: the resolved feature graph does not establish
+environment-based proxy discovery. It is not inspection of a running
+binary, nor a measured network route. Existing image and Docker
+isolation were not changed. Do not add a direct route or relax isolation
+to address proxy failures.
 
 Source: [discovery Cargo.toml:9–19](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-discovery/Cargo.toml#L9-L19),
 [headless Cargo.toml](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-sign-headless/Cargo.toml),
 [identity.rs:32–42](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-discovery/src/identity.rs#L32-L42),
 [ttl-live-ws/lib.rs:185–208](https://github.com/MousaXD/tiktok-signer/blob/e7866d477bc169b63354e20fd22a6db24e64bb22/crates/ttl-live-ws/src/lib.rs#L185-L208).
 
-StreamRec's installer verifies the source checkout revision and SDK digest;
-its read-only --check validates the completion marker, SDK digest, executable
-bit, key consistency, network and local image. The marker is an installation
-completion record, not cryptographic attestation of the installed executable.
-An interrupted replacement invalidates the marker; do not start until the
-assets have been checked. The check is point-in-time and does not enforce
-future network state. Keep the audit checkout out of deployment assets,
-Git and Docker build contexts.
+### Future fail-closed mock verification (not yet executed)
+
+Before proposing a new broker pin, make HTTP proxy selection explicit
+for every bootstrap, discovery and headless client in the engagement
+deployment. Missing/invalid proxy configuration must reject the operation
+before any network I/O. Use one validated fixed proxy policy, not an
+environment-dependent direct fallback. Keep the current socket proxy
+constraint and reject redirects outside the approved destination policy.
+Add test-only endpoint injection rather than new runtime flags that permit
+arbitrary destinations. A disposable network-none test namespace can run
+a loopback mock proxy and a distinct loopback TLS origin with fixture
+certificates trusted only by the test client; do not disable TLS
+verification. No real provider DNS, hostnames, requests, keys or cookies
+are needed.
+
+The offline verification matrix should assert:
+
+- Every bootstrap/discovery/signing HTTP request and the engagement
+  WebSocket uses the intended mock proxy; a direct origin listener observes
+  zero bypass attempts. Assert destinations and CONNECT handling at the
+  proxy, not raw credential values or request payload logs.
+- Missing, malformed, unreachable or refusing proxy, redirect to a
+  disallowed destination, and TLS verification failure produce bounded
+  errors without fallback, repeated bootstrap or connection retries.
+- Synthetic refusal at bootstrap and handshake stops attempts, and
+  ambiguous local 403/429 is conservatively classified without claiming
+  its upstream origin. After streaming headers, an ambiguous EOF must
+  not create a fresh anonymous identity.
+- Retain per-request timeouts and size bounds; test connection cancellation,
+  permit release, stalled streams and failure with no orphan children.
+
+### Multiroom and reboot acceptance gates
+
+Keep the currently configured global/per-customer relay limit of one and
+restart policy disabled. A future multiroom design must have a single
+bounded scheduler, verified creator/room ownership per stream, separate
+deduplication/coverage state, explicit global and per-customer permits,
+bounded queues and fair admission. Tests should exercise two synthetic
+rooms with overlapping message IDs, conflicting room data, rate-limited
+admission, cancellation and permit release without counting unobserved
+intervals or mixing rooms. Increased limits require measured CPU, memory
+and provider-policy evidence, not just passing protocol fixtures.
+
+A reboot-safe refusal policy needs durable broker-wide admission state
+written before bootstrap, with interrupted/uncertain attempts treated
+conservatively as blocked. Explicit refusal at any stage must stop new
+identity/bootstrap attempts; a crash before recording the response must
+not reset permission. A future manual resolution workflow would need
+documented provider authorization, no automated identity rotation, and
+tests for refusal, timeout, restart, missing/corrupt state and failed
+durable writes. No automatic re-enable on time expiry, new recording,
+configuration toggle or reboot should clear a broker-wide refusal.
+The per-recording latch in StreamRec does not meet this broader contract.
+Until the gate is implemented and tested, do not enable automatic boot
+or failure restarts or expand concurrency.
+
+### Installer integrity and migration
+
+StreamRec's installer verifies the source checkout revision and SDK digest,
+and now hashes the staged binary before replacing assets. The completion
+marker is published last with the pinned revision and binary SHA256.
+Both read-only checks verify the recorded digest when present, along with
+the SDK digest, executable bit, key consistency, network and local image.
+`--check-strict` requires the binary digest. The older one-line marker
+is accepted by `--check` with an explicit unverified-binary warning;
+there is no automatic enrollment or rewrite of existing binaries. Strict
+verification requires a future authorized pinned reinstall. The old
+installer's exact one-line marker check would reject the new format after
+source rollback; do not rewrite a marker to bypass strict verification.
+
+This is local installation-integrity evidence, not independent cryptographic
+attestation of the compiler, source-to-binary relationship or an adversary
+able to replace both binary and marker. An interrupted replacement
+invalidates the marker; do not start until the assets have been checked.
+The check is point-in-time and does not enforce future network state.
+Keep audit checkouts out of deployment assets, Git and Docker build
+contexts.
 
 No Rust compilation or tests were run: the host filesystem was 95% full,
 and a locked build could consume substantial additional storage. The source
 checkout was clean and matched the installer pin. There is no source or
 runtime evidence from this audit that live gifts are currently delivered,
 that all room activity is observed, or that a reboot-safe refusal latch
-exists. A future fork change should be reviewed and tested locally with
-synthetic protocol fixtures and a bounded mock network before changing the
-production pin; no live refusal or guest-bootstrap attempts are needed.
+exists. The offline Cargo feature query is not a compiled mock test.
+No fork or production pin was changed; the proposed mock matrix and
+admission gates remain unimplemented.
