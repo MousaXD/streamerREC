@@ -121,7 +121,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
 /* ── Recordings ── */
 .rec-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
 .rec-card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
-.rec-thumb{position:relative;aspect-ratio:16/9;background:var(--panel2);display:grid;place-items:center;color:var(--mut);cursor:pointer}
+.rec-thumb{position:relative;width:100%;aspect-ratio:16/9;background:var(--panel2);display:grid;place-items:center;color:var(--mut);cursor:pointer}.rec-thumb:focus-visible{outline-offset:-3px}
 .rec-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:var(--panel2)}.rec-thumb img[hidden]{display:none}.rec-labels{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}.rec-labels span{font-size:11px;padding:3px 6px;border:1px solid var(--line2);border-radius:5px;color:var(--mut)}.rec-thumb svg{width:34px;height:34px;opacity:.4}
 .rec-thumb .dur{position:absolute;bottom:8px;right:8px;font-family:var(--mono);font-size:10px;background:rgba(0,0,0,.7);color:#fff;padding:2px 6px;border-radius:5px}
 .rec-thumb .fav{position:absolute;top:8px;right:8px;width:26px;height:26px;border-radius:7px;background:rgba(0,0,0,.55);display:grid;place-items:center;color:#fbbf24}
@@ -222,9 +222,9 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
     <div class="toolbar">
       <div class="search">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
-        <input id="q" placeholder="Search channels…" oninput="renderChannels()">
+        <input id="q" aria-label="Search channels" placeholder="Search channels…" oninput="renderChannels()">
       </div>
-      <select class="sel" id="sortSel" onchange="renderChannels()">
+      <select class="sel" id="sortSel" aria-label="Sort channels" onchange="renderChannels()">
         <option value="custom">Custom order</option>
         <option value="name">Name A-Z</option>
         <option value="platform">Platform</option>
@@ -236,7 +236,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>Add Channel
       </button>
     </div>
-    <div class="scroll"><div class="grid" id="grid"></div></div>
+    <div class="scroll"><p id="channelNotice" class="error-note" role="status" hidden></p><div class="grid" id="grid"></div></div>
   </div>
 
   <!-- RECORDINGS -->
@@ -247,10 +247,10 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
       <input class="sel" id="libraryDay" type="date" aria-label="Recording date (local time)" title="Filter by recording date" onchange="renderRecordings()" hidden>
       <div class="search">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
-        <input id="rq" placeholder="Search accounts…" oninput="renderRecordings()">
+        <input id="rq" aria-label="Search accounts" placeholder="Search accounts…" oninput="renderRecordings()">
       </div>
       <div class="tb-spacer"></div>
-      <select class="sel" id="recSort" onchange="renderRecordings()"><option value="recent">Newest</option><option value="duration">Total duration</option><option value="count">Most recordings</option><option value="name">Account name</option><option value="peak">Peak viewers</option><option value="played">Recently played</option><option value="broadcast">Group by broadcast</option></select><span style="font-size:12px;color:var(--mut)" id="recCount"></span>
+      <select class="sel" id="recSort" aria-label="Sort library" onchange="renderRecordings()"><option value="recent">Newest</option><option value="duration">Total duration</option><option value="count">Most recordings</option><option value="name">Account name</option><option value="peak">Peak viewers</option><option value="played">Recently played</option><option value="broadcast">Group by broadcast</option></select><span style="font-size:12px;color:var(--mut)" id="recCount" role="status"></span>
     </div>
     <div class="toolbar" id="libraryTools" hidden><select class="sel" id="libraryCollection" aria-label="Collection" onchange="renderRecordings()"><option value="">All collections</option></select><select class="sel" id="libraryTag" aria-label="Tag" onchange="renderRecordings()"><option value="">All tags</option></select><label><input type="checkbox" id="libraryThumbnails" onchange="renderRecordings()"> Thumbnails</label></div><div class="scroll" id="libraryScroll"><div id="libraryHead"></div><div id="libraryGroups"></div><div class="rec-grid" id="recGrid" hidden></div></div>
   </div>
@@ -550,14 +550,14 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
   </div>
 </div>
 
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <script>
 const API='';
 let channels={}, recs={}, settings={}, acc={exists:false,authed:false}, hardened=false;
 let pollTimer=null, logCh=null, playerId=null, playerData=null, pendingSeek=null, pairTimer=null;
-let channelPollBusy=false,channelReceivedAt=0,channelPollFailed=false,playerRequest=null,playerGeneration=0,playerMediaError=false,playerFetchFailed=false;
-let libraryAccounts=[], libraryAccount=null, librarySelected=null, libraryRequest=0, libraryLoaded=false;
+let channelPollBusy=false,channelReceivedAt=0,channelPollFailed=false,channelLoaded=false,playerRequest=null,playerGeneration=0,playerMediaError=false,playerFetchFailed=false;
+let libraryAccounts=[], libraryAccount=null, librarySelected=null, libraryRequest=0, libraryLoaded=false,libraryController=null;
 let backupData=null,backupLoading=false,backupGeneration=0,backupDraft="",backupRemotes=[],backupFolderData=null,backupFolderRequest=0,backupFolderPath=null,backupSelected=new Set(),backupMirrorDraft=[],backupCatalogData=null;
 let authGeneration=0, libraryDetailLoaded=false, libraryError=null;
 let labelsId=null,thumbnailObserver=null,thumbnailBusy=false,thumbnailQueue=[],playerAuthGeneration=-1,playerPlayed=false,playerLastSave=0,playerLastSeconds=null;
@@ -616,7 +616,7 @@ function card(ch){
   ${(confirmedLive||isRec)?`<div class="live-metrics"><span class="viewer-chip">${visibleViewerCount(ch)==null?'—':fmtViews(visibleViewerCount(ch))} <small>${visibleViewerCount(ch)==null?'viewers unavailable':`checked ${viewerAge(ch)}s ago${channelPollFailed?' · refresh failed':''}`}</small></span>${ch.viewer_peak!=null?`<span class="viewer-peak">Peak ${fmtViews(ch.viewer_peak)}</span>`:''}</div>`:''}
   ${isRec?`<div class="metrics">${ch.rec_engine==='streamlink'?'<span class="metric">Streamlink fallback</span>':''}<span class="metric">⏱ ${fmtDur(ch.rec_started)}</span><span class="metric">⚡ ${esc(ch.rec_speed||'—')}</span><span class="metric">💾 ${fmtB(ch.rec_bytes)}</span></div>`:''}
   <div class="cact">
-    <div class="cact-l"><div class="sw ${mon?'on':''}" onclick="tglMon('${ch.id}')"></div>${mon?'Active':'Paused'}</div>
+    <div class="cact-l"><button type="button" class="sw ${mon?'on':''}" role="switch" aria-label="Monitor ${esc(name)}" aria-checked="${mon}" onclick="tglMon('${ch.id}')"></button>${mon?'Active':'Paused'}</div>
     <div class="cact-r">
       ${isRec
         ?`<button class="ibtn rec-on" title="Stop" onclick="stopCh('${ch.id}')"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>`
@@ -639,17 +639,21 @@ function renderChannels(){
   list.sort(cmp[s]||cmp.custom);
   const live=list.some(c=>(c.is_live&&c.live_check_status!=='unknown')||(c.rec_status==='recording'&&c.rec_bytes>0));
   $('liveDot').classList.toggle('on',live);
-  $('grid').innerHTML=list.length?list.map(card).join(''):
-    `<div class="empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/></svg><b>No channels</b><span>Click "Add Channel" to start monitoring streams.</span></div>`;
+  const notice=$('channelNotice'),noticeText=channelPollFailed&&!(acc.exists&&!acc.authed)?(channelLoaded?'Could not refresh channels. Showing last received data.':'Could not load channels. Retrying automatically.'):'';
+  notice.hidden=!noticeText;if(notice.textContent!==noticeText)notice.textContent=noticeText;
+  const grid=$('grid'),focused=grid.contains(document.activeElement)?document.activeElement.getAttribute('onclick'):null;
+  const markup=list.length?list.map(card).join(''):
+    `<div class="empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/></svg><b>${acc.exists&&!acc.authed?'Sign in to view channels':channelLoaded?(q?'No matching channels':'No channels'):channelPollFailed?'Channels unavailable':'Loading channels…'}</b>${channelLoaded&&!q?'<span>Click "Add Channel" to start monitoring streams.</span>':''}</div>`;
+  grid.innerHTML=markup;if(focused)[...grid.querySelectorAll('button[onclick]')].find(b=>b.getAttribute('onclick')===focused)?.focus({preventScroll:true})
 }
-async function fetchChannels(){if(channelPollBusy){renderChannels();return}if(acc.exists&&!acc.authed)return;const generation=authGeneration;channelPollBusy=true;try{const l=await api('/api/channels',{signal:AbortSignal.timeout(10000)});if(generation!==authGeneration)return;channels={};l.forEach(c=>channels[c.id]=c);channelReceivedAt=performance.now();channelPollFailed=false;renderChannels()}catch{if(generation===authGeneration){channelPollFailed=true;renderChannels()}}finally{channelPollBusy=false}}
+async function fetchChannels(){if(channelPollBusy){renderChannels();return}if(acc.exists&&!acc.authed)return;const generation=authGeneration;channelPollBusy=true;try{const l=await api('/api/channels',{signal:AbortSignal.timeout(10000)});if(generation!==authGeneration)return;channels={};l.forEach(c=>channels[c.id]=c);channelReceivedAt=performance.now();channelPollFailed=false;channelLoaded=true;renderChannels()}catch{if(generation===authGeneration){channelPollFailed=true;renderChannels()}}finally{channelPollBusy=false}}
 async function fetchSlots(){try{const d=await api('/api/health');$('slots').textContent=`${d.active}/${d.pi_mode?3:6}`} catch{}}
 
 const checkingChannels=new Set();
 async function checkChannel(id,btn){if(checkingChannels.has(id))return;checkingChannels.add(id);btn.disabled=true;try{const d=await api(`/api/channels/${id}/refresh`,{method:'POST'});toast(d.live_check_status==='unknown'?'Live status unverified; monitoring will continue.':d.is_live?'Live stream found':'No live stream detected');await fetchChannels()}catch(e){toast(e.message,true)}finally{checkingChannels.delete(id);btn.disabled=false}}
 async function recCh(id){try{await api(`/api/channels/${id}/record`,{method:'POST'});toast('Recording requested; waiting for stream data');fetchChannels()}catch(e){toast(e.message||'Failed',true)}}
 async function stopCh(id){try{await api(`/api/channels/${id}/stop`,{method:'POST'});toast('Stopping…');fetchChannels()}catch(e){toast(e.message,true)}}
-async function tglMon(id){const c=channels[id];if(!c)return;try{await api(`/api/channels/${id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({monitoring:c.monitoring===false})});fetchChannels()}catch{}}
+async function tglMon(id){const c=channels[id];if(!c)return;try{await api(`/api/channels/${id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({monitoring:c.monitoring===false})});fetchChannels()}catch(e){toast(e.message,true)}}
 async function delCh(){const id=$('chId').value;if(!confirm('Remove this channel?'))return;try{await api(`/api/channels/${id}`,{method:'DELETE'});delete channels[id];renderChannels();closeCh();toast('Removed')}catch(e){toast(e.message,true)}}
 
 /* add modal */
@@ -699,16 +703,26 @@ function resetLibraryFilters(){$('libraryDay').value='';$('libraryCollection').v
 function openLibraryRoot(){resetLibraryFilters();librarySelected=null;libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
 function openLibraryAll(){resetLibraryFilters();librarySelected='all';libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
 function openLibraryAccount(id){if(!/^[a-f0-9]{24}$/.test(id))return;resetLibraryFilters();librarySelected=id;libraryAccount=libraryAccounts.find(a=>a.id===id)||null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
-async function fetchRecordings(){
+async function fetchRecordings(poll=false){
   if(acc.exists&&!acc.authed)return;
+  if(poll&&libraryController)return;
+  libraryController?.abort();
+  const controller=new AbortController();libraryController=controller;
+  const timeout=setTimeout(()=>controller.abort(),30000);
   const request=++libraryRequest,id=librarySelected;
   try{
-    if(id){const d=await api(id==='all'?'/api/library/all':'/api/library/'+id+'/recordings');if(request!==libraryRequest||librarySelected!==id)return;if(libraryDetailLoaded&&!libraryError&&JSON.stringify(recs)===JSON.stringify(d.recordings)&&JSON.stringify(libraryAccount)===JSON.stringify(d.account))return;libraryAccount=d.account;recs=d.recordings;libraryDetailLoaded=true;}
-    else{const d=await api('/api/library');if(request!==libraryRequest||librarySelected!==null)return;libraryAccounts=d.accounts;libraryLoaded=true;recs=[];}
+    if(id){const d=await api(id==='all'?'/api/library/all':'/api/library/'+id+'/recordings',{signal:controller.signal});if(request!==libraryRequest||librarySelected!==id)return;if(libraryDetailLoaded&&!libraryError&&JSON.stringify(recs)===JSON.stringify(d.recordings)&&JSON.stringify(libraryAccount)===JSON.stringify(d.account))return;libraryAccount=d.account;recs=d.recordings;libraryDetailLoaded=true;}
+    else{const d=await api('/api/library',{signal:controller.signal});if(request!==libraryRequest||librarySelected!==null)return;if(libraryLoaded&&!libraryError&&JSON.stringify(libraryAccounts)===JSON.stringify(d.accounts))return;libraryAccounts=d.accounts;libraryLoaded=true;recs=[];}
     libraryError=null;renderRecordings();
-  }catch(e){if(request!==libraryRequest)return;if(id&&e.message==='Account library not found'){openLibraryRoot();return}libraryError='Could not load recordings. Check your connection and retry.';renderRecordings()}
+  }catch(e){if(request!==libraryRequest)return;if(id&&e.message==='Account library not found'){openLibraryRoot();return}const loaded=id?libraryDetailLoaded:libraryLoaded,error=loaded?'Could not refresh recordings. Showing last received data.':'Could not load recordings. Check your connection and retry.';if(libraryError!==error){libraryError=error;renderRecordings()}}
+  finally{clearTimeout(timeout);if(libraryController===controller)libraryController=null}
 }
 function renderLibraryAccounts(q){
+  if(!libraryLoaded){
+    $('recCount').textContent='';$('libraryHead').innerHTML='<div class="library-header"><h1>Recording library</h1></div>';
+    $('libraryGroups').innerHTML=acc.exists&&!acc.authed?'<div class="library-empty">Sign in to view recordings.</div>':libraryError?'<div class="library-empty" role="status">'+esc(libraryError)+' <button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></div>':'<div class="library-empty" role="status">Loading library…</div>';
+    return;
+  }
   let rows=libraryAccounts.filter(a=>!q||[a.name,a.handle,a.platform].some(v=>String(v||'').toLowerCase().includes(q)));
   const sort=$('recSort').value,cmp={recent:(a,b)=>(b.latest_at||0)-(a.latest_at||0),duration:(a,b)=>b.duration_seconds-a.duration_seconds,count:(a,b)=>b.recordings-a.recordings,name:(a,b)=>a.name.localeCompare(b.name),peak:(a,b)=>(b.peak_viewers??-1)-(a.peak_viewers??-1)};
   rows.sort((a,b)=>a.platform.localeCompare(b.platform)||(cmp[sort]||cmp.recent)(a,b)||a.name.localeCompare(b.name));
@@ -755,7 +769,7 @@ function observeThumbnails(){
 }
 function renderRecordings(){
   resetThumbnails();const q=($('rq').value||'').toLowerCase(),detail=!!librarySelected;$('libraryTools').hidden=!detail;
-  $('creatorCompare').hidden=detail;$('libraryBack').hidden=!detail;$('libraryAll').hidden=librarySelected==='all';$('libraryDay').hidden=!detail;$('rq').placeholder=detail?'Search recordings…':'Search accounts…';$('libraryGroups').hidden=detail;$('recGrid').hidden=!detail;
+  $('creatorCompare').hidden=detail;$('creatorCompare').disabled=!libraryLoaded;$('libraryBack').hidden=!detail;$('libraryAll').hidden=librarySelected==='all';$('libraryDay').hidden=!detail;$('rq').placeholder=detail?'Search recordings…':'Search accounts…';$('rq').setAttribute('aria-label',detail?'Search recordings':'Search accounts');$('libraryGroups').hidden=detail;$('recGrid').hidden=!detail;
   const sort=$('recSort');for(const option of sort.options){option.hidden=detail&&['count','name'].includes(option.value)||!detail&&['played','broadcast'].includes(option.value);if(option.value==='duration')option.textContent=detail?'Longest':'Total duration'}
   if(!detail){$('recGrid').innerHTML='';renderLibraryAccounts(q);return}
   const a=libraryAccount;
@@ -776,12 +790,12 @@ function renderRecordings(){
     const heading=grouped&&previousGroup!==group?`<div class="library-date">${esc(r.channel_display_name||r.account_username||'Recording')} · ${r.broadcast_key?'Identified broadcast · '+groupCounts.get(group)+' file(s)':r.is_clip?'Clip':'Broadcast not identified'}</div>`:'';
     previousGroup=group;
     return heading+`<div class="rec-card">
-    <div class="rec-thumb" onclick="openPlayer('${r.id}')" title="Open player and viewer timeline">
+    <button type="button" class="rec-thumb" onclick="openPlayer('${r.id}')" aria-label="Open player for ${esc(r.filename||r.id)}" title="Open player and viewer timeline">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/><path d="M10 12l4 3-4 3z"/></svg>
       ${$('libraryThumbnails').checked&&r.local_available!==false?`<img hidden alt="" data-src="/api/recordings/${encodeURIComponent(r.id)}/thumbnail">`:''}
       ${r.is_favorite?`<span class="fav"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></span>`:''}
       <span class="dur">${dur==='—'?size:dur+' · '+size}</span>
-    </div>
+    </button>
     <div class="rec-body">
       <div class="rec-name" title="${esc(r.filename||'')}">${esc(r.filename||r.id)}</div>
       <div class="rec-meta"><span class="rec-status ${r.status}">${r.status}</span><span>${esc(r.channel_display_name||'')}</span><span>${new Date((r.created_at||0)*1e3).toLocaleDateString()}</span></div>${r.backup?`<div class="backup-tag ${esc(r.backup_status)}">${esc(backupLabel(r.backup_status))}${r.local_available===false?(r.backup_playback?' · Play from backup':' · Restore to play'):''}</div>`:''}
@@ -792,15 +806,15 @@ function renderRecordings(){
       <button class="ibtn" title="Edit tags and collections" onclick="openLabels('${r.id}')">#</button>
       <button class="ibtn" title="Download local file" ${r.local_available===false?'disabled':''} onclick="location='/api/download/${r.id}'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></button>
       <button class="ibtn" title="Player and viewer timeline" onclick="openPlayer('${r.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M10 8l6 4-6 4z"/></svg></button>
-      <button class="ibtn" title="Favorite" onclick="favRec('${r.id}',${!r.is_favorite})" style="${r.is_favorite?'color:var(--warn)':''}"><svg viewBox="0 0 24 24" fill="${r.is_favorite?'currentColor':'none'}" stroke="currentColor" stroke-width="2"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></button>
+      <button class="ibtn" title="Favorite" aria-pressed="${!!r.is_favorite}" onclick="favRec('${r.id}',${!r.is_favorite})" style="${r.is_favorite?'color:var(--warn)':''}"><svg viewBox="0 0 24 24" fill="${r.is_favorite?'currentColor':'none'}" stroke="currentColor" stroke-width="2"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></button>
       <button class="ibtn" title="Archive" ${r.backup?'disabled':''} onclick="archRec('${r.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 002 2h12a2 2 0 002-2V8M10 12h4"/></svg></button>
       <button class="ibtn" title="${r.backup?'Manage backup / remove local copy':'Backup or delete'}" style="color:var(--acc)" onclick="delRec('${r.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/></svg></button>
     </div></div>`;
-  }).join(''):'<div class="empty"><b>No saved recordings'+(q?' match your search':'')+'</b><span>Finished recordings for this account will appear here.</span></div>';
+  }).join(''):'<div class="empty"><b>'+(q||day||collection||tag?'No recordings match your filters.':'No saved recordings')+'</b><span>'+(q||day||collection||tag?'Change your filters to see more recordings.':'Finished recordings for this account will appear here.')+'</span></div>';
   observeThumbnails();
   if(libraryError)$('recGrid').insertAdjacentHTML('afterbegin','<p class="error-note">'+esc(libraryError)+' <button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></p>');
 }
-async function favRec(id,v){try{await api(`/api/recordings/${id}/favorite`,{method:'POST'});fetchRecordings()}catch{}}
+async function favRec(id,v){try{await api(`/api/recordings/${id}/favorite`,{method:'POST'});fetchRecordings()}catch(e){toast(e.message,true)}}
 async function archRec(id){try{await api(`/api/recordings/${id}/archive`,{method:'POST'});toast('Archived');fetchRecordings()}catch(e){toast(e.message,true)}}
 async function delRec(id){
   const rec=(Array.isArray(recs)?recs:[]).find(r=>r.id===id);
@@ -1211,7 +1225,7 @@ async function loadAcc(){
       try{await api('/api/channels');acc.authed=true}catch{acc.authed=false}}
   }catch{}
   renderAcc();
-  if(acc.exists&&!acc.authed)openAcc();
+  if(acc.exists&&!acc.authed){renderChannels();openAcc()}
   if(!acc.exists&&(hardened||!localStorage.streamrecGuestSkip))openAcc();
 }
 function renderAcc(){
@@ -1229,11 +1243,11 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){authGeneration++;closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;closeLabels();closeCreatorComparison();resetThumbnails();backupGeneration++;backupData=null;backupLoading=false;$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];backupCatalogData=null;$('backupCatalogRows').textContent='';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer();channels={};recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;libraryRequest++;renderChannels();renderRecordings()}
+function clearAccountViews(){authGeneration++;libraryRequest++;libraryController?.abort();libraryController=null;closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;closeLabels();closeCreatorComparison();resetThumbnails();backupGeneration++;backupData=null;backupLoading=false;$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];backupCatalogData=null;$('backupCatalogRows').textContent='';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer();channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}
-async function logoutAcc(){try{await api('/api/account/logout',{method:'POST'})}catch{}clearPasswordFields();clearAccountViews();acc.authed=false;renderAcc();closeAcc();openAcc()}
+async function logoutAcc(){try{await api('/api/account/logout',{method:'POST'})}catch{}clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();closeAcc();openAcc()}
 
 /* In-app job notifications; do not send recording metadata to external services. */
 let backupAlertSeen=null,backupAlertPolling=false,backupAlertAt=0;
@@ -1251,7 +1265,7 @@ function startPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval
   if(document.hidden)return;
   fetchSlots();if(acc.exists&&!acc.authed)return;fetchChannels();pollBackupAlerts();
   if(logCh&&$('logDrawer').classList.contains('open'))refreshLog();
-  if($('view-recordings').classList.contains('active'))fetchRecordings();
+  if($('view-recordings').classList.contains('active'))fetchRecordings(true);
   if(playerId&&(!playerData||playerFetchFailed||playerData.transcript_status==='running'||['starting','recording','finalizing'].includes(playerData.status)))refreshPlayer();
   if($('view-settings').classList.contains('active')&&$('pane-backup').style.display!=='none')loadBackup(false);
 },5000)}
