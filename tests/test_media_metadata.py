@@ -50,7 +50,8 @@ class MediaMetadataValidationTests(unittest.TestCase):
     def test_recovery_preserves_metadata_and_rejects_invalid_nested_fields(self):
         metadata = {'duration_seconds': 2, 'fps': 5, 'video_codec': 'h264', 'width': 64, 'height': 48}
         record = {'id': 'fixture', 'status': 'completed', 'created_at': 1,
-                  'filename': 'fixture.mp4', 'bytes': 123, 'media_metadata': metadata}
+                  'filename': 'fixture.mp4', 'bytes': 123, 'duration_seconds': 2,
+                  'media_metadata': metadata}
         receipt = {'bytes': 123, 'verified_at': 2, 'media': 'fixture.mp4'}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

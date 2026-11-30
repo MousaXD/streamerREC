@@ -34,6 +34,7 @@ Thumbs.db
 !squid.conf
 
 backup-control/
+.deployment-snapshots/
 
 # Local signer runtime, pinned SDK and private broker key
 .local-signer/

@@ -30,3 +30,5 @@
 # Keep nested development worktrees out even if a later allowlist expands.
 .agent-worktrees
 **/.agent-worktrees
+.deployment-snapshots
+**/.deployment-snapshots
