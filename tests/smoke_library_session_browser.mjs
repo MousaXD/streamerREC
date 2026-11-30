@@ -18,6 +18,11 @@ try {
     failLibrary=true;openLibraryAccount(fixtureAccount.id);await fetchRecordings();
     if(!$('recGrid').textContent.includes('Could not load')||$('recGrid').textContent.includes('No saved recordings'))throw Error('Failed request masqueraded as empty library');
     failLibrary=false;await fetchRecordings();if($('recGrid').querySelectorAll('.rec-card').length!==14)throw Error('14 recordings did not render');
+    fixtureRecordings[0].tags=['Music'];fixtureRecordings[0].collections=['Concerts'];fixtureRecordings[0].broadcast_key='fixture-room';fixtureRecordings[1].broadcast_key='fixture-room';await fetchRecordings();
+    $('libraryTag').value='Music';renderRecordings();if($('recGrid').querySelectorAll('.rec-card').length!==1)throw Error('Tag filter failed');
+    $('libraryTag').value='';$('libraryCollection').value='Concerts';renderRecordings();if($('recGrid').querySelectorAll('.rec-card').length!==1)throw Error('Collection filter failed');
+    $('libraryCollection').value='';$('recSort').value='broadcast';renderRecordings();if(!$('recGrid').textContent.includes('Identified broadcast · 2 file(s)'))throw Error('Broadcast grouping failed');
+    openLabels('0');if($('labelTags').value!=='Music'||$('labelCollections').value!=='Concerts')throw Error('Label edit initialization failed');closeLabels();
     signedIn=false;await fetchRecordings();if(acc.authed||!$('accOv').classList.contains('open')||$('accLogin').style.display!=='flex'||$('recGrid').querySelectorAll('.rec-card').length)throw Error('Expired session was not handled');
     $('alUser').value='fixture';$('alPass').value='synthetic';await loginAcc();await fetchRecordings();openLibraryAccount(fixtureAccount.id);await fetchRecordings();if(!acc.authed||$('recGrid').querySelectorAll('.rec-card').length!==14)throw Error('Re-login failed to restore library');
     document.body.dataset.librarySmoke='PASS';

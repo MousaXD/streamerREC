@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -70,6 +71,32 @@ def _identity(platform: str, url: str, fallback: str) -> str:
     return hashlib.sha256((platform.lower() + '\0' + url).encode()).hexdigest()[:24]
 
 
+def broadcast_key(record):
+    """Conservatively associate TikTok fragments with the same observed room.
+    No time-proximity guessing, no cross-creator merge, and no clip grouping.
+    """
+    if record.get('is_clip') or record.get('clip_duration_seconds') is not None:
+        return None
+    url=record.get('url')
+    if not isinstance(url,str) or str(record.get('platform','')).lower()!='tiktok':
+        return None
+    try:
+        parsed=urlsplit(url)
+        if parsed.hostname not in ('tiktok.com','www.tiktok.com') or not re.fullmatch(r'/@[A-Za-z0-9_.]{1,64}(?:/live)?/?',parsed.path):
+            return None
+    except ValueError:
+        return None
+    rooms=set()
+    for sample in record.get('viewer_samples',[])+record.get('like_samples',[]):
+        room=sample.get('room_id')
+        if isinstance(room,str) and re.fullmatch(r'[1-9][0-9]{0,29}',room):
+            rooms.add(room)
+    if len(rooms)!=1:
+        return None
+    account=_identity('TikTok',url,'')
+    return hashlib.sha256((account+'\0'+next(iter(rooms))).encode()).hexdigest()[:24]
+
+
 def _fallback_name(url: str, default: str) -> str:
     try:
         p = urlsplit(url)
@@ -90,13 +117,16 @@ def build_library(channels: dict, recordings: dict, media_exists, *, local_exist
             groups[key] = {'id': key, 'platform': platform, 'name': name or handle or _fallback_name(url or '', 'Unknown account'),
                            'handle': handle or _fallback_name(url or '', ''), 'monitoring': False,
                            'recordings': 0, 'live_recordings': 0, 'clips': 0, 'duration_seconds': 0.0,
-                           'unknown_durations': 0, 'bytes': 0, 'local_bytes': 0, 'backup_only': 0, 'latest_at': None, 'peak_viewers': None}
+                           'unknown_durations': 0, 'bytes': 0, 'local_bytes': 0, 'backup_only': 0, 'latest_at': None, 'peak_viewers': None, 'live_peak_viewers': None,
+                           'sampled_live_recordings': 0, 'live_viewer_samples': 0, 'known_live_seconds': 0.0,
+                           'unknown_live_durations': 0, 'identified_broadcasts': 0, 'unidentified_live_recordings': 0}
             members[key] = []
         g = groups[key]
         if monitored:
             g['monitoring'] = True
         return g
 
+    broadcast_ids = {}
     channel_groups = {}
     for cid, c in channels.items():
         g = group(c.get('platform'), c.get('url'), cid, c.get('display_name'), c.get('username'), c.get('monitoring', True))
@@ -113,11 +143,25 @@ def build_library(channels: dict, recordings: dict, media_exists, *, local_exist
             g = group(r.get('platform'), r.get('url'), cid or rid, r.get('account_display_name'), r.get('account_username'))
         members[g['id']].append(r)
         g['recordings'] += 1
-        if r.get('is_clip') or r.get('clip_duration_seconds') is not None:
+        is_clip=bool(r.get('is_clip') or r.get('clip_duration_seconds') is not None)
+        if is_clip:
             g['clips'] += 1
         else:
             g['live_recordings'] += 1
         duration = media_duration(r.get('duration_seconds'))
+        if not is_clip:
+            key=broadcast_key(r)
+            if key:
+                broadcast_ids.setdefault(g['id'],set()).add(key)
+            else:
+                g['unidentified_live_recordings']+=1
+            if duration is None: g['unknown_live_durations']+=1
+            else: g['known_live_seconds']+=duration
+            observations=[s['viewers'] for s in r.get('viewer_samples',[]) if type(s.get('viewers')) is int and s['viewers']>=0]
+            if observations:
+                g['sampled_live_recordings']+=1
+                g['live_viewer_samples']+=len(observations)
+                g['live_peak_viewers']=max(g['live_peak_viewers'] or 0,max(observations))
         if duration is None:
             g['unknown_durations'] += 1
         else:
@@ -138,4 +182,6 @@ def build_library(channels: dict, recordings: dict, media_exists, *, local_exist
     rows = sorted(groups.values(), key=lambda g: (g['platform'].casefold(), -(g['latest_at'] or 0), g['name'].casefold()))
     for g in rows:
         g['duration_seconds'] = round(g['duration_seconds'], 3)
+        g['known_live_seconds'] = round(g['known_live_seconds'],3)
+        g['identified_broadcasts'] = len(broadcast_ids.get(g['id'],set()))
     return rows, members

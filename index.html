@@ -122,7 +122,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
 .rec-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
 .rec-card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
 .rec-thumb{position:relative;aspect-ratio:16/9;background:var(--panel2);display:grid;place-items:center;color:var(--mut);cursor:pointer}
-.rec-thumb svg{width:34px;height:34px;opacity:.4}
+.rec-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:var(--panel2)}.rec-thumb img[hidden]{display:none}.rec-labels{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}.rec-labels span{font-size:11px;padding:3px 6px;border:1px solid var(--line2);border-radius:5px;color:var(--mut)}.rec-thumb svg{width:34px;height:34px;opacity:.4}
 .rec-thumb .dur{position:absolute;bottom:8px;right:8px;font-family:var(--mono);font-size:10px;background:rgba(0,0,0,.7);color:#fff;padding:2px 6px;border-radius:5px}
 .rec-thumb .fav{position:absolute;top:8px;right:8px;width:26px;height:26px;border-radius:7px;background:rgba(0,0,0,.55);display:grid;place-items:center;color:#fbbf24}
 .rec-thumb .fav svg{width:13px;height:13px;opacity:1}
@@ -243,16 +243,16 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
   <div class="view" id="view-recordings">
     <div class="toolbar">
       <button class="btn btn-ghost" id="libraryBack" onclick="openLibraryRoot()" hidden>← Accounts</button>
-      <button class="btn btn-ghost" id="libraryAll" onclick="openLibraryAll()">All recordings</button>
+      <button class="btn btn-ghost" id="libraryAll" onclick="openLibraryAll()">All recordings</button><button class="btn btn-ghost" id="creatorCompare" onclick="openCreatorComparison()">Compare creators</button>
       <input class="sel" id="libraryDay" type="date" aria-label="Recording date (local time)" title="Filter by recording date" onchange="renderRecordings()" hidden>
       <div class="search">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
         <input id="rq" placeholder="Search accounts…" oninput="renderRecordings()">
       </div>
       <div class="tb-spacer"></div>
-      <select class="sel" id="recSort" onchange="renderRecordings()"><option value="recent">Newest</option><option value="duration">Total duration</option><option value="count">Most recordings</option><option value="name">Account name</option><option value="peak">Peak viewers</option></select><span style="font-size:12px;color:var(--mut)" id="recCount"></span>
+      <select class="sel" id="recSort" onchange="renderRecordings()"><option value="recent">Newest</option><option value="duration">Total duration</option><option value="count">Most recordings</option><option value="name">Account name</option><option value="peak">Peak viewers</option><option value="played">Recently played</option><option value="broadcast">Group by broadcast</option></select><span style="font-size:12px;color:var(--mut)" id="recCount"></span>
     </div>
-    <div class="scroll" id="libraryScroll"><div id="libraryHead"></div><div id="libraryGroups"></div><div class="rec-grid" id="recGrid" hidden></div></div>
+    <div class="toolbar" id="libraryTools" hidden><select class="sel" id="libraryCollection" aria-label="Collection" onchange="renderRecordings()"><option value="">All collections</option></select><select class="sel" id="libraryTag" aria-label="Tag" onchange="renderRecordings()"><option value="">All tags</option></select><label><input type="checkbox" id="libraryThumbnails" onchange="renderRecordings()"> Thumbnails</label></div><div class="scroll" id="libraryScroll"><div id="libraryHead"></div><div id="libraryGroups"></div><div class="rec-grid" id="recGrid" hidden></div></div>
   </div>
 
   <!-- SETTINGS -->
@@ -454,6 +454,22 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
   </div>
 </div>
 
+<!-- Creator comparison -->
+<div class="ov" id="compareOv" onclick="if(event.target===this)closeCreatorComparison()">
+  <div class="modal player-modal" role="dialog" aria-modal="true" aria-labelledby="compareTitle"><div class="player-head"><h2 id="compareTitle">Compare creators</h2><button class="btn btn-ghost" onclick="closeCreatorComparison()">Close</button></div>
+    <p class="helptext">Finished live recording files only, excluding clips. Measured duration is captured media time, not total broadcast time. Viewer peaks are observed values; sampling coverage varies. Only confirmed TikTok room IDs are grouped.</p><div id="compareRows" style="overflow:auto"></div>
+  </div>
+</div>
+<!-- Recording labels -->
+<div class="ov" id="labelsOv" onclick="if(event.target===this)closeLabels()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="labelsTitle"><h2 id="labelsTitle">Organize recording</h2>
+    <div class="fg"><label for="labelTags">Tags (one per line)</label><textarea id="labelTags" rows="4" maxlength="1300"></textarea></div>
+    <div class="fg"><label for="labelCollections">Collections (one per line)</label><textarea id="labelCollections" rows="4" maxlength="1300"></textarea></div>
+    <p class="helptext">Labels are saved with your recording metadata and included in the next backup sync.</p>
+    <div class="mact"><button class="btn btn-ghost" onclick="closeLabels()">Cancel</button><button class="btn btn-acc" id="labelsSave" onclick="saveLabels()">Save labels</button></div>
+  </div>
+</div>
+
 <!-- Playback and viewer analytics -->
 <div class="ov" id="playerOv" onclick="if(event.target===this)closePlayer()">
   <div class="modal player-modal" role="dialog" aria-modal="true" aria-labelledby="playerTitle">
@@ -470,7 +486,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
       <div id="likesMoments" class="peak-list"></div>
       <p class="chart-note">Rates are averages between actual cumulative room-like readings, not exact second-by-second events. The first reading is a baseline; long gaps, counter resets and counter-source changes are excluded. Click a rate interval to seek to its start.</p>
     </section>
-    <div class="player-actions"><a class="btn btn-ghost" id="playerDownload" href="#" hidden>Download original</a><button class="btn btn-acc" id="jumpPeak" onclick="jumpToPeak()" disabled>Jump to peak</button></div>
+    <div class="player-actions"><button class="btn btn-ghost" id="resumePlayback" onclick="resumePlayback()" hidden>Resume</button><a class="btn btn-ghost" id="playerDownload" href="#" hidden>Download original</a><button class="btn btn-acc" id="jumpPeak" onclick="jumpToPeak()" disabled>Jump to peak</button></div>
   </div>
 </div>
 
@@ -513,6 +529,7 @@ let channelPollBusy=false,channelReceivedAt=0,channelPollFailed=false,playerRequ
 let libraryAccounts=[], libraryAccount=null, librarySelected=null, libraryRequest=0, libraryLoaded=false;
 let backupData=null,backupLoading=false,backupGeneration=0,backupDraft="",backupRemotes=[],backupFolderData=null,backupFolderRequest=0,backupFolderPath=null,backupSelected=new Set(),backupMirrorDraft=[],backupCatalogData=null;
 let authGeneration=0, libraryDetailLoaded=false, libraryError=null;
+let labelsId=null,thumbnailObserver=null,thumbnailBusy=false,thumbnailQueue=[],playerAuthGeneration=-1,playerPlayed=false,playerLastSave=0,playerLastSeconds=null;
 const CONNECTOR_ID="nlbijnfgpedokplanlnhdjkbngfekdja";
 
 /* helpers */
@@ -647,14 +664,15 @@ async function refreshLog(){
 function libraryTime(seconds){const n=Math.max(0,Math.round(Number(seconds)||0));const h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;return h?h+'h '+m+'m':m?m+'m '+s+'s':s+'s'}
 function totalTime(a){return (a.unknown_durations?'≥ ':'')+libraryTime(a.duration_seconds)}
 function libraryTotals(rows){return rows.reduce((t,a)=>({recordings:t.recordings+a.recordings,live_recordings:t.live_recordings+a.live_recordings,clips:t.clips+a.clips,duration_seconds:t.duration_seconds+a.duration_seconds,unknown_durations:t.unknown_durations+a.unknown_durations,bytes:t.bytes+a.bytes,local_bytes:t.local_bytes+(a.local_bytes??a.bytes),backup_only:t.backup_only+(a.backup_only||0)}),{recordings:0,live_recordings:0,clips:0,duration_seconds:0,unknown_durations:0,bytes:0,local_bytes:0,backup_only:0})}
-function openLibraryRoot(){$('libraryDay').value='';librarySelected=null;libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
-function openLibraryAll(){$('libraryDay').value='';librarySelected='all';libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
-function openLibraryAccount(id){if(!/^[a-f0-9]{24}$/.test(id))return;$('libraryDay').value='';librarySelected=id;libraryAccount=libraryAccounts.find(a=>a.id===id)||null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
+function resetLibraryFilters(){$('libraryDay').value='';$('libraryCollection').value='';$('libraryTag').value=''}
+function openLibraryRoot(){resetLibraryFilters();librarySelected=null;libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
+function openLibraryAll(){resetLibraryFilters();librarySelected='all';libraryAccount=null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
+function openLibraryAccount(id){if(!/^[a-f0-9]{24}$/.test(id))return;resetLibraryFilters();librarySelected=id;libraryAccount=libraryAccounts.find(a=>a.id===id)||null;libraryDetailLoaded=false;libraryError=null;recs=[];$('rq').value='';$('recSort').value='recent';$('libraryScroll').scrollTop=0;renderRecordings();fetchRecordings()}
 async function fetchRecordings(){
   if(acc.exists&&!acc.authed)return;
   const request=++libraryRequest,id=librarySelected;
   try{
-    if(id){const d=await api(id==='all'?'/api/library/all':'/api/library/'+id+'/recordings');if(request!==libraryRequest||librarySelected!==id)return;libraryAccount=d.account;recs=d.recordings;libraryDetailLoaded=true;}
+    if(id){const d=await api(id==='all'?'/api/library/all':'/api/library/'+id+'/recordings');if(request!==libraryRequest||librarySelected!==id)return;if(libraryDetailLoaded&&!libraryError&&JSON.stringify(recs)===JSON.stringify(d.recordings)&&JSON.stringify(libraryAccount)===JSON.stringify(d.account))return;libraryAccount=d.account;recs=d.recordings;libraryDetailLoaded=true;}
     else{const d=await api('/api/library');if(request!==libraryRequest||librarySelected!==null)return;libraryAccounts=d.accounts;libraryLoaded=true;recs=[];}
     libraryError=null;renderRecordings();
   }catch(e){if(request!==libraryRequest)return;if(id&&e.message==='Account library not found'){openLibraryRoot();return}libraryError='Could not load recordings. Check your connection and retry.';renderRecordings()}
@@ -670,24 +688,66 @@ function renderLibraryAccounts(q){
   if(libraryError)$('libraryGroups').insertAdjacentHTML('afterbegin','<p class="error-note">'+esc(libraryError)+' <button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></p>');
   if(all.unknown_durations)$('libraryGroups').insertAdjacentHTML('beforeend',`<p class="library-sub">${all.unknown_durations} ${all.unknown_durations===1?'file has':'files have'} unknown duration. Totals include only measured media duration and may increase when analysis finishes.</p>`);
 }
+function closeCreatorComparison(){$('compareRows').textContent='';$('compareOv').classList.remove('open')}
+function openCreatorComparison(){
+  const accounts=libraryAccounts.filter(a=>a.live_recordings>0);
+  $('compareRows').innerHTML=accounts.length?'<table style="width:100%;text-align:left;border-collapse:collapse;font-size:12px"><thead><tr><th>Creator</th><th>Files</th><th>Capture time</th><th>Observed peak</th><th>Sampled files</th><th>Identified broadcasts</th></tr></thead><tbody>'+accounts.sort((a,b)=>(b.live_peak_viewers??-1)-(a.live_peak_viewers??-1)).map(a=>`<tr><td style="padding:10px 6px;border-bottom:1px solid var(--line)">${esc(a.name)}<br><small>${esc(a.platform)}</small></td><td>${a.live_recordings}</td><td>${a.unknown_live_durations?'≥ ':''}${libraryTime(a.known_live_seconds||0)}</td><td>${fmtViews(a.live_peak_viewers)}</td><td>${a.sampled_live_recordings||0}/${a.live_recordings}<br><small>${a.live_viewer_samples||0} samples</small></td><td>${a.identified_broadcasts||0}<br><small>${a.unidentified_live_recordings??a.live_recordings} unidentified files</small></td></tr>`).join('')+'</tbody></table>':'No finished live recordings to compare.';
+  $('compareOv').classList.add('open');
+}
+function labelOptions(id,field){
+  const select=$(id),old=select.value;
+  const labels=[...new Set((Array.isArray(recs)?recs:[]).flatMap(r=>Array.isArray(r[field])?r[field]:[]))].sort((a,b)=>a.localeCompare(b));
+  select.replaceChildren(new Option(field==='tags'?'All tags':'All collections',''),...labels.map(v=>new Option(v,v)));
+  if(labels.includes(old))select.value=old;
+}
+function closeLabels(){labelsId=null;$('labelTags').value='';$('labelCollections').value='';$('labelsOv').classList.remove('open')}
+function openLabels(id){const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);if(!r)return;labelsId=id;$('labelTags').value=(r.tags||[]).join('\n');$('labelCollections').value=(r.collections||[]).join('\n');$('labelsOv').classList.add('open')}
+async function saveLabels(){
+  const id=labelsId,generation=authGeneration;if(!id)return;
+  const values=k=>$(k).value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+  $('labelsSave').disabled=true;
+  try{const data=await api('/api/recordings/'+encodeURIComponent(id)+'/labels',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({tags:values('labelTags'),collections:values('labelCollections')})});if(generation!==authGeneration)return;const r=recs.find(x=>x.id===id);if(r)Object.assign(r,data);if(labelsId===id)closeLabels();renderRecordings();toast('Labels saved');fetchRecordings()}catch(e){if(generation===authGeneration)toast(e.message,true)}finally{$('labelsSave').disabled=false}
+}
+function resetThumbnails(){thumbnailObserver?.disconnect();thumbnailObserver=null;thumbnailQueue=[]}
+async function loadNextThumbnail(){
+  if(thumbnailBusy)return;
+  while(thumbnailQueue.length){
+    const img=thumbnailQueue.shift();if(!img.isConnected)continue;
+    thumbnailBusy=true;
+    try{await new Promise(resolve=>{const finish=()=>{clearTimeout(timer);img.onload=null;img.onerror=null;resolve()};const timer=setTimeout(()=>{img.removeAttribute('src');finish()},15000);img.onload=()=>{img.hidden=false;finish()};img.onerror=finish;img.src=img.dataset.src})}finally{thumbnailBusy=false}
+  }
+}
+function observeThumbnails(){
+  if(!$('libraryThumbnails').checked)return;
+  thumbnailObserver=new IntersectionObserver((entries,observer)=>{for(const e of entries)if(e.isIntersecting){observer.unobserve(e.target);const img=e.target.querySelector('img[data-src]');if(img?.isConnected)thumbnailQueue.push(img)}loadNextThumbnail()},{root:$('libraryScroll'),rootMargin:'120px'});
+  $('recGrid').querySelectorAll('img[data-src]').forEach(img=>thumbnailObserver.observe(img.parentElement));
+}
 function renderRecordings(){
-  const q=($('rq').value||'').toLowerCase(),detail=!!librarySelected;
-  $('libraryBack').hidden=!detail;$('libraryAll').hidden=librarySelected==='all';$('libraryDay').hidden=!detail;$('rq').placeholder=detail?'Search recordings…':'Search accounts…';$('libraryGroups').hidden=detail;$('recGrid').hidden=!detail;
-  const sort=$('recSort');for(const option of sort.options){option.hidden=detail&&['count','name'].includes(option.value);if(option.value==='duration')option.textContent=detail?'Longest':'Total duration'}
+  resetThumbnails();const q=($('rq').value||'').toLowerCase(),detail=!!librarySelected;$('libraryTools').hidden=!detail;
+  $('creatorCompare').hidden=detail;$('libraryBack').hidden=!detail;$('libraryAll').hidden=librarySelected==='all';$('libraryDay').hidden=!detail;$('rq').placeholder=detail?'Search recordings…':'Search accounts…';$('libraryGroups').hidden=detail;$('recGrid').hidden=!detail;
+  const sort=$('recSort');for(const option of sort.options){option.hidden=detail&&['count','name'].includes(option.value)||!detail&&['played','broadcast'].includes(option.value);if(option.value==='duration')option.textContent=detail?'Longest':'Total duration'}
   if(!detail){$('recGrid').innerHTML='';renderLibraryAccounts(q);return}
   const a=libraryAccount;
   $('libraryHead').innerHTML=a?`<div class="library-header library-detail-head"><div><h2>${esc(a.name)}</h2><p>${esc(a.platform)} · ${a.live_recordings} recorded lives${a.clips?' · '+a.clips+' clips':''} · ${totalTime(a)} total</p>${a.unknown_durations?'<p>Some file durations are not yet available.</p>':''}</div><div class="library-totals"><div class="library-total"><b>${fmtB(a.local_bytes??a.bytes)}</b><span>Local storage${a.backup_only?' · '+a.backup_only+' backup only':''}</span></div><div class="library-total"><b>${fmtViews(a.peak_viewers)}</b><span>Peak viewers</span></div></div></div>` :librarySelected==='all'?'<div class="library-detail-head"><h2>All recordings</h2><p>Search across creators and platforms, or choose a recording date.</p></div>':'<div class="library-detail-head"><h2>Loading account…</h2></div>';
   if(!libraryDetailLoaded){$('recCount').textContent='';$('recGrid').innerHTML=libraryError?`<div class="empty"><b>${esc(libraryError)}</b><button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></div>`:'<div class="empty"><b>Loading recordings…</b></div>';return}
-  const day=$('libraryDay').value;const list=(Array.isArray(recs)?recs:[]).filter(r=>{const d=new Date((r.created_at||0)*1000);const date=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');return (!day||day===date)&&(!q||[r.filename,r.channel_display_name,r.account_username,r.platform,r.stream_title].join(' ').toLowerCase().includes(q))});
+  labelOptions('libraryCollection','collections');labelOptions('libraryTag','tags');const collection=$('libraryCollection').value,tag=$('libraryTag').value,day=$('libraryDay').value;const list=(Array.isArray(recs)?recs:[]).filter(r=>{const d=new Date((r.created_at||0)*1000);const date=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');return (!day||day===date)&&(!collection||(r.collections||[]).includes(collection))&&(!tag||(r.tags||[]).includes(tag))&&(!q||[r.filename,r.channel_display_name,r.account_username,r.platform,r.stream_title,...(r.tags||[]),...(r.collections||[])].join(' ').toLowerCase().includes(q))});
   if(sort.value==='peak')list.sort((a,b)=>(b.viewer_summary?.peak_viewers??-1)-(a.viewer_summary?.peak_viewers??-1)||b.created_at-a.created_at);
+  else if(sort.value==='played')list.sort((a,b)=>(b.last_played_at||0)-(a.last_played_at||0)||b.created_at-a.created_at);
   else if(sort.value==='duration')list.sort((a,b)=>(b.duration_seconds??-1)-(a.duration_seconds??-1)||b.created_at-a.created_at);
+  const grouped=sort.value==='broadcast',groupCounts=new Map();
+  if(grouped){const groups=new Map();for(const r of list){const key=r.broadcast_key||'single:'+r.id;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(r)}list.splice(0,list.length,...[...groups.values()].flat());for(const [key,rows] of groups)groupCounts.set(key,rows.length)}
+  let previousGroup=null;
   $('recCount').textContent=list.length+' recordings';
   $('recGrid').innerHTML=list.length?list.map(r=>{
     const size=r.bytes?fmtB(r.bytes):'—';
     const dur=Number.isFinite(r.duration_seconds)?fmtClock(r.duration_seconds):'—';
-    return `<div class="rec-card">
+    const group=r.broadcast_key||'single:'+r.id;
+    const heading=grouped&&previousGroup!==group?`<div class="library-date">${esc(r.channel_display_name||r.account_username||'Recording')} · ${r.broadcast_key?'Identified broadcast · '+groupCounts.get(group)+' file(s)':r.is_clip?'Clip':'Broadcast not identified'}</div>`:'';
+    previousGroup=group;
+    return heading+`<div class="rec-card">
     <div class="rec-thumb" onclick="openPlayer('${r.id}')" title="Open player and viewer timeline">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/><path d="M10 12l4 3-4 3z"/></svg>
+      ${$('libraryThumbnails').checked&&r.local_available!==false?`<img hidden alt="" data-src="/api/recordings/${encodeURIComponent(r.id)}/thumbnail">`:''}
       ${r.is_favorite?`<span class="fav"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></span>`:''}
       <span class="dur">${dur==='—'?size:dur+' · '+size}</span>
     </div>
@@ -695,8 +755,10 @@ function renderRecordings(){
       <div class="rec-name" title="${esc(r.filename||'')}">${esc(r.filename||r.id)}</div>
       <div class="rec-meta"><span class="rec-status ${r.status}">${r.status}</span><span>${esc(r.channel_display_name||'')}</span><span>${new Date((r.created_at||0)*1e3).toLocaleDateString()}</span></div>${r.backup?`<div class="backup-tag ${esc(r.backup_status)}">${esc(backupLabel(r.backup_status))}${r.local_available===false?(r.backup_playback?' · Play from backup':' · Restore to play'):''}</div>`:''}
     </div>
+    ${(r.tags?.length||r.collections?.length||r.playback_position>0)?`<div class="rec-body" style="padding-top:0"><div class="rec-labels">${(r.collections||[]).map(v=>'<span>Collection: '+esc(v)+'</span>').join('')}${(r.tags||[]).map(v=>'<span>'+esc(v)+'</span>').join('')}${r.playback_position>0?'<span>Resume '+fmtClock(r.playback_position)+'</span>':''}</div></div>`:''}
     ${r.viewer_summary?.peak_viewers!=null?`<div class="rec-body" style="padding-top:0"><span class="rec-peak">Peak ${fmtViews(r.viewer_summary.peak_viewers)} viewers · ${fmtClock(r.viewer_summary.peak_seconds)}</span></div>`:''}
     <div class="rec-act">
+      <button class="ibtn" title="Edit tags and collections" onclick="openLabels('${r.id}')">#</button>
       <button class="ibtn" title="Download local file" ${r.local_available===false?'disabled':''} onclick="location='/api/download/${r.id}'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></button>
       <button class="ibtn" title="Player and viewer timeline" onclick="openPlayer('${r.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M10 8l6 4-6 4z"/></svg></button>
       <button class="ibtn" title="Favorite" onclick="favRec('${r.id}',${!r.is_favorite})" style="${r.is_favorite?'color:var(--warn)':''}"><svg viewBox="0 0 24 24" fill="${r.is_favorite?'currentColor':'none'}" stroke="currentColor" stroke-width="2"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></button>
@@ -704,6 +766,7 @@ function renderRecordings(){
       <button class="ibtn" title="${r.backup?'Manage backup / remove local copy':'Backup or delete'}" style="color:var(--acc)" onclick="delRec('${r.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/></svg></button>
     </div></div>`;
   }).join(''):'<div class="empty"><b>No saved recordings'+(q?' match your search':'')+'</b><span>Finished recordings for this account will appear here.</span></div>';
+  observeThumbnails();
   if(libraryError)$('recGrid').insertAdjacentHTML('afterbegin','<p class="error-note">'+esc(libraryError)+' <button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></p>');
 }
 async function favRec(id,v){try{await api(`/api/recordings/${id}/favorite`,{method:'POST'});fetchRecordings()}catch{}}
@@ -717,9 +780,9 @@ async function delRec(id){
 }
 
 /* Player and audience timeline */
-function closePlayer(){playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
+function closePlayer(){savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
 async function openPlayer(id){
-  closePlayer();playerId=id;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';$('playerOv').classList.add('open');await refreshPlayer();
+  closePlayer();playerId=id;playerAuthGeneration=authGeneration;playerLastSave=0;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';$('playerOv').classList.add('open');await refreshPlayer();
 }
 async function refreshPlayer(){
   const id=playerId,generation=playerGeneration;if(!id||playerRequest)return;
@@ -730,7 +793,7 @@ async function refreshPlayer(){
     const v=$('playerVideo'),download=$('playerDownload');
     if(data.playable){if(!v.getAttribute('src')&&!playerMediaError)v.src='/api/preview/'+id;$('playerMedia').hidden=playerMediaError;download.hidden=!!data.backup_playback;download.href='/api/download/'+id;}
     else{$('playerMedia').hidden=true;download.hidden=true;if(v.getAttribute('src')){v.removeAttribute('src');v.load()}}
-    renderViewerData();renderPlayerBackup(data,id);
+    const resume=$('resumePlayback');resume.hidden=!data.playable||!(data.playback_position>2)||playerPlayed;resume.textContent='Resume '+fmtClock(data.playback_position);renderViewerData();renderPlayerBackup(data,id);
   }catch(e){if(current()){playerFetchFailed=true;$('viewerFetchError').textContent=playerData?'Refresh failed — showing the last successful observation history. Retrying…':'Viewer analytics could not load. Retrying…';$('viewerFetchError').hidden=false;if(!playerData)$('viewerChartBox').textContent='Viewer analytics unavailable'}}
   finally{if(playerRequest===token)playerRequest=null}
 }
@@ -780,7 +843,20 @@ function seekObservation(seconds,selection='viewerSelected'){const v=$('playerVi
 function showMoment(seconds,count){$('viewerSelected').textContent=`${fmtClock(seconds)} · ${fmtViews(count)} reported concurrent viewers`;seekObservation(seconds)}
 function jumpToPeak(){const s=playerData?.summary;if(s?.peak_seconds!=null)showMoment(s.peak_seconds,s.peak_viewers)}
 $('playerVideo').addEventListener('loadedmetadata',()=>{if(!playerId)return;renderViewerData();if(pendingSeek!=null)seekObservation(pendingSeek)});
-$('playerVideo').addEventListener('timeupdate',updateChartCursor);
+function resumePlayback(){if(!playerData?.playable)return;seekObservation(playerData.playback_position);$('resumePlayback').hidden=true}
+function savePlaybackPosition(force=false){
+  const v=$('playerVideo'),id=playerId,seconds=v.currentTime;
+  if(!id||!playerPlayed||playerAuthGeneration!==authGeneration||!playerData?.playable||playerMediaError||!Number.isFinite(seconds)||seconds<0)return;
+  const now=Date.now();if(!force&&now-playerLastSave<15000)return;
+  if(playerLastSeconds!==null&&Math.abs(playerLastSeconds-seconds)<1)return;
+  playerLastSave=now;playerLastSeconds=seconds;
+  const generation=authGeneration;
+  api('/api/recordings/'+encodeURIComponent(id)+'/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds}),keepalive:true}).catch(()=>{if(playerId===id&&generation===authGeneration)playerLastSeconds=null});
+}
+$('playerVideo').addEventListener('playing',()=>{if(playerId&&playerData?.playable){playerPlayed=true;$('resumePlayback').hidden=true}});
+$('playerVideo').addEventListener('pause',()=>savePlaybackPosition(true));
+$('playerVideo').addEventListener('timeupdate',()=>{updateChartCursor();savePlaybackPosition()});
+window.addEventListener('pagehide',()=>savePlaybackPosition(true));
 $('playerVideo').addEventListener('error',()=>{if(playerId&&$('playerVideo').getAttribute('src')){playerMediaError=true;pendingSeek=null;$('jumpPeak').disabled=true;updateChartCursor();$('playerError').hidden=false;$('playerError').textContent='This recording format or codec is not supported by your browser. Download the original; the viewer timestamps are still available.'}});
 
 window.addEventListener('resize',()=>{if(playerId&&playerData)renderViewerData()});
@@ -1012,7 +1088,7 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){authGeneration++;backupGeneration++;backupData=null;backupLoading=false;$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];backupCatalogData=null;$('backupCatalogRows').textContent='';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer();channels={};recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;libraryRequest++;renderChannels();renderRecordings()}
+function clearAccountViews(){authGeneration++;closeLabels();closeCreatorComparison();resetThumbnails();backupGeneration++;backupData=null;backupLoading=false;$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];backupCatalogData=null;$('backupCatalogRows').textContent='';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer();channels={};recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;libraryRequest++;renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}

@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from recording_library import MEDIA_SUFFIXES
 from network_policy import approved_url
+from library_annotations import normalize_labels
 
 def recover_record(payload, root):
     raw,ref=payload['recording'],payload['ref']
@@ -47,6 +48,10 @@ def recover_record(payload, root):
         reasons=raw['viewer_miss_reasons']
         if not isinstance(reasons,dict) or any(not isinstance(k,str) or len(k)>128 or type(v) is not int or not number(v) for k,v in reasons.items()):raise ValueError('Invalid miss history')
         record['viewer_miss_reasons']=reasons
+    for key in ('tags','collections'):
+        if key in raw:
+            if normalize_labels(raw[key])!=raw[key]: raise ValueError('Non-canonical labels')
+            record[key]=raw[key]
     if record.get('url'): approved_url(record['url'])
     if record.get('bytes')!=ref['bytes'] or not record.get('created_at'):raise ValueError('Invalid recorded size or date')
     path=Path(root)/'_recovered'/rid/filename

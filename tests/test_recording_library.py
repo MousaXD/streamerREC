@@ -65,3 +65,28 @@ class LibraryApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await proc.wait(),0)
             duration=await probe_duration(p)
             self.assertAlmostEqual(duration,3,places=1)
+
+class BroadcastComparisonTests(unittest.TestCase):
+    def test_verified_room_grouping_and_creator_comparison(self):
+        from recording_library import broadcast_key
+        base={'platform':'TikTok','url':'https://www.tiktok.com/@fixture/live','channel_id':'c','status':'completed',
+              'duration_seconds':60,'bytes':100,'viewer_samples':[{'room_id':'123','viewers':50}]}
+        first={**base,'id':'first'}
+        second={**base,'id':'second','viewer_samples':[{'room_id':'123','viewers':90}]}
+        other={**base,'id':'other','url':'https://www.tiktok.com/@other/live'}
+        unknown={**base,'id':'unknown','viewer_samples':[],'duration_seconds':None}
+        clip={**base,'id':'clip','is_clip':True,'duration_seconds':10,'viewer_samples':[{'room_id':'123','viewers':999}]}
+        ambiguous={**base,'viewer_samples':[{'room_id':'123','viewers':1},{'room_id':'456','viewers':2}]}
+        self.assertEqual(broadcast_key(first),broadcast_key(second))
+        self.assertNotEqual(broadcast_key(first),broadcast_key(other))
+        for r in (unknown,clip,ambiguous,{**base,'platform':'Bigo'}):self.assertIsNone(broadcast_key(r))
+        groups,_=build_library({}, {r['id']:r for r in (first,second,unknown,clip,other)},lambda r:True)
+        creator=next(g for g in groups if g['handle']=='@fixture')
+        self.assertEqual(creator['identified_broadcasts'],1)
+        self.assertEqual(creator['unidentified_live_recordings'],1)
+        self.assertEqual(creator['live_recordings'],3)
+        self.assertEqual(creator['sampled_live_recordings'],2)
+        self.assertEqual(creator['live_viewer_samples'],2)
+        self.assertEqual(creator['live_peak_viewers'],90)
+        self.assertEqual(creator['known_live_seconds'],120)
+        self.assertEqual(creator['unknown_live_durations'],1)

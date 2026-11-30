@@ -6,6 +6,8 @@ import json
 import math
 import state_store
 from recovery import recover_record
+from library_annotations import normalize_labels
+from collections import OrderedDict
 import logging
 import os
 import platform as _platform
@@ -33,7 +35,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, Up
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
-from recording_library import build_library, probe_duration, media_duration, MEDIA_SUFFIXES, FINISHED
+from recording_library import broadcast_key, build_library, probe_duration, media_duration, MEDIA_SUFFIXES, FINISHED
 from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
 from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
@@ -2696,6 +2698,7 @@ def _public_recording(rec: dict) -> dict:
     r = dict(rec)
     for key in ("log", "pid", "_viewer_probe_at", "duration_checked"):
         r.pop(key, None)
+    r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
     r.pop("like_samples", None)
     r["local_available"] = bool(_library_media_path(rec))
@@ -2874,7 +2877,7 @@ def _backup_metadata(rec):
     keys = ("id", "channel_id", "platform", "account_display_name", "account_username", "filename", "stream_title",
             "created_at", "started_at", "media_started_at", "ended_at", "last_media_at", "duration_seconds", "bytes",
             "status", "quality", "format", "is_favorite", "is_clip", "clip_duration_seconds", "source_recording_id",
-            "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples")
+            "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples", "tags", "collections")
     out = {k: rec[k] for k in keys if k in rec}
     ch = channels.get(rec.get("channel_id"), {})
     for key, fallback in (("account_display_name", "display_name"), ("account_username", "username")):
@@ -3482,7 +3485,9 @@ async def recording_viewers(rec_id: str):
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
             "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,
-            "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec))}
+            "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec)),
+            "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),
+            "tags": rec.get("tags", []), "collections": rec.get("collections", [])}
 
 
 @app.get("/api/recordings/{rec_id}/log")
@@ -3679,6 +3684,116 @@ async def preview_recording(rec_id: str, request: Request):
     })
 
 
+class RecordingLabelsRequest(BaseModel):
+    tags: list[str]
+    collections: list[str]
+
+
+class PlaybackPositionRequest(BaseModel):
+    seconds: float
+
+
+@app.put("/api/recordings/{rec_id}/labels")
+async def recording_labels(rec_id: str, req: RecordingLabelsRequest):
+    rec = recordings.get(rec_id)
+    if not rec or not _library_has_media_or_backup(rec):
+        raise HTTPException(404, "Recording not found")
+    try:
+        tags, collections = normalize_labels(req.tags), normalize_labels(req.collections)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if rec_id in _backup_busy or _recording_finalizing(rec_id, rec) or rec.get("status") not in FINISHED:
+        raise HTTPException(409, "Wait for the recording or backup job to finish")
+    old = {k: rec.get(k) for k in ("tags", "collections")}
+    rec.update(tags=tags, collections=collections)
+    if not _save_state_sync(durable=True):
+        for k,v in old.items():
+            if v is None: rec.pop(k, None)
+            else: rec[k] = v
+        raise HTTPException(507, "Could not save labels")
+    return {"tags":tags, "collections":collections, "backup_status":_backup_record_status(rec)}
+
+
+@app.put("/api/recordings/{rec_id}/playback")
+async def recording_playback(rec_id: str, req: PlaybackPositionRequest):
+    rec = recordings.get(rec_id)
+    if not rec or rec.get("status") not in FINISHED or not _library_has_media_or_backup(rec):
+        raise HTTPException(404, "Recording not found")
+    seconds=req.seconds
+    duration=media_duration(rec.get("duration_seconds"))
+    if not math.isfinite(seconds) or not 0<=seconds<=100*365*86400 or (duration is not None and seconds>duration+1):
+        raise HTTPException(400, "Invalid playback position")
+    # Playback history is local application metadata, not a cloud-sidecar field.
+    rec["playback_position"]=round(min(seconds,duration) if duration is not None else seconds,2)
+    rec["last_played_at"]=time.time()
+    _save_state()
+    return {"seconds":rec["playback_position"],"last_played_at":rec["last_played_at"]}
+
+
+_thumbnail_slots = asyncio.Semaphore(1)
+_thumbnail_cache = OrderedDict()
+
+
+@app.get("/api/recordings/{rec_id}/thumbnail")
+async def recording_thumbnail(rec_id: str):
+    rec=recordings.get(rec_id)
+    if not rec or rec.get("status") not in FINISHED or _recording_finalizing(rec_id,rec):
+        raise HTTPException(404,"Thumbnail unavailable")
+    path=_library_media_path(rec)
+    if not path or path.suffix.lower() in (".mp3",".m4a",".aac",".wav",".ogg"):
+        raise HTTPException(404,"Thumbnail requires local video")
+    try:
+        path=_media_path(str(path))
+        signature=tuple(_backup_signature(path))
+    except (ValueError,OSError):
+        raise HTTPException(404,"Thumbnail unavailable") from None
+    key=(str(path),signature)
+    if key in _thumbnail_cache:
+        _thumbnail_cache.move_to_end(key)
+        return Response(_thumbnail_cache[key],media_type="image/jpeg")
+    try:
+        await asyncio.wait_for(_thumbnail_slots.acquire(),timeout=2)
+    except asyncio.TimeoutError:
+        raise HTTPException(503,"Thumbnail generator busy") from None
+    proc=None
+    try:
+        if key in _thumbnail_cache:
+            _thumbnail_cache.move_to_end(key)
+            return Response(_thumbnail_cache[key],media_type="image/jpeg")
+        # Decode one small frame, no external protocols, no persisted image file.
+        # Keep a single decoder and bounded output in memory.
+        proc=await asyncio.create_subprocess_exec("ffmpeg","-nostdin","-v","error",
+            "-protocol_whitelist","file","-format_whitelist","mov,matroska,webm,mpegts,flv",
+            "-threads","1","-ss","0","-i",str(path),"-map","0:v:0","-frames:v","1",
+            "-vf","scale=320:320:force_original_aspect_ratio=decrease","-threads","1",
+            "-c:v","mjpeg","-q:v","5","-f","image2pipe","pipe:1",
+            stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+        async def output():
+            data=await proc.stdout.read(256*1024+1)
+            if len(data)>256*1024:
+                raise ValueError("Oversize thumbnail")
+            # read(n) may return a partial pipe buffer; collect until EOF.
+            while chunk:=await proc.stdout.read(65536):
+                data+=chunk
+                if len(data)>256*1024: raise ValueError("Oversize thumbnail")
+            await proc.wait()
+            return data
+        data=await asyncio.wait_for(output(),timeout=12)
+        if proc.returncode!=0 or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9") or tuple(_backup_signature(path))!=signature:
+            raise ValueError("Thumbnail unavailable")
+        _thumbnail_cache[key]=data
+        while len(_thumbnail_cache)>64: _thumbnail_cache.popitem(last=False)
+        return Response(data,media_type="image/jpeg")
+    except (ValueError,OSError,asyncio.TimeoutError):
+        raise HTTPException(404,"Thumbnail unavailable") from None
+    finally:
+        if proc is not None and proc.returncode is None:
+            try: proc.kill()
+            except ProcessLookupError: pass
+            await proc.communicate()
+        _thumbnail_slots.release()
+
+
 @app.post("/api/recordings/{rec_id}/favorite")
 async def toggle_favorite(rec_id: str):
     rec = recordings.get(rec_id)
@@ -3764,6 +3879,7 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
             "viewer_target_interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
             "clip_duration_seconds": duration,
             "is_clip": True,
+            "source_recording_id": rec_id,
             "is_favorite": True,  # Auto-favorite user clips
         }
         await _measure_recording_duration(recordings[clip_rec_id])
