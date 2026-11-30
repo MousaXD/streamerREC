@@ -230,6 +230,54 @@ refusal latch. The separate gates below still apply, and the candidate
 must not be installed until compiled offline tests and review establish
 its behavior.
 
+### Cycle 7 local refusal-contract candidate (not deployed)
+
+The cycle 6 source commit was cloned locally into a new ignored checkout;
+no network fetch was needed. No compiled reqwest rlib/rmeta was found in
+the cycle 5–7 audit checkouts and CARGO_TARGET_DIR was unset. Disk use
+remained 95%. This is a scoped cache check, not a claim that no compatible
+artifact exists anywhere on the host. No dependency build was attempted.
+
+Local branch `audit/refusal-contract-cycle-7`, commit
+`01d142fe1350546588f6db82c5981742a5c6e456`, extends the cycle 6 candidate.
+The incremental [source patch](signer-refusal-cycle-7.patch) must be
+applied after the cycle 6 patch. Both are review artifacts, not releases.
+
+The candidate adds a deliberately conservative single-use startup guard:
+before any provider I/O it requires a private, canonical, preprovisioned
+persistent state directory at /signer-state and a fixed-format non-secret
+startup permit. The guard atomically creates an exclusive attempt marker,
+flushes its contents and the directory, and rejects subsequent startup
+even if the marker is incomplete. Missing or malformed permit, existing
+attempt marker, or I/O failure blocks admission. There is no automatic
+reset, enrollment, expiry, retry or reset API. The marker remains spent
+even on clean shutdown, successful bootstrap, or a later startup error.
+This is intentionally not a generally reusable session lifecycle.
+
+This design requires a trusted host operator and a genuinely durable
+private mount; it cannot independently prove mount persistence or detect
+host rollback or deliberate replacement of the entire state directory.
+No such production mount or permit was provisioned. Any future lifecycle
+requires explicit authorized operator review, including verification of
+the prior attempt and provider policy; no automatic restart or reset may
+be enabled. The startup marker is evidence of an attempt, not evidence of
+upstream refusal. A broker-wide runtime refusal/admission latch across
+requests is still unimplemented, so the remaining multiroom and reboot
+gates continue to apply.
+
+Two standalone std-only Rust tests passed against disposable fixture
+directories: concurrent consumption and rejection on subsequent start;
+missing/malformed permits and a partial spent marker. Rust formatting,
+whitespace checks and reverse application of the exported patch passed.
+The integration into the broker binary was not compiled. The new
+synthetic gift wire fixture uses the pinned WebcastGiftMessage fields
+(common 1, repeat_count 5, repeat_end 9, group_id 11) and asserts that
+only positive completed identified groups are selected; incomplete,
+group-less, zero, oversized and historical gifts are omitted, and a
+different room is rejected. This fixture is uncompiled and unexecuted.
+No expansion of gift semantics or claims about live gift delivery are
+made. The cycle 6 reqwest mock tests remain uncompiled and unexecuted.
+
 ### Future fail-closed mock verification (not yet executed)
 
 Before proposing a new broker pin, make HTTP proxy selection explicit
