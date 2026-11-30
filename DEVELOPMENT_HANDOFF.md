@@ -1,3 +1,47 @@
+# StreamerREC development handoff — cycle 5
+
+**Date:** 2026-11-30 (Asia/Dubai). **Status:** all four scoped workstreams integrated, reviewed and tested; verified candidate and isolated end-to-end smoke complete; production deployment still gated. Prior cycles preserved below.
+
+## Verified checkpoint
+
+- Branch `integration/cycle-5`, baseline `cfe7f8c`; candidate source `439d97ca1171577a16b6d1c22d35f01ba9f7258d`. Cycle 4 candidate and handoff intact at initial check, no interrupted Cycle 5 branch existed. Running recorder unchanged on `sha256:5cc3855a9224b8b8836fa96860f592288bb309d3b0e18c00472c494c6aee259e`; main/origin main unchanged from prior cycles, no push, restart or monitoring changes.
+- Final production: 12 channels, 218 recording entries, 2 active, 75 receipts, zero journal jobs; SQLite integrity ok. Three engagement-bearing recordings, zero positive gift windows. Recorder, ingress, egress, local signer healthy; backup and configured transcription idle. Disk 460 GB total / 416 GB used / 23 GB available / 95% utilization. No production data or credential output, user media deletion, pruning or real cloud verification. Earlier private online snapshot is not current; create fresh private snapshot before safe deployment.
+
+## Workstreams and integration
+
+Four independent agents reused in new `agent/{backend,frontend,security,qa}-cycle-5` branches and corresponding `.agent-worktrees/` directories. Earlier worktrees retained. All owned changes integrated without conflict; lead dependency copied into backend worktree for testing, not duplicate-cherry-picked.
+
+| Role | Scope | Original commit | Integrated commit |
+| --- | --- | --- | --- |
+| Backend | BIGO nonce journal, child proof recovery independent of stdout, durable startup checkpoint, read-only bounded capture-review endpoint | `42d2145` | `cb398ff` |
+| Frontend | Capture review panel, transcript status/accessibility/eligibility and 100-cue navigation | `8cbefb6` | `00cb5ed` |
+| Security | Installer binary digest and strict check, offline signer feature audit and refusal/proxy gates | `df06b82` | `365bfe2` |
+| QA | Private restore staging, no-overwrite/checksum publication, no mtime-based stage expiry, bounded metadata and transcript parsing | `098a059` | `3727579` |
+| Lead | Child ownership evidence helper, Docker manifest, restore stage ownership and durable publication, retention protection and README correction | `60a2370`, `74362f9`, `439d97c` | same |
+
+Backend/QA/security cross-reviewed nonce/evidence/cleanup and startup durable recovery, frontend/backend reviewed API and UI, QA reviewed restore integration. Lead protected capture-review index entries against count/age retention and explicit deletion, and clarified missing-media reason (incomplete/unrecognized artifacts can remain). New BIGO child writes bounded private sidecar with nonce, filename, media and workspace inode before media writes, fsyncs file and directory. Parent requires valid evidence for new journal, supports old opened_identity journals, and removes verified sidecar only after durable publication/current rollback JSON. No auto-adoption/deletion of ambiguous files. Manual-review list is read-only, safe basename/reason/bytes only, capped 100 rows/128 entries per workspace, not a recursive inventory. Pre-evidence crash and partial media may remain unindexed; ownership not proof of media completeness, no physical power-cut test, same-UID adversarial filesystem writers not sandboxed. Startup fails closed if recovery checkpoint cannot commit.
+
+Host backup worker now stages downloads in a private workspace, verifies size and checksum, publishes with no-overwrite link/fsync. No automatic expiry by source mtime, because a newly restored old recording can retain old timestamp. Lost-response/orphan stages intentionally retained; explicit discard of verified regular stage only after successful worker restore; no actual cloud or production staging touched. Main restore pins and validates staged identity/checksum, fsyncs target parent, reports metadata commit failure while retaining restored media. Host worker source updated but running worker not restarted; deployment must coordinate recorder and worker, preserve rollback host source and wait for safe idle. Transcript parser bounds, timestamp normalization and frontend controls tested; no actual Whisper inference or production browser login this cycle.
+
+## Signer integrity and routing audit
+
+Exact pinned signer source `e7866d477bc169b63354e20fd22a6db24e64bb22` inspected; `CARGO_NET_OFFLINE=true cargo tree --locked --offline -p ttl-live-api -e features -i reqwest` succeeded (Cargo 1.97.1, reqwest 0.13.5, __rustls/__tls/gzip/rustls-no-provider, **no system-proxy**). No explicit HTTP proxy builder in audited bootstrap/discovery/headless paths. This establishes resolved source dependency features, not actual runtime traffic; no Rust compile or mock proxy integration run, no binary replacement, actual live gift delivery still unverified. Audit doc and README correct proxy assumptions and preserve one relay/manual reboot/refusal gates. New installs record binary SHA256 in completion marker; strict check rejects legacy marker, ordinary check explicitly warns; no auto-enrollment. Local integrity is not independent provenance. Older installer source rejects new-format marker; document rollback compatibility. No live asset check or install this cycle; do not restart/reinstall to bypass refusal.
+
+## Validation and candidate
+
+- Final committed-source isolated suite `Ran 330 tests in 12.481s`, OK (15 host worker skips, 315 pass). Separate real local Rclone fixtures with explicit empty temp config: 15/15 pass in 10.806s, total 330 unique Python tests, zero failures/remaining skips across runs. Backend 87 targeted, lead evidence 6 and BIGO 16, backup API 20 before added retention regression, signer installer 9, transcript 5; included in final run. Three browser suites pass, inline JS syntax, shell syntax and CRLF-aware diff checks pass. Host Rclone tests local-only not network isolated; no live cloud.
+- Candidate `streamerrec-streamrec:candidate-439d97c`, ID `sha256:588143bc6222bd85a5c9ddc9073a7866a2c8bc5fdedf6da3779e3c9a17fa0371`, size 1,032,053,648 bytes. Built via verified source-layer script from original rollback base, 19 runtime files matched Git, exact base+1 layer and inherited config except revision label. No dependency rebuild/network/pull or latest retag. Existing candidates preserved. Host worker and installer are separate host-side changes, not image runtime files. Not independent build provenance.
+- Actual candidate hardened lifecycle smoke: HTTP 200 empty fixture, graceful shutdown, SQLite integrity pass. Offline real FFmpeg capture smoke: platform templates, one-time pairing, scoped fixture cookie storage/replay denial, real synthetic media capture, viewer curve/peak, authenticated MP4 range, recording/viewer/like timelines and disconnect persisted across restart pass. No real provider/capture, no production mounts. CI not run remotely.
+
+## Remaining deployment and roadmap gates
+
+1. Final two active recordings: no interruption authorized. Do not disable monitoring. Before safe deployment verify no active/in-flight work and disk, fresh private SQLite online backup, confirm candidate and rollback, coordinate host worker source/service upgrade, verify health/data/receipt continuity and live behavior before remote synchronization. Preserve newer state; do not restore old DB over it. Momentary zero active count alone is not a race-free deployment. No remote push this cycle.
+2. Disk remains 95%; no large Rust/canonical dependency build, no prune/deletion. Broader read-only storage diagnosis and explicitly authorized storage changes only. Retained stage artifacts require review, not indiscriminate reaping.
+3. Signer: fail-closed HTTP proxy mock integration, durable broker-wide refusal/reboot state, genuine gift protocol fixtures/live observed evidence, bounded multiroom architecture. Do not rotate identities or retry to overcome access refusal. No production pin update without tests and safe authorization.
+4. Remaining feature work: actual local Whisper end-to-end test with authorized fixture, safe orphan review/reconciliation workflow, backup/root paging and profiling, scheduling, authorized disposable cloud restoration, production benchmarks. Do not claim whole roadmap done. Continue from actual host and Git state with four scoped workers; no background work claimed after chat turn.
+
+---
+
 # StreamerREC development handoff — cycle 4
 
 **Date:** 2026-11-30 (Asia/Dubai). **Status:** four-agent implementation integrated and tested; new offline candidate built, verified and passed lifecycle and end-to-end fixture smoke. Deployment still gated. Earlier cycles preserved below.
