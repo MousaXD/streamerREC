@@ -21,6 +21,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -631,9 +632,36 @@ def _safe_replace_file(src: Path, dst: Path, max_retries: int = 5, delay: float 
 # ── State persistence ─────────────────────────────────────────────────────────
 
 _state_load_failed = False
+_state_export_current = False
+
+
+def _export_state_json(data, *, durable):
+    # A private, unique temporary file avoids following an existing .tmp
+    # symlink and leaves the previous compatibility export intact on failure.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_FILE.parent,
+                                         prefix=".state-export-", delete=False) as out:
+            tmp = Path(out.name)
+            json.dump(data, out, indent=2)
+            if durable:
+                out.flush()
+                os.fsync(out.fileno())
+        tmp.replace(STATE_FILE)
+        if durable and not IS_WINDOWS:
+            fd = os.open(str(STATE_FILE.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 def _save_state_sync(*, durable=False):
-    """Write state to disk immediately (internal — prefer _save_state)."""
+    """Return whether the authoritative SQLite snapshot committed."""
+    global _state_export_current
+    _state_export_current = False
     if _state_load_failed:
         return False
     saved_channels = {}
@@ -654,24 +682,17 @@ def _save_state_sync(*, durable=False):
     try:
         data = {"channels": saved_channels, "settings": dict(settings), "recordings": saved_recordings}
         state_store.save(STATE_FILE, data)
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        if not IS_WINDOWS:
-            os.chmod(tmp, 0o600)
-        if durable:
-            with tmp.open("rb") as f:
-                os.fsync(f.fileno())
-        tmp.replace(STATE_FILE)
-        if durable and not IS_WINDOWS:
-            fd = os.open(str(STATE_FILE.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        return True
     except Exception as e:
-        logger.warning("Failed to save state: %s", e)
+        logger.warning("Failed to commit SQLite state: %s", e)
         return False
+    try:
+        _export_state_json(data, durable=durable)
+        _state_export_current = True
+    except Exception as e:
+        # SQLite is already committed. Returning False would cause callers to
+        # roll back memory only, diverging from the authoritative database.
+        logger.warning("SQLite state committed, but JSON rollback export may be stale; retry on next save: %s", e)
+    return True
 
 
 def _save_state():
@@ -1088,9 +1109,11 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
         direct = None
         if viewer_only and platform_key(url) == "tiktok":
             direct = await probe_tiktok_viewers(url, proxy, cookie_path, room_id=room_id, timeout=12)
-            if direct.get("viewer_count") is not None or direct.get("live_check_status") == "offline":
+            if direct.get("viewer_status") == "access_refused" or direct.get("viewer_count") is not None or direct.get("live_check_status") == "offline":
                 return direct
             alternate = await probe_tiktok_user_room(url, proxy, cookie_path, room_id=room_id or direct.get("room_id"))
+            if alternate.get("viewer_status") == "access_refused":
+                return alternate
             if alternate.get("viewer_count") is not None or alternate.get("live_check_status") == "offline":
                 if direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None:
                     alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
@@ -1226,6 +1249,9 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
     observed_at = info["observed_at"]
     if not media_fresh():
         record_miss("media_stalled", observed_at)
+        return
+    if info.get("viewer_status") == "access_refused":
+        record_miss("access_refused", observed_at)
         return
     count = viewer_count(info.get("viewer_count")) if info.get("is_live") else None
     room = str(info.get("room_id") or "")
@@ -1494,7 +1520,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     time_str     = now.strftime("%H-%M-%S")
     rec_dir      = RECORDINGS_DIR / safe_plat / safe_user / date_str
     rec_dir.mkdir(parents=True, exist_ok=True)
-    stem         = f"{safe_user}_{date_str}_{time_str}" + (f"_{rec_id}" if capture_engine == "streamlink" else "")
+    stem         = f"{safe_user}_{date_str}_{time_str}" + (f"_{rec_id}" if platform == "bigo" or capture_engine == "streamlink" else "")
     output_path  = rec_dir / f"{stem}.%(ext)s"
 
     _no_live_from_start = (
@@ -1614,6 +1640,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
 
     if platform == "bigo":
         bigo_output = rec_dir / f"{stem}.ts"
+        # Reject an occupied capture or remux stem before the subprocess and
+        # its cleanup paths can associate an older file with this recording.
+        if any(rec_dir.glob(f"{stem}.*")):
+            raise FileExistsError("Capture destination already exists")
         cmd = [
             sys.executable,
             str(Path(__file__).with_name("bigo_recorder.py")),
@@ -3103,7 +3133,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             await _sync_mirrors(rec, rec["backup"], targets=eviction_targets)
         else:
             await _sync_mirrors(rec,rec["backup"])
-        if not _save_state_sync(durable=True):
+        if action != "evict" and not _save_state_sync(durable=True):
             raise RuntimeError("Could not persist all backup receipts; local media retained")
         if action == "evict":
             # The host just verified BOTH objects. Persist receipt before unlink;
@@ -3120,6 +3150,10 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                 raise RuntimeError("Recording changed; local media retained")
             if _backup_metadata(rec) != metadata:
                 raise RuntimeError("Recording metadata changed; sync again before removing the local file")
+            if not _save_state_sync(durable=True):
+                raise RuntimeError("Could not persist all backup receipts; local media retained")
+            if not _state_export_current:
+                raise RuntimeError("JSON rollback export unavailable; local media retained")
             local.unlink()
             rec["local_removed_at"] = time.time()
             _save_state_sync()
@@ -3396,18 +3430,35 @@ async def backup_cleanup_plan():
     return {"recordings":rows,"bytes":sum(r["bytes"] for r in rows),"automatic_allowed":settings.get("backup_destination_kind")=="direct_cloud","enabled":bool(settings.get("backup_auto_cleanup"))}
 
 
+def _automatic_backup_ready():
+    # The displayed job is only one of potentially several unfinished jobs.
+    # Do not bypass a pending review by completing/cancelling a newer job.
+    pending_states = ("running", "pausing", "cancelling", "paused", "interrupted")
+    if (_backup_job and _backup_job.get("state") in pending_states) or not settings.get("backup_auto") or not settings.get("backup_destination") or not BACKUP_SOCKET.exists() or (_backup_task and not _backup_task.done()):
+        return False
+    if time.time() - (_backup_progress.get("last_finished") or 0) < max(5, int(settings.get("backup_interval_minutes", 30))) * 60:
+        return False
+    try:
+        # A zero terminal-history limit returns only unfinished entries;
+        # unknown journal states also require review rather than automation.
+        return not state_store.jobs(STATE_FILE, limit=0)
+    except (OSError, ValueError, sqlite3.Error):
+        logger.warning("Backup journal unavailable; automatic backup deferred")
+        return False
+
+
 async def _backup_monitor():
     while True:
         await asyncio.sleep(30)
-        if (_backup_job and _backup_job.get("state") in ("paused", "interrupted")) or not settings.get("backup_auto") or not settings.get("backup_destination") or not BACKUP_SOCKET.exists() or (_backup_task and not _backup_task.done()):
-            continue
-        if time.time() - (_backup_progress.get("last_finished") or 0) < max(5, int(settings.get("backup_interval_minutes", 30))) * 60:
+        if not _automatic_backup_ready():
             continue
         try:
             if settings.get("backup_auto_cleanup") and settings.get("backup_destination_kind")=="direct_cloud" and not _space_available():
                 destination=settings["backup_destination"]
                 identity=settings.get("backup_destination_identity")
                 validated=await call_backup("validate",timeout=20,destination=destination)
+                if not _automatic_backup_ready():
+                    continue
                 if (validated.get("kind")=="direct_cloud" and validated.get("identity")==identity
                         and settings.get("backup_destination")==destination and settings.get("backup_destination_identity")==identity
                         and settings.get("backup_auto") and settings.get("backup_auto_cleanup") and not _space_available()):
@@ -3595,6 +3646,22 @@ def _engagement_room_fresh(rec):
 _euler_states = {}
 
 
+def _persist_engagement_windows(rec, rows, source):
+    previous = {key: rec[key] for key in ("engagement_windows", "engagement_source") if key in rec}
+    if rows:
+        rec["engagement_windows"] = rec.get("engagement_windows", []) + rows
+        rec["engagement_source"] = source
+    if _save_state_sync(durable=True):
+        return True
+    # Only a failed SQLite commit requires undoing the staged change.
+    for key in ("engagement_windows", "engagement_source"):
+        if key in previous:
+            rec[key] = previous[key]
+        else:
+            rec.pop(key, None)
+    return False
+
+
 def _euler_target(rec):
     if settings.get("signer_enabled") or not settings.get("euler_enabled") or rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
         return False
@@ -3624,15 +3691,12 @@ async def _euler_one(rec, key, seen):
     def save(rows):
         state=current()
         if state is None:
-            return
+            return False
         old=rec.get("engagement_windows",[])
         rows=validate_windows(rows,duration=state[0],expected_room=room)
         if len(old)+len(rows)>MAX_ENGAGEMENT_WINDOWS or (old and rows[0]["start"]<old[-1]["end"]):
             raise RuntimeError("Engagement interval limit reached")
-        rec["engagement_windows"]=old+rows
-        rec["engagement_source"]="euler_stream"
-        if not _save_state_sync(durable=True):
-            raise RuntimeError("Engagement persistence failed")
+        return _persist_engagement_windows(rec, rows, "euler_stream")
     def status(value):
         _euler_states[rid]=value
     try:
@@ -3707,15 +3771,12 @@ async def _signer_one(rec,key,seen):
     def save(rows):
         state=current()
         if state is None:
-            return
+            return False
         old=rec.get("engagement_windows",[])
         rows=validate_windows(rows,duration=state[0],expected_room=room)
         if len(old)+len(rows)>MAX_ENGAGEMENT_WINDOWS or (old and rows[0]["start"]<old[-1]["end"]):
             raise RuntimeError("Engagement interval limit reached")
-        rec["engagement_windows"]=old+rows
-        rec["engagement_source"]="local_signer"
-        if not _save_state_sync(durable=True):
-            raise RuntimeError("Engagement persistence failed")
+        return _persist_engagement_windows(rec, rows, "local_signer")
     def status(value):
         _signer_states[rid]=value
     try:
@@ -3823,10 +3884,7 @@ async def ingest_engagement(rec_id: str, req: EngagementInput):
         pending.append(row)
     if len(old)+len(pending)>MAX_ENGAGEMENT_WINDOWS:
         raise HTTPException(409,"Engagement recording limit reached")
-    if pending:
-        rec["engagement_windows"]=old+pending
-        rec["engagement_source"]="trusted_local_collector"
-    if not _save_state_sync(durable=True):
+    if not _persist_engagement_windows(rec, pending, "trusted_local_collector"):
         raise HTTPException(507,"Could not persist engagement; retry the identical batch")
     return {"accepted":len(pending),"duplicates":len(rows)-len(pending)}
 

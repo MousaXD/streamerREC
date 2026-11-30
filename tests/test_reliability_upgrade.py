@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,51 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 main._recover_backup_jobs()
                 self.assertEqual(main._backup_job['state'],'interrupted')
                 self.assertFalse(main._backup_progress['running'])
+
+    async def test_auto_backup_waits_for_all_pending_jobs_and_readable_journal(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json';socket=Path(d)/'worker.sock';socket.touch()
+            older={'id':'older','state':'paused'}
+            latest={'id':'latest','state':'completed'}
+            state_store.write_job(path,older);state_store.write_job(path,latest)
+            with patch.object(main,'STATE_FILE',path),patch.object(main,'BACKUP_SOCKET',socket),patch.object(main,'_backup_job',latest),patch.object(main,'_backup_task',None),patch.object(main,'_backup_progress',{}),patch.object(main,'settings',{'backup_destination':'gdrive:fixture','backup_auto':True}):
+                self.assertFalse(main._automatic_backup_ready())
+                state_store.write_job(path,{**older,'state':'cancelled'})
+                self.assertTrue(main._automatic_backup_ready())
+                with patch.object(state_store,'jobs',side_effect=sqlite3.OperationalError('fixture journal failure')):
+                    self.assertFalse(main._automatic_backup_ready())
+
+    async def test_auto_backup_rechecks_pending_jobs_after_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json';socket=Path(d)/'worker.sock';socket.touch()
+            settings={'backup_destination':'gdrive:fixture','backup_auto':True,'backup_auto_cleanup':True,'backup_destination_kind':'direct_cloud'}
+            async def validate(*args,**kwargs):
+                state_store.write_job(path,{'id':'paused-during-validation','state':'paused'})
+                return {'kind':'direct_cloud','identity':None}
+            with patch.object(main,'STATE_FILE',path),patch.object(main,'BACKUP_SOCKET',socket),patch.object(main,'_backup_job',None),patch.object(main,'_backup_task',None),patch.object(main,'_backup_progress',{}),patch.object(main,'settings',settings),patch.object(main,'_space_available',return_value=False),patch.object(main,'_cleanup_candidates',return_value=[{'id':'r'}]),patch.object(main,'call_backup',side_effect=validate),patch.object(main,'_start_backup') as start,patch.object(main.asyncio,'sleep',side_effect=[None,asyncio.CancelledError]):
+                with self.assertRaises(asyncio.CancelledError):
+                    await main._backup_monitor()
+                start.assert_not_called()
+
+    async def test_bigo_same_second_capture_uses_recording_id_and_rejects_existing_stem(self):
+        from datetime import datetime, timezone
+        url='https://www.bigo.tv/fixture'
+        fixed=datetime(2026,1,1,12,0,0,tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            channel={'id':'c','url':url,'display_name':'Fixture','recording_id':'r1'}
+            rec={'id':'r1','channel_id':'c','url':url,'platform':'Bigo','quality':'best','format':'ts','status':'starting','log':[]}
+            resolution=main._bigo_resolution(url,'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
+            occupied=root/'Bigo'/'Fixture'/'2026-01-01'/'Fixture_2026-01-01_12-00-00_r1.ts'
+            occupied.parent.mkdir(parents=True);occupied.write_bytes(b'original fixture')
+            with patch.object(main,'RECORDINGS_DIR',root),patch.object(main,'HARDENED',False),patch.object(main,'channels',{'c':channel}),patch.object(main,'recordings',{'r1':rec}),patch.object(main,'settings',{'auto_retry':False,'proxy':''}),patch.object(main,'datetime') as clock,patch.object(main,'_save_state'),patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn:
+                clock.now.return_value=fixed
+                await main.run_recording('r1',bigo_resolution=resolution)
+                spawn.assert_not_awaited()
+            self.assertEqual(rec['status'],'error')
+            self.assertIn('Capture destination already exists',rec['error'])
+            self.assertNotIn('filepath',rec)
+            self.assertEqual(occupied.read_bytes(),b'original fixture')
 
     async def test_mounted_backup_http_range(self):
         import base64

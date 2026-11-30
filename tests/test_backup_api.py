@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 import main
+import state_store
 from recording_library import build_library
 
 
@@ -130,6 +131,23 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main,'call_backup',AsyncMock(return_value=self.result)),patch.object(main,'_save_state_sync',return_value=False):
             with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','evict')
         self.assertTrue(self.media.exists())
+
+    async def test_json_export_failure_keeps_local_and_committed_receipt(self):
+        self.assertTrue(main._save_state_sync(durable=True))
+        old = main.STATE_FILE.read_bytes()
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])),patch.object(Path,'replace',side_effect=OSError('fixture export failure')):
+            with self.assertRaisesRegex(RuntimeError,'JSON rollback export unavailable'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertTrue(self.media.exists())
+        self.assertEqual(self.rec['backup'],self.ref)
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],self.ref)
+        self.assertEqual(main.STATE_FILE.read_bytes(),old)
+
+    async def test_backup_settings_remain_committed_when_export_fails(self):
+        with patch.object(main,'call_backup',AsyncMock(return_value={'destination':'gdrive:fixture','identity':None})),patch.object(main,'_export_state_json',side_effect=OSError('fixture export failure')):
+            await main.backup_settings(main.BackupSettingsRequest(destination='gdrive:fixture',auto_sync=True,interval_minutes=15))
+        self.assertTrue(main.settings['backup_auto'])
+        self.assertEqual(state_store.load(main.STATE_FILE)['settings'],main.settings)
 
     async def test_changed_metadata_or_media_keeps_local(self):
         async def changed(op,**kw):

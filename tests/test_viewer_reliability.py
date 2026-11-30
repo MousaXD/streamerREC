@@ -45,6 +45,15 @@ class ViewerReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.ch['is_live'])
         self.assertEqual(self.ch['viewer_count'], 0)
 
+    async def test_access_refusal_is_recorded_as_a_miss(self):
+        self.rec['viewer_room_id']='123'
+        response=self.observation(None,viewer_status='access_refused')
+        response.update(is_live=False,room_id='')
+        with patch.object(main,'probe_live',AsyncMock(return_value=response)):
+            await main._sample_recording_viewers('c','r')
+        self.assertEqual(self.rec['viewer_miss_reasons'],{'access_refused':1})
+        self.assertEqual(self.rec['viewer_samples'],[])
+
     async def test_mismatched_room_and_stopped_capture(self):
         self.rec['viewer_room_id'] = '456'
         with patch.object(main, 'probe_live', AsyncMock(return_value=self.observation(10))) as probe:
@@ -104,6 +113,20 @@ class ViewerReliabilityTests(unittest.IsolatedAsyncioTestCase):
             result = await main.probe_live(URL, viewer_only=True, allow_fallback=False, room_id='123')
         self.assertEqual(result['viewer_count'], 25)
         direct.assert_awaited_once(); spawn.assert_not_awaited()
+
+    async def test_direct_refusal_stops_viewer_probe(self):
+        refusal=self.observation(None,viewer_status='access_refused')
+        with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=refusal)),patch.object(main,'probe_tiktok_user_room',AsyncMock()) as alternate,patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn,patch.object(main,'_probe_tiktok_streamlink',AsyncMock()) as fallback:
+            result=await main.probe_live(URL,viewer_only=True,allow_fallback=True,room_id='123')
+        self.assertEqual(result,refusal)
+        alternate.assert_not_awaited();spawn.assert_not_awaited();fallback.assert_not_awaited()
+
+    async def test_alternate_refusal_stops_viewer_probe(self):
+        refusal=self.observation(None,viewer_status='access_refused')
+        with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=self.observation(None))),patch.object(main,'probe_tiktok_user_room',AsyncMock(return_value=refusal)) as alternate,patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn,patch.object(main,'_probe_tiktok_streamlink',AsyncMock()) as fallback:
+            result=await main.probe_live(URL,viewer_only=True,allow_fallback=True,room_id='123')
+        self.assertEqual(result,refusal)
+        alternate.assert_awaited_once();spawn.assert_not_awaited();fallback.assert_not_awaited()
 
     async def test_stale_count_expires_from_api(self):
         self.ch.update(id='c', is_live=True, viewer_checked_at=time.time()-61)

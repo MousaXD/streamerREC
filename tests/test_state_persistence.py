@@ -79,6 +79,7 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
             ("settings", {}),
             ("_save_state_pending", False),
             ("_save_state_task", None),
+            ("_state_export_current", False),
         ):
             patcher = patch.object(main, name, value)
             patcher.start()
@@ -98,6 +99,55 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
 
     def persisted_samples(self):
         return json.loads(self.path.read_text())["recordings"]["r"]["viewer_samples"]
+
+    async def test_sqlite_commit_survives_export_failure_and_next_save_repairs_export(self):
+        self.assertTrue(main._save_state_sync(durable=True))
+        old = self.path.read_bytes()
+        self.record['viewer_samples'].append({'seconds': 30, 'viewers': 42})
+        with patch.object(Path, 'replace', side_effect=OSError('fixture export failure')), self.assertLogs('streamrec', level='WARNING') as logs:
+            self.assertTrue(main._save_state_sync(durable=True))
+        self.assertIn('JSON rollback export may be stale', logs.output[0])
+        self.assertFalse(main._state_export_current)
+        self.assertEqual(self.path.read_bytes(), old)
+        self.assertEqual(state_store.load(self.path)['recordings']['r'], self.record)
+        self.assertEqual(list(self.path.parent.glob('.state-export-*')), [])
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.assertTrue(main._state_export_current)
+        self.assertEqual(json.loads(self.path.read_text()), state_store.load(self.path))
+
+    async def test_sqlite_failure_does_not_replace_export(self):
+        self.assertTrue(main._save_state_sync())
+        old = self.path.read_bytes()
+        self.record['viewer_samples'].append({'seconds': 30, 'viewers': 42})
+        with patch.object(state_store, 'save', side_effect=OSError('fixture commit failure')), patch.object(main, '_export_state_json') as export:
+            self.assertFalse(main._save_state_sync(durable=True))
+        export.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), old)
+        self.assertEqual(state_store.load(self.path), json.loads(old))
+
+    @unittest.skipIf(main.IS_WINDOWS, 'directory fsync is POSIX-only')
+    async def test_directory_fsync_failure_is_not_a_sqlite_commit_failure(self):
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.record['viewer_samples'].append({'seconds': 30, 'viewers': 42})
+        with patch.object(main.os, 'fsync', side_effect=[None, OSError('fixture directory sync failure')]):
+            self.assertTrue(main._save_state_sync(durable=True))
+        self.assertFalse(main._state_export_current)
+        self.assertEqual(state_store.load(self.path)['recordings']['r'], self.record)
+        self.assertEqual(list(self.path.parent.glob('.state-export-*')), [])
+
+    async def test_engagement_rolls_back_only_uncommitted_changes(self):
+        row = {'start': 0, 'end': 15, 'room_id': '123', 'likes': 3}
+        with patch.object(state_store, 'save', side_effect=OSError('fixture commit failure')):
+            self.assertFalse(main._persist_engagement_windows(self.record, [row], 'local_signer'))
+        self.assertNotIn('engagement_windows', self.record)
+        self.assertNotIn('engagement_source', self.record)
+        with patch.object(main, '_export_state_json', side_effect=OSError('fixture export failure')):
+            self.assertTrue(main._persist_engagement_windows(self.record, [row], 'local_signer'))
+        self.assertEqual(state_store.load(self.path)['recordings']['r'], self.record)
+        with patch.object(state_store, 'save', side_effect=OSError('fixture commit failure')):
+            self.assertFalse(main._persist_engagement_windows(self.record, [{**row, 'start': 15, 'end': 30}], 'local_signer'))
+        self.assertEqual(self.record['engagement_windows'], [row])
+        self.assertEqual(self.record['engagement_source'], 'local_signer')
 
     async def test_continuous_updates_cannot_postpone_first_save(self):
         windows = []
