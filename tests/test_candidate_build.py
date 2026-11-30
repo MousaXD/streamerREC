@@ -37,3 +37,12 @@ class CandidateBuildTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 candidate.build('streamerrec-streamrec:rollback-fixture','1234567','abcdef0')
             inspect.assert_not_called()
+
+    def test_candidate_must_preserve_config_and_exact_layer_prefix(self):
+        base={'RootFS':{'Layers':['fixture1','fixture2']},'Config':{'User':'fixture','Labels':{'title':'fixture'},'Cmd':['server']}}
+        good={'RootFS':{'Layers':['fixture1','fixture2','source']},'Config':{'User':'fixture','Labels':{'title':'fixture','org.opencontainers.image.revision':'rev'},'Cmd':['server']}}
+        candidate.verify_image_contract(base,good,'rev')
+        for bad in ({**good,'RootFS':{'Layers':['fixture1','fixture2','source','extra']}},
+                    {**good,'Config':{**good['Config'],'User':'root'}},
+                    {**good,'Config':{**good['Config'],'Cmd':['other']}}):
+            with self.assertRaises(ValueError):candidate.verify_image_contract(base,bad,'rev')

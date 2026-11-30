@@ -87,6 +87,19 @@ def verify_files(tag, rev, files):
         raise ValueError('Image runtime files do not match committed source')
 
 
+def verify_image_contract(base, candidate, rev):
+    # The generated recipe has exactly one filesystem-changing instruction.
+    # Also reject any changed command, privileges, env, or other image config.
+    layers = base.get('RootFS',{}).get('Layers') or []
+    actual_layers = candidate.get('RootFS',{}).get('Layers') or []
+    if not layers or len(actual_layers) != len(layers) + 1 or actual_layers[:-1] != layers:
+        raise ValueError('Candidate does not retain exactly the verified base plus one source layer')
+    expected = dict(base.get('Config') or {})
+    expected['Labels'] = {**(expected.get('Labels') or {}), 'org.opencontainers.image.revision':rev}
+    if candidate.get('Config') != expected:
+        raise ValueError('Candidate runtime configuration differs from verified base')
+
+
 def build(base_tag, base_rev, rev):
     if not _TAG.fullmatch(base_tag) or base_tag == IMAGE + ':latest':
         raise ValueError('Use a named, preserved local rollback/base image, not latest')
@@ -121,11 +134,7 @@ def build(base_tag, base_rev, rev):
         raise ValueError('Base image changed during candidate preparation')
     if existing is None or (existing.get('Config',{}).get('Labels') or {}).get('org.opencontainers.image.revision') != rev:
         raise ValueError('Candidate revision label mismatch')
-    # A source-layer image must retain the original image layers exactly.
-    layers = base.get('RootFS',{}).get('Layers') or []
-    candidate_layers = existing.get('RootFS',{}).get('Layers') or []
-    if not layers or candidate_layers[:len(layers)] != layers:
-        raise ValueError('Candidate does not retain verified base layers')
+    verify_image_contract(base, existing, rev)
     verify_files(candidate,rev,files)
     return {'candidate':candidate,'image_id':existing['Id'],'source_revision':rev,
             'runtime_files_verified':len(files),'size_bytes':existing['Size']}
