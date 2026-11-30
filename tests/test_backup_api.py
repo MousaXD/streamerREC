@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 import main
 from recording_library import build_library
@@ -36,6 +37,93 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':False}])):
             with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','evict')
         self.assertTrue(self.media.exists())
+
+    async def test_automatic_cleanup_rechecks_policy_after_remote_verification(self):
+        main.settings.update(backup_auto=True, backup_auto_cleanup=True,
+                             backup_destination_kind='direct_cloud', minimum_free_gib=1)
+        job={'state':'running','destination':'gdrive:fixture','mirrors':[],
+             'verified_only':True,'automatic_cleanup':True}
+        async def change_policy(op, **kwargs):
+            if op=='sync':return self.result
+            main.settings['backup_auto_cleanup']=False
+            return {'verified':True}
+        with patch.object(main,'call_backup',side_effect=change_policy),patch.object(main.shutil,'disk_usage',return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(RuntimeError,'cleanup policy changed'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict',eviction_job=job)
+        self.assertTrue(self.media.exists())
+
+    async def test_automatic_cleanup_stops_when_disk_target_is_met(self):
+        main.settings.update(backup_auto=True,backup_auto_cleanup=True,
+                             backup_destination_kind='direct_cloud',minimum_free_gib=1)
+        job={'state':'running','destination':'gdrive:fixture','mirrors':[],
+             'verified_only':True,'automatic_cleanup':True}
+        with patch.object(main,'call_backup',AsyncMock()) as call,patch.object(main.shutil,'disk_usage',return_value=SimpleNamespace(free=2*1024**3)):
+            with self.assertRaisesRegex(RuntimeError,'space target reached'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict',eviction_job=job)
+            call.assert_not_awaited()
+        self.assertTrue(self.media.exists())
+
+    async def test_queued_eviction_cancelled_during_verification_keeps_local(self):
+        job={'state':'running','destination':'gdrive:fixture','mirrors':[]}
+        async def cancel_job(op,**kwargs):
+            if op=='sync':return self.result
+            job['state']='cancelling'
+            return {'verified':True}
+        with patch.object(main,'call_backup',side_effect=cancel_job):
+            with self.assertRaisesRegex(RuntimeError,'Eviction policy changed'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict',eviction_job=job)
+        self.assertTrue(self.media.exists())
+
+    async def test_paused_eviction_retries_current_recording_on_resume(self):
+        self.rec['backup']=self.ref
+        job={'id':'job','state':'running','action':'evict','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture',
+             'mirrors':[],'verified_only':True,'automatic_cleanup':False}
+        async def pause_job(op,**kwargs):
+            if op=='sync':return self.result
+            job['state']='pausing'
+            return {'verified':True}
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}):
+            with patch.object(main,'call_backup',side_effect=pause_job):
+                await main._run_backup(job)
+            self.assertEqual((job['state'],job['done'],job['succeeded']),('paused',0,0))
+            self.assertNotIn('backup_error',self.rec)
+            self.assertTrue(self.media.exists())
+            job.update(state='running',error=None)
+            with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+                await main._run_backup(job)
+            self.assertEqual((job['state'],job['done'],job['succeeded']),('completed',1,1))
+            self.assertFalse(self.media.exists())
+
+    async def test_cleanup_space_target_stops_without_invalidating_receipt(self):
+        self.rec['backup']=self.ref
+        main.settings.update(backup_auto=True,backup_auto_cleanup=True,
+                             backup_destination_kind='direct_cloud',minimum_free_gib=1)
+        job={'id':'job','state':'running','action':'evict','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture',
+             'mirrors':[],'verified_only':True,'automatic_cleanup':True}
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}),patch.object(main.shutil,'disk_usage',return_value=SimpleNamespace(free=2*1024**3)):
+            await main._run_backup(job)
+        self.assertEqual((job['state'],job['done'],job['failed']),('cancelled',0,{}))
+        self.assertNotIn('backup_error',self.rec)
+        self.assertEqual(main._backup_record_status(self.rec),'verified')
+        self.assertTrue(self.media.exists())
+
+    async def test_import_cannot_change_backup_authorization(self):
+        main.settings.update(backup_auto_cleanup=False,backup_auto=False)
+        result=await main.import_config(main.ImportRequest(settings={'backup_destination':'other:fixture','backup_auto_cleanup':True,'backup_auto':True}))
+        self.assertEqual(result['skipped_settings'],['backup_auto','backup_auto_cleanup','backup_destination'])
+        self.assertEqual(main.settings['backup_destination'],'gdrive:fixture')
+        self.assertFalse(main.settings['backup_auto_cleanup'])
+        self.assertFalse(main.settings['backup_auto'])
+
+    async def test_legacy_verified_eviction_requires_fresh_confirmation(self):
+        job={'id':'legacy','state':'paused','action':'evict','verified_only':True,'destination':'gdrive:fixture'}
+        with patch.object(main,'_backup_progress',{'running':False}),patch.object(main,'_backup_job',None),patch.object(main.state_store,'jobs',return_value=[job]):
+            with self.assertRaises(main.HTTPException) as exc:
+                await main.backup_job_control('legacy',main.BackupJobControl(action='resume'))
+        self.assertEqual(exc.exception.status_code,409)
+        self.assertIn('ambiguous',exc.exception.detail)
 
     async def test_failed_state_save_keeps_local(self):
         with patch.object(main,'call_backup',AsyncMock(return_value=self.result)),patch.object(main,'_save_state_sync',return_value=False):

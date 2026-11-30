@@ -2865,9 +2865,9 @@ def _mirror_receipt(rec, target):
     return next((r for r in _all_receipts(rec) if r.get("destination")==target["destination"] and r.get("destination_identity")==target.get("identity")),None)
 
 
-async def _sync_mirrors(rec, primary):
+async def _sync_mirrors(rec, primary, *, targets=None):
     # Copies remain immutable and their receipts are independently persisted.
-    for target in _mirror_targets():
+    for target in _mirror_targets() if targets is None else targets:
         if target["destination"]==primary["destination"]:
             continue
         ref=_mirror_receipt(rec,target)
@@ -3013,12 +3013,48 @@ def _restore_backup_file(staged, target, ref):
         tmp.unlink(missing_ok=True)
 
 
-async def _backup_one(rec, destination, action):
+class EvictionPolicyChanged(RuntimeError):
+    def __init__(self, message, *, stop=True):
+        super().__init__(message)
+        self.stop = stop
+
+
+def _check_eviction_policy(rec, job):
+    """Recheck queued eviction authorization immediately before removing media."""
+    if job is None:
+        return
+    if (job.get("state") != "running" or
+            job.get("destination") != settings.get("backup_destination") or
+            job.get("destination_identity") != settings.get("backup_destination_identity") or
+            job.get("mirrors", []) != _mirror_targets()):
+        raise EvictionPolicyChanged("Eviction policy changed; local media retained")
+    if job.get("verified_only") and rec.get("is_favorite"):
+        raise EvictionPolicyChanged("Favorite protected; local media retained", stop=False)
+    if job.get("automatic_cleanup"):
+        reserve = _reserve_bytes()
+        cutoff = time.time() - max(0, int(settings.get("backup_keep_local_days", 7))) * 86400
+        if (not settings.get("backup_auto") or not settings.get("backup_auto_cleanup") or
+                settings.get("backup_destination_kind") != "direct_cloud" or not reserve):
+            raise EvictionPolicyChanged("Automatic cleanup policy changed; local media retained")
+        if rec.get("created_at", 0) > cutoff:
+            raise EvictionPolicyChanged("Recording is within the current retention period; local media retained", stop=False)
+        try:
+            needs_space = shutil.disk_usage(RECORDINGS_DIR).free < 2 * reserve
+        except OSError:
+            needs_space = False
+        if not needs_space:
+            raise EvictionPolicyChanged("Cleanup space target reached or unavailable; local media retained")
+
+
+async def _backup_one(rec, destination, action, *, eviction_job=None):
     rid = rec.get("id")
     if not _backup_eligible(rec):
         raise RuntimeError("Recording is still active or has no media")
     local = _library_media_path(rec)
     ref = rec.get("backup")
+    if action == "evict":
+        _check_eviction_policy(rec, eviction_job)
+        eviction_targets = [dict(t) for t in (eviction_job.get("mirrors", []) if eviction_job is not None else _mirror_targets())]
     if action == "restore":
         if local or not ref or not rec.get("filepath"):
             raise RuntimeError("No backup-only recording to restore")
@@ -3063,20 +3099,27 @@ async def _backup_one(rec, destination, action):
             else: rec["backup"] = ref
             rec["backup_copies"]=prior_copies
             raise RuntimeError("Could not persist backup metadata; local media retained")
-        await _sync_mirrors(rec,rec["backup"])
+        if action == "evict":
+            await _sync_mirrors(rec, rec["backup"], targets=eviction_targets)
+        else:
+            await _sync_mirrors(rec,rec["backup"])
         if not _save_state_sync(durable=True):
             raise RuntimeError("Could not persist all backup receipts; local media retained")
         if action == "evict":
             # The host just verified BOTH objects. Persist receipt before unlink;
             # if interrupted, the existing file or the verified copy is retained.
-            required=[rec["backup"]]+[_mirror_receipt(rec,t) for t in _mirror_targets()]
+            primary = rec["backup"]
+            required=[primary]+[_mirror_receipt(rec,t) for t in eviction_targets]
             for copy in required:
-                if not copy or not (await call_backup("verify", timeout=240, ref=copy))["verified"]:
+                if (not copy or copy.get("md5") != primary.get("md5") or
+                        copy.get("metadata_md5") != primary.get("metadata_md5") or
+                        not (await call_backup("verify", timeout=240, ref=copy))["verified"]):
                     raise RuntimeError("Backup verification failed; local media retained")
             if recordings.get(rid) is not rec or not _backup_eligible(rec) or _library_media_path(rec) != local or _backup_signature(local) != result["signature"]:
                 raise RuntimeError("Recording changed; local media retained")
             if _backup_metadata(rec) != metadata:
                 raise RuntimeError("Recording metadata changed; sync again before removing the local file")
+            _check_eviction_policy(rec, eviction_job)
             local.unlink()
             rec["local_removed_at"] = time.time()
             _save_state_sync()
@@ -3159,12 +3202,24 @@ async def _run_backup(job):
                 if rec is None:
                     raise RuntimeError("Recording no longer exists")
                 if job.get("verified_only") and (rec.get("is_favorite") or not rec.get("backup") or not _library_media_path(rec)):
-                    raise RuntimeError("Protected favorite, missing receipt, or missing local file; skipped")
-                await _backup_one(rec, job["destination"], job["action"])
+                    raise EvictionPolicyChanged("Protected favorite, missing receipt, or missing local file; skipped", stop=False)
+                if job["action"] == "evict":
+                    await _backup_one(rec, job["destination"], job["action"], eviction_job=job)
+                else:
+                    await _backup_one(rec, job["destination"], job["action"])
                 if not _save_state_sync(durable=True):
                     raise RuntimeError("Could not persist recording state")
                 job["succeeded"] += 1
                 job["processed_bytes"] += int(rec.get("bytes") or 0)
+            except EvictionPolicyChanged as exc:
+                # A policy stop does not invalidate an otherwise verified receipt.
+                # Keep the current index intact on pause so resume can retry it.
+                if exc.stop:
+                    if job["state"] not in ("pausing", "cancelling"):
+                        job["state"] = "cancelling"
+                    job["error"] = str(exc)
+                    break
+                job["failed"][rid] = str(exc)
             except Exception as exc:
                 error = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; local media retained"
                 if rec is not None:
@@ -3210,7 +3265,7 @@ def _launch_backup(job):
     _backup_task = asyncio.create_task(_run_backup(job))
 
 
-def _start_backup(action, ids=None, *, verified_only=False):
+def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=False):
     if _backup_task and not _backup_task.done():
         raise HTTPException(409, "Backup job already running")
     destination = settings.get("backup_destination", "")
@@ -3222,7 +3277,7 @@ def _start_backup(action, ids=None, *, verified_only=False):
     if not ids:
         raise HTTPException(409, "No eligible recordings")
     _launch_backup({"id":uuid.uuid4().hex, "action":action, "ids":ids, "destination":destination,
-                    "destination_identity":settings.get("backup_destination_identity"), "mirrors":_mirror_targets(), "verified_only":verified_only,
+                    "destination_identity":settings.get("backup_destination_identity"), "mirrors":_mirror_targets(), "verified_only":verified_only, "automatic_cleanup":automatic_cleanup,
                     "done":0, "succeeded":0, "failed":{}, "processed_bytes":0,
                     "total":len(ids), "total_bytes":sum(int(recordings.get(rid,{}).get("bytes") or 0) for rid in ids),
                     "started_at":time.time(), "state":"running"})
@@ -3284,6 +3339,8 @@ async def backup_job_control(job_id: str, req: BackupJobControl):
         return {"job":_job_public(job)}
     if req.action != "resume" or job["state"] not in ("paused", "interrupted"):
         raise HTTPException(409, "Job cannot be resumed")
+    if job.get("action") == "evict" and job.get("verified_only") and "automatic_cleanup" not in job:
+        raise HTTPException(409, "Legacy eviction authorization is ambiguous; cancel and select recordings again")
     if (job["destination"] != settings.get("backup_destination") or
             job.get("destination_identity") != settings.get("backup_destination_identity") or job.get("mirrors",[])!=_mirror_targets()):
         raise HTTPException(409, "Restore the original destination before resuming")
@@ -3356,7 +3413,7 @@ async def _backup_monitor():
                         and settings.get("backup_auto") and settings.get("backup_auto_cleanup") and not _space_available()):
                     candidates=_cleanup_candidates()
                     if candidates:
-                        _start_backup("evict",[r["id"] for r in candidates],verified_only=True)
+                        _start_backup("evict",[r["id"] for r in candidates],verified_only=True,automatic_cleanup=True)
                         continue
             pending=[rid for rid,rec in recordings.items() if _backup_eligible(rec) and _backup_record_status(rec) not in ("verified","backup_only")]
             if pending:
@@ -4750,8 +4807,15 @@ async def import_config(req: ImportRequest):
         "retention_days": int, "max_duration": int,
         "webhook_url": str, "auto_stop_stalled": bool,
     }
+    skipped_settings = []
     for k, v in req.settings.items():
         if k in settings:
+            # Backup configuration must pass destination validation and explicit
+            # cleanup confirmation, not the generic configuration import path.
+            if k.startswith("backup_"):
+                if v != settings[k]:
+                    skipped_settings.append(k)
+                continue
             expected = _TYPE_MAP.get(k)
             if expected and not isinstance(v, expected):
                 logger.warning("Import: skipping %s (expected %s, got %s)", k, expected, type(v).__name__)
@@ -4764,7 +4828,7 @@ async def import_config(req: ImportRequest):
                     v = settings[k]  # keep default
             settings[k] = v
     _save_state()
-    return {"ok": True, "imported_channels": imported}
+    return {"ok": True, "imported_channels": imported, "skipped_settings": sorted(skipped_settings)}
 
 
 # ── Account (local user profile) ──────────────────────────────────────────────
