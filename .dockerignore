@@ -6,6 +6,7 @@
 !main.py
 !bigo.py
 !bigo_recorder.py
+!capture_evidence.py
 !network_policy.py
 !live_features.py
 !recording_library.py

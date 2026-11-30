@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 from typing import TYPE_CHECKING
 
 from bigo import BIGO_USER_AGENT, BigoError, decrypt_web_protection_prefix
+from capture_evidence import write_open_evidence
 from streamlink import Streamlink
 from streamlink.exceptions import StreamError
 from streamlink.session.http import SSLContextAdapter
@@ -314,7 +315,7 @@ def _write_chunk(destination, chunk: bytes) -> None:
 
 
 def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", quality: str = "best",
-           alternate_urls: tuple[str, ...] = ()) -> int:
+           alternate_urls: tuple[str, ...] = (), ownership_nonce: str = "") -> int:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise BigoError("BIGO media URL must be a valid HTTP or HTTPS URL")
@@ -362,6 +363,8 @@ def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", qual
         # Exclusive creation also protects against a race after the preflight.
         # Never truncate an existing capture, including a symlink target.
         with output.open("xb", buffering=0) as destination:
+            if ownership_nonce:
+                write_open_evidence(output, destination.fileno(), ownership_nonce)
             # The parent accepts this exact marker only after exclusive open.
             # It never contains the path, URL, cookies or other credentials.
             print("[BIGO] capture-opened", flush=True)
@@ -394,10 +397,11 @@ def main() -> int:
     parser.add_argument("--cookies-file", default="")
     parser.add_argument("--quality", default="best")
     parser.add_argument("--alternate-url", action="append", default=[])
+    parser.add_argument("--ownership-nonce", default="")
     args = parser.parse_args()
 
     try:
-        return record(args.url, Path(args.output), args.proxy, args.cookies_file, args.quality, tuple(args.alternate_url))
+        return record(args.url, Path(args.output), args.proxy, args.cookies_file, args.quality, tuple(args.alternate_url), args.ownership_nonce)
     except Exception as exc:
         # HTTP/Streamlink errors can include signed media URLs or cookies.
         # Keep diagnostics useful without persisting their raw messages.

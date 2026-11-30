@@ -85,6 +85,29 @@ class BigoRecorderTests(unittest.TestCase):
         self.assertNotIn('private-fixture',err.getvalue())
         self.assertIn('OSError',err.getvalue())
 
+    def test_child_evidence_precedes_first_media_read_and_marker(self):
+        from capture_evidence import read_open_evidence
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d).resolve()/'new.ts'; nonce='a'*32
+            info=path.parent.stat(); workspace=[info.st_dev,info.st_ino]
+            reader=Mock(); chunks=iter((b'fixture',b''))
+            def read(*args):
+                self.assertIsNotNone(read_open_evidence(path,nonce,workspace))
+                return next(chunks)
+            reader.read.side_effect=read
+            with patch('bigo_recorder.Streamlink'),patch('bigo_recorder._open_best_source',return_value=reader),redirect_stdout(io.StringIO()):
+                self.assertEqual(record('https://example.invalid/live',path,ownership_nonce=nonce),0)
+            self.assertEqual(path.read_bytes(),b'fixture')
+
+    def test_evidence_failure_does_not_read_media_or_emit_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d).resolve()/'new.ts'; reader=Mock()
+            with patch('bigo_recorder.Streamlink'),patch('bigo_recorder._open_best_source',return_value=reader),patch('bigo_recorder.write_open_evidence',side_effect=OSError('fixture')),redirect_stdout(io.StringIO()) as logs:
+                with self.assertRaises(OSError):record('https://example.invalid/live',path,ownership_nonce='a'*32)
+            self.assertNotIn('[BIGO] capture-opened',logs.getvalue())
+            reader.read.assert_not_called()
+            reader.close.assert_called_once()
+
     def test_separate_sources_skip_failed_candidate_and_keep_probe_bytes(self):
         reader = Mock()
         reader.read.return_value = b"remaining"
