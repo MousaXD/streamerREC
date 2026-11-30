@@ -27,6 +27,7 @@ class SignerAccumulator(Accumulator):
         rows=json.loads(raw)
         if not isinstance(rows,list) or len(rows)>8192:
             raise ValueError('Invalid broker batch')
+        events=[]
         for row in rows:
             if not isinstance(row,dict) or set(row)!=FIELDS:
                 raise ValueError('Invalid broker event')
@@ -46,6 +47,12 @@ class SignerAccumulator(Accumulator):
                 continue
             if stamp>=10**12:
                 stamp/=1000
+            events.append((metric,count,msg,stamp,group))
+        # Validate the complete batch before touching shared deduplication
+        # state. Expired IDs from an earlier connection must not consume
+        # capacity before the first fresh event can be accepted.
+        self.prune(now)
+        for metric,count,msg,stamp,group in events:
             self.accept_count(metric,count,msg,stamp,now,group)
 
 
@@ -74,6 +81,7 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
         status('waiting_for_room_events')
         acc=None
         last_frame=time.monotonic()
+        confirmed_at=None
         while current() is not None:
             try:
                 raw=await asyncio.wait_for(proc.stdout.readline(),timeout=5)
@@ -87,6 +95,8 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                     return
                 if len(raw)>MAX_FRAME:
                     raise ValueError('Broker batch exceeds limit')
+                if not raw.endswith(b'\n'):
+                    raise ValueError('Incomplete broker batch')
                 now=time.time()
                 last_frame=time.monotonic()
                 if acc is None:
@@ -94,6 +104,7 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                     # as measured time.
                     acc=SignerAccumulator(room,media_start,now,seen)
                 acc.frame(raw,now)
+                confirmed_at=now
                 if acc.verified:
                     status('receiving')
             state=current()
@@ -101,10 +112,12 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                 return
             if acc:
                 elapsed,previous=state
-                rows=acc.drain(elapsed,previous)
+                # A read timeout is not evidence that the broker is still
+                # delivering events. Only mature windows through the last
+                # complete frame, even if the recording has advanced.
+                rows=acc.drain(min(elapsed,confirmed_at-media_start),previous)
                 if rows:
                     save(rows)
-                acc.prune(time.time())
     finally:
         if proc.returncode is None:
             try:

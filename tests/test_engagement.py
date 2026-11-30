@@ -29,6 +29,21 @@ class EngagementTests(unittest.TestCase):
                      [window(start=float('nan'),gifts=1)], [window(gifts=1,room='wrong')]):
             with self.assertRaises(ValueError):validate_windows(rows)
 
+    def test_rounding_and_unbounded_integer_validation(self):
+        # The old scaled-float length check admitted a stored 999ms window.
+        with self.assertRaises(ValueError):
+            validate_windows([window(0.0025,1.0015,gifts=1)])
+        with self.assertRaises(ValueError):
+            validate_windows([window(0,10**1000,gifts=1)])
+        rows=validate_windows([window(0.0025,1.004,gifts=1)])
+        self.assertEqual(rows,validate_windows(rows))
+
+    def test_fractional_clip_preserves_valid_window_length(self):
+        rows=validate_windows([window(0.003,1.003,gifts=1)])
+        clipped=clip_windows(rows,0.0005,1.5)
+        self.assertEqual(clipped,validate_windows(clipped))
+        self.assertEqual(summarize(clipped)['gifts']['per_minute'],60)
+
     def test_recovery_preserves_counts(self):
         with tempfile.TemporaryDirectory() as d:
             raw={'id':'r','status':'completed','created_at':1,'filename':'fixture.mp4','bytes':100,'platform':'TikTok','url':'https://www.tiktok.com/@fixture/live',
