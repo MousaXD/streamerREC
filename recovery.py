@@ -7,6 +7,7 @@ from library_annotations import normalize_labels
 from transcript_tools import validate_cues
 from engagement import validate_windows
 from recording_library import media_duration
+from media_metadata import validate_media_metadata
 
 def recover_record(payload, root):
     if not isinstance(payload,dict) or not isinstance(payload.get('recording'),dict) or not isinstance(payload.get('ref'),dict):
@@ -43,6 +44,8 @@ def recover_record(payload, root):
         if key in raw:
             if type(raw[key]) is not bool:raise ValueError('Invalid boolean metadata')
             record[key]=raw[key]
+    if 'media_metadata' in raw:
+        record['media_metadata']=validate_media_metadata(raw['media_metadata'])
     for key,metric in (('viewer_samples','viewers'),('like_samples','total')):
         if key not in raw:continue
         values=raw[key]
