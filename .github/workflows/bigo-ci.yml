@@ -26,45 +26,43 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Compile Python
-        run: python -m py_compile main.py bigo.py bigo_recorder.py tests/test_bigo.py tests/test_bigo_recorder.py
+        run: python -m compileall -q -x '(^|/)(\.git|\.venv|__pycache__)(/|$)' .
 
       - name: BIGO unit tests
         run: python -m unittest discover -s tests -p "test_bigo*.py" -v
 
       - name: Host backup worker integration (local files only)
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y rclone ffmpeg
-          python -m unittest discover -s tests -p 'test_backup_worker.py' -v
+          fixture=$(mktemp -d)
+          trap 'rm -rf -- "$fixture"' EXIT
+          touch "$fixture/rclone.conf"
+          chmod 600 "$fixture/rclone.conf"
+          RCLONE_CONFIG="$fixture/rclone.conf" python -m unittest discover -s tests -p 'test_backup_worker.py' -v
 
       - name: Docker build
         run: docker build -t streamerrec-bigo-audit .
 
       - name: Offline full regression suite
-        run: docker run --rm --network none --mount type=bind,source="${{ github.workspace }}/tests",target=/app/tests,readonly --tmpfs /recordings:rw,mode=1777 -e RECORDINGS_DIR=/recordings --entrypoint python streamerrec-bigo-audit -m unittest discover -s tests -p "test_*.py" -v
+        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="${{ github.workspace }}",target=/src,readonly --tmpfs /tmp:rw,mode=1777,size=128m -w /src -e RECORDINGS_DIR=/tmp/fixture -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python streamerrec-bigo-audit -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Offline viewer and media integration smoke
-        run: docker run --rm --network none --mount type=bind,source="${{ github.workspace }}/tests",target=/app/tests,readonly --tmpfs /recordings:rw,mode=1777 --entrypoint python streamerrec-bigo-audit tests/smoke_live_features.py
+        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="${{ github.workspace }}/tests",target=/app/tests,readonly --tmpfs /tmp:rw,mode=1777,size=128m --entrypoint python streamerrec-bigo-audit tests/smoke_live_features.py
 
-      - name: Container startup smoke
-        shell: bash
+      - name: Hardened offline lifecycle smoke
+        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,source="${{ github.workspace }}/scripts",target=/validation,readonly --tmpfs /tmp:rw,mode=1777,size=64m -e STREAMREC_HARDENED=1 -e STREAMREC_EGRESS_PROXY=http://127.0.0.1:9 -e RECORDINGS_DIR=/tmp/fixture --entrypoint python streamerrec-bigo-audit /validation/smoke_candidate.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Browser regression fixtures
         run: |
-          set -euo pipefail
-          docker run -d --name streamerrec-bigo-smoke -p 127.0.0.1:18080:8080 streamerrec-bigo-audit
-          cleanup() {
-            docker logs streamerrec-bigo-smoke || true
-            docker rm -f streamerrec-bigo-smoke >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          for _ in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18080/api/health >/tmp/health.json; then
-              cat /tmp/health.json
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Container did not become healthy" >&2
-          exit 1
+          node tests/smoke_library_session_browser.mjs
+          node tests/smoke_viewer_browser.mjs
+          node tests/smoke_backup_browser.mjs
 
 
   test-windows:
