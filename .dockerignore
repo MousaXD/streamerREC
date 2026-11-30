@@ -21,3 +21,5 @@
 !state_store.py
 !recovery.py
 !library_annotations.py
+!highlight_suggestions.py
+!transcript_tools.py

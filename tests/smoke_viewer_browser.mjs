@@ -27,6 +27,10 @@ try {
         peak:$('statPeak').textContent==='166',
         stale:visibleViewerCount({viewer_age_seconds:61,viewer_count:166})===null,
         zero:visibleViewerCount({viewer_age_seconds:1,viewer_count:0})===0};
+      playerData.can_clip=true;playerData.media_duration_seconds=3435;
+      renderHighlights([{start:600,end:660,moment:620,metric:'viewer_peak',value:166}]);
+      $('highlightRows').querySelector('button').click();
+      checks.highlights=!$('highlightPanel').hidden&&$('clipStart').value==='600'&&$('clipEnd').value==='660'&&!$('clipCreate').disabled;
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}

@@ -112,3 +112,61 @@ class WorkerTests(unittest.TestCase):
             finally:
                 release.set();transfer.join(5);server.shutdown();thread.join(5)
             self.assertTrue(results[0]['fixture'])
+
+    def test_remote_range_on_disposable_configured_alias(self):
+        import base64
+        import os
+        import uuid
+        name='fixture'+uuid.uuid4().hex
+        prefix='RCLONE_CONFIG_'+name.upper()
+        with patch.dict(os.environ,{prefix+'_TYPE':'alias',prefix+'_REMOTE':str(self.dest)}):
+            remote=name+':test'
+            ref=self.worker.execute({'op':'sync','source':self.media.name,'destination':remote,'metadata':self.meta})['ref']
+            self.assertTrue(self.worker.verify(ref))
+            response=self.worker.execute({'op':'read_range','ref':ref,'offset':11,'count':200})
+            self.assertEqual(base64.b64decode(response['data']),self.media.read_bytes()[11:211])
+            self.assertTrue(self.worker.remote_cache)
+            self.worker.remote_cache.clear()
+            (self.dest/'test'/ref['media']).write_bytes(b'!'*self.media.stat().st_size)
+            with self.assertRaises(RuntimeError):
+                self.worker.execute({'op':'read_range','ref':ref,'offset':11,'count':200})
+            with self.assertRaises(ValueError):
+                self.worker.execute({'op':'read_range','ref':ref,'offset':0,'count':5*1024*1024})
+
+    def test_real_rclone_numeric_transfer_progress(self):
+        import threading
+        import time
+        src=self.source/'large.mp4';src.write_bytes(b'x'*(3*1024*1024))
+        dst=self.dest/'copy.mp4';errors=[]
+        def copy():
+            try:self.worker.run('copyto','--bwlimit','1M','--',str(src),str(dst),timeout=15)
+            except Exception as e:errors.append(e)
+        worker=threading.Thread(target=copy);worker.start()
+        seen=[]
+        try:
+            deadline=time.monotonic()+12
+            while worker.is_alive() and time.monotonic()<deadline:
+                status=self.worker.progress()
+                if status and status.get('total_bytes'):seen.append(status)
+                time.sleep(.1)
+        finally:worker.join(16)
+        self.assertFalse(worker.is_alive());self.assertFalse(errors)
+        self.assertTrue(seen);self.assertTrue(any(s.get('bytes',0)>0 for s in seen))
+        self.assertEqual(set(seen[0]),{'bytes','total_bytes','speed','eta_seconds','updated_at'})
+        self.assertEqual(src.read_bytes(),dst.read_bytes());self.assertIsNone(self.worker.progress())
+
+    def test_optional_offline_transcription_adapter(self):
+        import os
+        import subprocess
+        media=self.source/'audio.wav'
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','sine=frequency=440:duration=2',
+                        '-ar','16000',str(media)],check=True,timeout=10)
+        model=self.base/'model.bin';model.write_bytes(b'test stub')
+        cli=self.base/'whisper-stub'
+        cli.write_text("#!/usr/bin/env python3\nimport pathlib,sys,wave\nargs=sys.argv\nwith wave.open(args[args.index('-f')+1]) as f: assert f.getframerate()==16000 and f.getnchannels()==1\npathlib.Path(args[args.index('-of')+1]+'.vtt').write_text('WEBVTT\\n\\n00:00:00.000 --> 00:00:01.000\\nSynthetic fixture\\n')\n")
+        cli.chmod(0o700)
+        with patch.dict(os.environ,{'STREAMREC_WHISPER_CLI':str(cli),'STREAMREC_WHISPER_MODEL':str(model)}):
+            self.assertTrue(self.worker.execute({'op':'transcription_status'})['configured'])
+            result=self.worker.execute({'op':'transcribe','source':media.name,'language':'ar'})
+            self.assertEqual(result['cues'],[{'start':0.,'end':1.,'text':'Synthetic fixture'}])
+        self.assertTrue(media.exists());self.assertFalse(self.worker.transcription_lock.locked())

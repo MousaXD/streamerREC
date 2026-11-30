@@ -7,6 +7,8 @@ import math
 import state_store
 from recovery import recover_record
 from library_annotations import normalize_labels
+from highlight_suggestions import suggestions as suggest_highlights
+from transcript_tools import MAX_TRANSCRIPT_BYTES, parse_subtitles, validate_cues, render_vtt
 from collections import OrderedDict
 import logging
 import os
@@ -41,7 +43,7 @@ from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
     viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status,
     add_like_sample, like_analytics)
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -108,6 +110,9 @@ async def lifespan(app: FastAPI):
     backup_monitor_task = asyncio.create_task(_backup_monitor())
     yield
     backup_monitor_task.cancel()
+    if _transcription_task and not _transcription_task.done():
+        _transcription_task.cancel()
+        await asyncio.gather(_transcription_task,return_exceptions=True)
     if _backup_task and not _backup_task.done():
         _backup_task.cancel()
         await asyncio.gather(_backup_task, return_exceptions=True)
@@ -713,6 +718,8 @@ def _load_state():
             rec.pop("stopping", None)
             rec.pop("speed", None)
             rec.pop("_viewer_probe_at", None)
+            if rec.get("transcript_status") == "running":
+                rec["transcript_status"] = "interrupted"
             if rec.get("status") in ("recording", "starting"):
                 rec["status"] = "error"
                 rec["error"] = "Recording interrupted by server restart"
@@ -1293,6 +1300,9 @@ async def _wait_media_process(proc, timeout):
 
 
 _finalizing_ids = set()
+_clip_busy = set()
+_transcription_busy = set()
+_transcription_task = None
 
 
 async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoResolution | None = None) -> Optional[str]:
@@ -2701,6 +2711,7 @@ def _public_recording(rec: dict) -> dict:
     r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
     r.pop("like_samples", None)
+    r["transcript_count"] = len(r.pop("transcript",[]))
     r["local_available"] = bool(_library_media_path(rec))
     r["backup_status"] = _backup_record_status(rec)
     r["backup_playback"] = _mounted_backup_available(rec)
@@ -2729,6 +2740,23 @@ async def all_library_recordings():
     return {"recordings": sorted((_public_recording(r) for r in recordings.values() if _backup_eligible(r)), key=lambda r:r.get("created_at",0), reverse=True)}
 
 
+@app.get("/api/library/transcripts")
+async def search_library_transcripts(q: str):
+    query=q.strip().casefold()
+    if not 2<=len(query)<=128:
+        raise HTTPException(400,"Enter 2–128 search characters")
+    matches=[]
+    for rec in sorted(recordings.values(),key=lambda r:r.get("created_at",0),reverse=True):
+        if not rec.get("transcript") or not _library_has_media_or_backup(rec):
+            continue
+        for cue in rec["transcript"]:
+            if query in cue["text"].casefold():
+                matches.append({"id":rec["id"],"filename":rec.get("filename"),"account":rec.get("account_display_name") or rec.get("account_username"),**cue})
+                if len(matches)>=100:
+                    return {"matches":matches,"limit":100}
+    return {"matches":matches,"limit":100}
+
+
 @app.get("/api/library/{account_id}/recordings")
 async def account_recordings(account_id: str):
     accounts, members = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
@@ -2739,7 +2767,7 @@ async def account_recordings(account_id: str):
 
 
 def _recording_finalizing(rec_id: str, rec: dict) -> bool:
-    return rec_id in _finalizing_ids or (rec.get("status") not in ("recording", "starting") and any(
+    return rec_id in _finalizing_ids or rec_id in _clip_busy or rec_id in _transcription_busy or (rec.get("status") not in ("recording", "starting") and any(
         c.get("recording_id") == rec_id for c in channels.values()))
 
 
@@ -2877,7 +2905,7 @@ def _backup_metadata(rec):
     keys = ("id", "channel_id", "platform", "account_display_name", "account_username", "filename", "stream_title",
             "created_at", "started_at", "media_started_at", "ended_at", "last_media_at", "duration_seconds", "bytes",
             "status", "quality", "format", "is_favorite", "is_clip", "clip_duration_seconds", "source_recording_id",
-            "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples", "tags", "collections")
+            "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples", "tags", "collections", "transcript", "transcript_source")
     out = {k: rec[k] for k in keys if k in rec}
     ch = channels.get(rec.get("channel_id"), {})
     for key, fallback in (("account_display_name", "display_name"), ("account_username", "username")):
@@ -2895,13 +2923,14 @@ def _backup_metadata(rec):
 def _mounted_backup_available(rec):
     ref = rec.get("backup") or {}
     return (not _library_media_path(rec) and not rec.get("backup_error")
-            and isinstance(ref.get("destination"), str) and ref["destination"].startswith("/")
+            and isinstance(ref.get("destination"), str) and (ref["destination"].startswith("/") or bool(re.fullmatch(r"[A-Za-z0-9_. -]+:.*",ref["destination"])))
             and type(ref.get("bytes")) is int and ref["bytes"] > 0)
 
 
 async def _backup_preview(rec, request):
     ref = rec.get("backup")
     size = ref["bytes"]
+    read_size = 512*1024 if ref["destination"].startswith("/") else 4*1024*1024
     header = request.headers.get("range")
     start, end = 0, size - 1
     if header:
@@ -2917,21 +2946,21 @@ async def _backup_preview(rec, request):
         if start >= size or end < start:
             raise HTTPException(416, "Requested range not satisfiable", headers={"Content-Range": f"bytes */{size}"})
     async def read(offset, count):
-        data = await call_backup("read_range", timeout=180, ref=ref, offset=offset, count=count)
+        data = await call_backup("read_range", timeout=300, ref=ref, offset=offset, count=count)
         raw = base64.b64decode(data["data"],validate=True)
         if len(raw) != count:
             raise RuntimeError("Backup returned incomplete data")
         return raw
-    chunk = min(512*1024,end-start+1)
+    chunk = min(read_size,end-start+1)
     try:
         first_data = await read(start,chunk)
     except (RuntimeError,ValueError,KeyError) as exc:
-        raise HTTPException(503, "Mounted backup is unavailable or could not be verified") from exc
+        raise HTTPException(503, "Backup is unavailable or could not be verified") from exc
     async def stream():
         yield first_data
         offset=start+len(first_data)
         while offset <= end:
-            raw=await read(offset,min(512*1024,end-offset+1))
+            raw=await read(offset,min(read_size,end-offset+1))
             yield raw
             offset+=len(raw)
     suffix=Path(rec.get("filename") or "").suffix.lower()
@@ -3335,9 +3364,11 @@ async def backup_status():
                      "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite"))})
     counts = {s: sum(r["status"] == s for r in rows) for s in ("pending", "verified", "backup_only", "unverified", "working", "different_destination", "outdated")}
     worker_available = BACKUP_SOCKET.exists()
-    if worker_available and not _backup_progress["running"]:
+    transfer=None
+    if worker_available:
         try:
-            await call_backup("ping", timeout=2)
+            worker=await call_backup("ping", timeout=2)
+            transfer=worker.get("transfer") if _backup_progress["running"] else None
         except RuntimeError:
             worker_available = False
     return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
@@ -3346,7 +3377,7 @@ async def backup_status():
             "auto_cleanup":bool(settings.get("backup_auto_cleanup")),"keep_local_days":settings.get("backup_keep_local_days",7),
             "reserve_bytes":_reserve_bytes(),
             "interval_minutes": settings.get("backup_interval_minutes", 30), "worker_available": worker_available,
-            "progress": dict(_backup_progress), "counts": counts, "recordings": rows, "excluded": len(recordings)-len(rows)}
+            "progress": {**_backup_progress,"transfer":transfer}, "counts": counts, "recordings": rows, "excluded": len(recordings)-len(rows)}
 
 
 @app.get("/api/backup/destinations")
@@ -3487,7 +3518,11 @@ async def recording_viewers(rec_id: str):
             "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,
             "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec)),
             "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),
-            "tags": rec.get("tags", []), "collections": rec.get("collections", [])}
+            "tags": rec.get("tags", []), "collections": rec.get("collections", []),
+            "highlights": suggest_highlights(rec) if not finalizing and rec.get("status") in FINISHED else [],
+            "can_clip": playable and duration is not None and rec_id not in _backup_busy,
+            "transcript_count":len(rec.get("transcript",[])), "transcript_status":rec.get("transcript_status"),
+            "transcript_source":rec.get("transcript_source")}
 
 
 @app.get("/api/recordings/{rec_id}/log")
@@ -3804,6 +3839,132 @@ async def toggle_favorite(rec_id: str):
     return {"ok": True, "is_favorite": rec["is_favorite"]}
 
 
+class TranscriptImportRequest(BaseModel):
+    text: str = Field(max_length=MAX_TRANSCRIPT_BYTES)
+
+
+class TranscriptionRequest(BaseModel):
+    language: str = "auto"
+
+
+def _transcript_record(rec_id):
+    rec=recordings.get(rec_id)
+    if not rec or rec.get("status") not in FINISHED or not _library_has_media_or_backup(rec):
+        raise HTTPException(404,"Finished recording not found")
+    return rec
+
+
+def _store_transcript(rec,cues,source):
+    previous={k:rec.get(k) for k in ("transcript","transcript_source","transcript_status")}
+    rec.update(transcript=cues,transcript_source=source,transcript_status="completed")
+    if not _save_state_sync(durable=True):
+        for k,v in previous.items():
+            if v is None:rec.pop(k,None)
+            else:rec[k]=v
+        raise RuntimeError("Could not persist transcript")
+
+
+@app.get("/api/transcription/status")
+async def transcription_status():
+    try:
+        return await call_backup("transcription_status",timeout=3)
+    except RuntimeError:
+        return {"configured":False,"busy":False}
+
+
+@app.get("/api/recordings/{rec_id}/transcript")
+async def get_transcript(rec_id: str, q: str = "", offset: int = 0):
+    rec=_transcript_record(rec_id)
+    if len(q)>128 or not 0<=offset<=10000:
+        raise HTTPException(400,"Invalid transcript filter")
+    rows=[cue for cue in rec.get("transcript",[]) if q.casefold() in cue["text"].casefold()]
+    return {"cues":rows[offset:offset+100],"total":len(rows),"next_offset":offset+100 if offset+100<len(rows) else None,
+            "status":rec.get("transcript_status"),"source":rec.get("transcript_source")}
+
+
+@app.get("/api/recordings/{rec_id}/transcript.vtt")
+async def export_transcript(rec_id: str):
+    rec=_transcript_record(rec_id)
+    if "transcript" not in rec:
+        raise HTTPException(404,"Transcript not available")
+    return Response(render_vtt(rec["transcript"]),media_type="text/vtt",headers={"Content-Disposition":"attachment; filename=transcript.vtt","Cache-Control":"private, no-store"})
+
+
+@app.put("/api/recordings/{rec_id}/transcript")
+async def import_transcript(rec_id: str, req: TranscriptImportRequest):
+    rec=_transcript_record(rec_id)
+    if rec_id in _backup_busy or _recording_finalizing(rec_id,rec):
+        raise HTTPException(409,"Recording is busy")
+    try:
+        cues=parse_subtitles(req.text.encode("utf-8"),media_duration(rec.get("duration_seconds")))
+        _store_transcript(rec,cues,"imported")
+    except (ValueError,UnicodeError) as exc:
+        raise HTTPException(400,str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(507,str(exc)) from None
+    return {"count":len(cues)}
+
+
+async def _run_transcription(rec_id,rec,language):
+    try:
+        path=_media_path(rec["filepath"])
+        signature=_backup_signature(path)
+        result=await call_backup("transcribe",timeout=47000,source=str(path.relative_to(RECORDINGS_DIR.resolve())),language=language)
+        if recordings.get(rec_id) is not rec or _backup_signature(path)!=signature:
+            raise RuntimeError("Recording changed during transcription")
+        cues=validate_cues(result["cues"],media_duration(rec.get("duration_seconds")))
+        _store_transcript(rec,cues,"local_whisper")
+    except asyncio.CancelledError:
+        rec["transcript_status"]="interrupted"
+        raise
+    except Exception:
+        rec["transcript_status"]="failed"
+        logger.warning("Local transcription failed for recording %s",rec_id)
+    finally:
+        _transcription_busy.discard(rec_id)
+        _save_state_sync(durable=True)
+
+
+@app.post("/api/recordings/{rec_id}/transcribe")
+async def start_transcription(rec_id: str, req: TranscriptionRequest):
+    global _transcription_task
+    rec=_transcript_record(rec_id)
+    if not re.fullmatch(r"auto|[a-z]{2,3}",req.language):
+        raise HTTPException(400,"Invalid language code")
+    if _transcription_task and not _transcription_task.done():
+        raise HTTPException(409,"A local transcription is already running")
+    if any(r.get("status") in ("recording","starting") for r in recordings.values()):
+        raise HTTPException(409,"Wait for active recordings to finish before starting transcription")
+    duration=media_duration(rec.get("duration_seconds"))
+    if not _library_media_path(rec) or duration is None or duration>4*3600 or not _space_available(256*1024*1024):
+        raise HTTPException(409,"Local media up to four hours and sufficient free space are required")
+    status=await transcription_status()
+    if not status.get("configured") or status.get("busy"):
+        raise HTTPException(409,"Local speech engine is not configured or is busy")
+    if (_transcription_task and not _transcription_task.done()) or rec_id in _backup_busy or _recording_finalizing(rec_id,rec) or recordings.get(rec_id) is not rec:
+        raise HTTPException(409,"Recording is busy")
+    if any(r.get("status") in ("recording","starting") for r in recordings.values()):
+        raise HTTPException(409,"Wait for active recordings to finish before starting transcription")
+    previous=rec.get("transcript_status")
+    rec["transcript_status"]="running"
+    if not _save_state_sync(durable=True):
+        if previous is None:rec.pop("transcript_status",None)
+        else:rec["transcript_status"]=previous
+        raise HTTPException(507,"Could not persist transcription job")
+    _transcription_busy.add(rec_id)
+    _transcription_task=asyncio.create_task(_run_transcription(rec_id,rec,req.language))
+    return {"status":"running"}
+
+
+@app.get("/api/recordings/{rec_id}/highlights")
+async def recording_highlights(rec_id: str, length: int = 60):
+    rec=recordings.get(rec_id)
+    if not rec or rec.get("status") not in FINISHED:
+        raise HTTPException(404,"Finished recording not found")
+    if not 15<=length<=300:
+        raise HTTPException(400,"Choose 15–300 seconds")
+    return {"highlights":suggest_highlights(rec,length),"timing":"approximate"}
+
 @app.post("/api/recordings/{rec_id}/cut")
 async def cut_recording(rec_id: str, req: CutRecordingRequest):
     rec = recordings.get(rec_id)
@@ -3823,9 +3984,9 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
         raise HTTPException(400, "Invalid start or end time")
 
     src_path = Path(fp)
-    clip_id  = str(uuid.uuid4())[:8]
+    clip_id  = uuid.uuid4().hex
     clip_name = (req.title or f"{src_path.stem}_clip_{int(req.start_time)}-{int(req.end_time)}").strip()
-    safe_clip = re.sub(r'[^\w\-]', '_', clip_name)
+    safe_clip = re.sub(r'[^a-zA-Z0-9_\-]', '_', clip_name)[:100] or 'clip'
     dst_path  = src_path.parent / f"{safe_clip}_{clip_id}{src_path.suffix}"
 
     measured = media_duration(rec.get("duration_seconds"))
@@ -3835,14 +3996,21 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
         raise HTTPException(507, "Insufficient space for clip")
     duration = req.end_time - req.start_time
     ffmpeg_threads = get_ffmpeg_threads()
+    if dst_path.exists():
+        raise HTTPException(409,"Clip path already exists")
+    _clip_busy.add(rec_id)
+    clip_rec_id=None
 
     try:
         async with _proc_semaphore:
             # Fast stream-copy cut without re-encoding
             proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-ss", str(req.start_time), "-i", str(src_path),
-                "-t", str(duration), "-c", "copy", "-movflags", "+faststart",
-                "-threads", ffmpeg_threads, str(dst_path), "-y",
+                "ffmpeg", "-nostdin", "-n", "-protocol_whitelist", "file",
+                "-format_whitelist", "mov,matroska,webm,mpegts,flv,mp3,aac,ogg,wav",
+                "-ss", str(req.start_time), "-i", str(src_path),
+                "-t", str(duration), "-c", "copy",
+                *(["-movflags", "+faststart"] if src_path.suffix.lower() in (".mp4",".m4v",".mov",".m4a") else []),
+                "-threads", ffmpeg_threads, str(dst_path),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -3853,8 +4021,8 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
                 dst_path.unlink(missing_ok=True)
             raise HTTPException(500, "Failed to cut video segment")
 
-        clip_rec_id = str(uuid.uuid4())[:8]
-        recordings[clip_rec_id] = {
+        clip_rec_id = clip_id
+        clip_record = {
             "id": clip_rec_id,
             "channel_id": rec.get("channel_id"),
             "url": rec.get("url"),
@@ -3882,8 +4050,15 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
             "source_recording_id": rec_id,
             "is_favorite": True,  # Auto-favorite user clips
         }
-        await _measure_recording_duration(recordings[clip_rec_id])
-        _save_state()
+        await _measure_recording_duration(clip_record)
+        if media_duration(clip_record.get("duration_seconds")) is None:
+            dst_path.unlink(missing_ok=True)
+            raise HTTPException(500,"Clip duration could not be verified")
+        recordings[clip_rec_id]=clip_record
+        if not _save_state_sync(durable=True):
+            # Preserve media if persistence status is uncertain. Never delete a
+            # file that might already be referenced by the authoritative DB.
+            raise HTTPException(507,"Clip created but index save failed; media retained")
         return {"ok": True, "clip_id": clip_rec_id, "filename": dst_path.name, "bytes": dst_path.stat().st_size}
 
     except asyncio.CancelledError:
@@ -3898,7 +4073,9 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
     except Exception as e:
         if dst_path.exists():
             dst_path.unlink(missing_ok=True)
-        raise HTTPException(500, f"Error creating clip: {e}")
+        raise HTTPException(500, "Error creating clip") from e
+    finally:
+        _clip_busy.discard(rec_id)
 
 
 # ── Settings endpoints ────────────────────────────────────────────────────────

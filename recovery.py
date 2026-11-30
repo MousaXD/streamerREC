@@ -5,6 +5,8 @@ from pathlib import Path
 from recording_library import MEDIA_SUFFIXES
 from network_policy import approved_url
 from library_annotations import normalize_labels
+from transcript_tools import validate_cues
+from recording_library import media_duration
 
 def recover_record(payload, root):
     raw,ref=payload['recording'],payload['ref']
@@ -52,6 +54,11 @@ def recover_record(payload, root):
         if key in raw:
             if normalize_labels(raw[key])!=raw[key]: raise ValueError('Non-canonical labels')
             record[key]=raw[key]
+    if 'transcript' in raw:
+        if raw.get('transcript_source') not in ('imported','local_whisper'):raise ValueError('Invalid transcript source')
+        record['transcript']=validate_cues(raw['transcript'],media_duration(record.get('duration_seconds')))
+        record['transcript_source']=raw['transcript_source']
+        record['transcript_status']='completed'
     if record.get('url'): approved_url(record['url'])
     if record.get('bytes')!=ref['bytes'] or not record.get('created_at'):raise ValueError('Invalid recorded size or date')
     path=Path(root)/'_recovered'/rid/filename

@@ -243,7 +243,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
   <div class="view" id="view-recordings">
     <div class="toolbar">
       <button class="btn btn-ghost" id="libraryBack" onclick="openLibraryRoot()" hidden>← Accounts</button>
-      <button class="btn btn-ghost" id="libraryAll" onclick="openLibraryAll()">All recordings</button><button class="btn btn-ghost" id="creatorCompare" onclick="openCreatorComparison()">Compare creators</button>
+      <button class="btn btn-ghost" id="libraryAll" onclick="openLibraryAll()">All recordings</button><button class="btn btn-ghost" id="creatorCompare" onclick="openCreatorComparison()">Compare creators</button><button class="btn btn-ghost" onclick="openTranscriptSearch()">Search subtitles</button>
       <input class="sel" id="libraryDay" type="date" aria-label="Recording date (local time)" title="Filter by recording date" onchange="renderRecordings()" hidden>
       <div class="search">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
@@ -367,7 +367,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
             <p class="helptext">Removal is explicit and rechecks each copy. Favorites are excluded from bulk removal. Mounted/cloud-sync folders do not prove upstream cloud durability.</p>
           </div>
           <details class="sbox backup-history" id="backupCatalog" ontoggle="if(this.open)loadBackupCatalog(0)"><summary>Recover library from backup storage</summary><p class="helptext">Find recordings missing from this index. Import only verified media and metadata; no existing recording is overwritten.</p><div class="backup-actions"><button class="btn btn-ghost" onclick="loadBackupCatalog(0)">Scan destination</button><button class="btn btn-ghost" id="backupRecover" onclick="recoverBackupCatalog()" disabled>Recover missing on this page</button><button class="btn btn-ghost" id="backupCatalogNext" onclick="loadBackupCatalog(backupCatalogData?.next_offset)" disabled>Next page</button></div><div id="backupCatalogRows" class="backup-rows"></div></details>
-          <details class="sbox backup-history" id="backupHistory" ontoggle="if(this.open)loadBackupHistory()"><summary>Backup job history</summary><div id="backupHistoryRows" class="backup-rows"></div></details>
+          <label class="helptext"><input type="checkbox" id="backupAlerts" onchange="setBackupAlerts(this.checked)"> Show backup completion and error notifications while the dashboard is open</label><details class="sbox backup-history" id="backupHistory" ontoggle="if(this.open)loadBackupHistory()"><summary>Backup job history</summary><div id="backupHistoryRows" class="backup-rows"></div></details>
           <div class="backup-actions backup-filters"><input aria-label="Search backup recordings" id="backupSearch" placeholder="Search account or filename…" oninput="renderBackupRows()"><select aria-label="Filter by backup status" id="backupFilter" onchange="renderBackupRows()"><option value="">All statuses</option><option value="pending">Not backed up</option><option value="verified">Verified</option><option value="backup_only">Backup only</option><option value="unverified">Needs attention</option><option value="outdated">Changes pending</option><option value="different_destination">Different destination</option></select></div>
           <div id="backupRows" class="backup-rows"></div>
           <dialog id="backupFolderDialog" class="backup-folder-dialog" aria-labelledby="backupFolderTitle">
@@ -454,6 +454,15 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
   </div>
 </div>
 
+<!-- Global subtitle search -->
+<div class="ov" id="transcriptSearchOv" onclick="if(event.target===this)closeTranscriptSearch()">
+  <div class="modal player-modal" role="dialog" aria-modal="true" aria-labelledby="transcriptSearchTitle">
+    <div class="player-head"><h2 id="transcriptSearchTitle">Search subtitles</h2><button class="btn btn-ghost" onclick="closeTranscriptSearch()">Close</button></div>
+    <form class="backup-actions" onsubmit="event.preventDefault();searchLibraryTranscripts()"><input id="transcriptGlobalQuery" class="tin" style="flex:1" maxlength="128" placeholder="Words or phrase"><button class="btn btn-acc" type="submit">Search</button></form>
+    <p class="helptext">Search imported and locally generated transcripts. Results link to recording timestamps.</p><div class="peak-list" id="transcriptGlobalRows"></div>
+  </div>
+</div>
+
 <!-- Creator comparison -->
 <div class="ov" id="compareOv" onclick="if(event.target===this)closeCreatorComparison()">
   <div class="modal player-modal" role="dialog" aria-modal="true" aria-labelledby="compareTitle"><div class="player-head"><h2 id="compareTitle">Compare creators</h2><button class="btn btn-ghost" onclick="closeCreatorComparison()">Close</button></div>
@@ -485,6 +494,20 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
       <div class="chart-wrap"><div id="likesChart" class="viewer-empty"></div><div id="likesCoverage" class="chart-note"></div><div id="likesSelected" class="chart-note" aria-live="polite"></div></div>
       <div id="likesMoments" class="peak-list"></div>
       <p class="chart-note">Rates are averages between actual cumulative room-like readings, not exact second-by-second events. The first reading is a baseline; long gaps, counter resets and counter-source changes are excluded. Click a rate interval to seek to its start.</p>
+    </section>
+    <section class="player-section" id="transcriptPanel" hidden>
+      <div class="chart-title"><h3>Subtitles & transcript</h3><a class="btn btn-ghost" id="transcriptExport" hidden>Export VTT</a></div>
+      <div class="backup-actions" style="flex-wrap:wrap;align-items:center"><label class="btn btn-ghost" for="transcriptFile">Import SRT / VTT</label><input type="file" id="transcriptFile" accept=".srt,.vtt" onchange="importPlayerTranscript()" hidden><select class="sel" id="transcriptLanguage" aria-label="Spoken language"><option value="auto">Auto language</option><option value="en">English</option><option value="ar">Arabic</option><option value="fr">French</option><option value="es">Spanish</option><option value="hi">Hindi</option><option value="ur">Urdu</option></select><button class="btn btn-ghost" id="transcribeButton" onclick="startPlayerTranscription()" disabled>Transcribe locally</button></div>
+      <p class="helptext" id="transcriptNotice"></p><p class="chart-note">Imported or generated transcript text is included in the next configured recording metadata backup. Local transcription requires an installed whisper.cpp model; recognition can be inaccurate.</p>
+      <form class="backup-actions" onsubmit="event.preventDefault();loadPlayerTranscript(0)"><input class="tin" id="transcriptQuery" style="flex:1" maxlength="128" placeholder="Find words in this recording"><button class="btn btn-ghost" type="submit">Find</button><button class="btn btn-ghost" type="button" id="transcriptNext" onclick="loadPlayerTranscript(transcriptNextOffset)" disabled>Next</button></form>
+      <div id="transcriptRows" class="peak-list"></div>
+    </section>
+    <section class="player-section" id="highlightPanel" hidden>
+      <div class="chart-title"><h3>Suggested highlights</h3><select class="sel" id="highlightLength" aria-label="Highlight duration" onchange="loadHighlights()"><option value="30">30 seconds</option><option value="60" selected>1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option></select></div>
+      <p class="chart-note">Suggestions use measured audience peaks, viewer increases and actual like-rate intervals, not AI analysis of the video. Playback and fast stream-copy clip offsets may be approximate. No clips are created automatically.</p>
+      <div class="peak-list" id="highlightRows"></div>
+      <div class="backup-actions" style="align-items:center;flex-wrap:wrap"><label>Start (seconds) <input class="tin" type="number" id="clipStart" min="0" step=".1" style="width:95px"></label><label>End (seconds) <input class="tin" type="number" id="clipEnd" min="0" step=".1" style="width:95px"></label><button class="btn btn-ghost" onclick="setClipBoundary('clipStart')">Start at playhead</button><button class="btn btn-ghost" onclick="setClipBoundary('clipEnd')">End at playhead</button><button class="btn btn-acc" id="clipCreate" onclick="createSelectedClip()">Create clip</button></div>
+      <p class="helptext" id="clipNotice" aria-live="polite"></p>
     </section>
     <div class="player-actions"><button class="btn btn-ghost" id="resumePlayback" onclick="resumePlayback()" hidden>Resume</button><a class="btn btn-ghost" id="playerDownload" href="#" hidden>Download original</a><button class="btn btn-acc" id="jumpPeak" onclick="jumpToPeak()" disabled>Jump to peak</button></div>
   </div>
@@ -780,9 +803,10 @@ async function delRec(id){
 }
 
 /* Player and audience timeline */
-function closePlayer(){savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
+let highlightRequest=0,clipRequest=null;
+function closePlayer(){resetPlayerTranscript();highlightRequest++;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
 async function openPlayer(id){
-  closePlayer();playerId=id;playerAuthGeneration=authGeneration;playerLastSave=0;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';$('playerOv').classList.add('open');await refreshPlayer();
+  closePlayer();playerId=id;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';$('playerOv').classList.add('open');await refreshPlayer();
 }
 async function refreshPlayer(){
   const id=playerId,generation=playerGeneration;if(!id||playerRequest)return;
@@ -793,9 +817,90 @@ async function refreshPlayer(){
     const v=$('playerVideo'),download=$('playerDownload');
     if(data.playable){if(!v.getAttribute('src')&&!playerMediaError)v.src='/api/preview/'+id;$('playerMedia').hidden=playerMediaError;download.hidden=!!data.backup_playback;download.href='/api/download/'+id;}
     else{$('playerMedia').hidden=true;download.hidden=true;if(v.getAttribute('src')){v.removeAttribute('src');v.load()}}
-    const resume=$('resumePlayback');resume.hidden=!data.playable||!(data.playback_position>2)||playerPlayed;resume.textContent='Resume '+fmtClock(data.playback_position);renderViewerData();renderPlayerBackup(data,id);
+    updateTranscriptPanel(data,id);renderHighlights(data.highlights||[]);const resume=$('resumePlayback');resume.hidden=!data.playable||!(data.playback_position>2)||playerPlayed;resume.textContent='Resume '+fmtClock(data.playback_position);renderViewerData();renderPlayerBackup(data,id);
   }catch(e){if(current()){playerFetchFailed=true;$('viewerFetchError').textContent=playerData?'Refresh failed — showing the last successful observation history. Retrying…':'Viewer analytics could not load. Retrying…';$('viewerFetchError').hidden=false;if(!playerData)$('viewerChartBox').textContent='Viewer analytics unavailable'}}
   finally{if(playerRequest===token)playerRequest=null}
+}
+let transcriptRequest=0,transcriptGlobalRequest=0,transcriptNextOffset=null,transcriptEngine=null,transcriptRendered=null;
+function resetPlayerTranscript(){
+  transcriptRequest++;transcriptNextOffset=null;transcriptEngine=null;transcriptRendered=null;
+  $('transcriptPanel').hidden=true;$('transcriptRows').replaceChildren();$('transcriptNotice').textContent='';$('transcriptQuery').value='';$('transcriptFile').value='';$('transcriptExport').hidden=true;$('transcribeButton').disabled=true;$('transcriptNext').disabled=true;
+}
+function updateTranscriptPanel(d,id){
+  const visible=['completed','archived','error'].includes(d.status)||d.transcript_status==='running';
+  $('transcriptPanel').hidden=!visible;if(!visible)return;
+  $('transcriptExport').hidden=d.transcript_count==null||(!d.transcript_count&&d.transcript_status!=='completed');
+  $('transcriptExport').href='/api/recordings/'+encodeURIComponent(id)+'/transcript.vtt';
+  const state=d.transcript_status||'none',source=d.transcript_source==='local_whisper'?'Local Whisper':d.transcript_source==='imported'?'Imported':'';
+  $('transcriptNotice').textContent=state==='running'?'Transcribing locally…':state==='failed'?'Transcription failed; check the local engine and retry.':state==='interrupted'?'Transcription interrupted. Retry after the host worker is idle.':(d.transcript_count||0)+' cues'+(source?' · '+source:'');
+  if(transcriptEngine===null){const generation=playerGeneration;transcriptEngine={configured:false,busy:true};api('/api/transcription/status').then(status=>{if(playerId===id&&playerGeneration===generation){transcriptEngine=status;updateTranscriptControls()}}).catch(()=>{if(playerId===id&&playerGeneration===generation){transcriptEngine={configured:false};updateTranscriptControls()}})}
+  updateTranscriptControls();
+  const version=state+':'+(d.transcript_count||0);if(transcriptRendered!==version){transcriptRendered=version;loadPlayerTranscript(0);if(state!=='running'&&transcriptEngine?.configured){const generation=playerGeneration;api('/api/transcription/status').then(status=>{if(playerId===id&&playerGeneration===generation){transcriptEngine=status;updateTranscriptControls()}}).catch(()=>{})}}
+}
+function updateTranscriptControls(){
+  const d=playerData,engine=transcriptEngine;
+  $('transcribeButton').disabled=!d?.local_available||!engine?.configured||!!engine.busy||d.transcript_status==='running'||d.status==='finalizing';
+  $('transcribeButton').title=engine?.configured?'Runs entirely on the host; wait for active recordings to finish':'Configure a local whisper.cpp executable and model first';
+  $('transcriptFile').disabled=d?.transcript_status==='running';
+}
+async function loadPlayerTranscript(offset=0){
+  if(offset==null||!playerId)return;
+  const id=playerId,generation=playerGeneration,request=++transcriptRequest;
+  try{const d=await api('/api/recordings/'+encodeURIComponent(id)+'/transcript?offset='+offset+'&q='+encodeURIComponent($('transcriptQuery').value));if(request!==transcriptRequest||generation!==playerGeneration||id!==playerId)return;
+    transcriptNextOffset=d.next_offset;$('transcriptNext').disabled=transcriptNextOffset==null;
+    const box=$('transcriptRows');box.replaceChildren();
+    const summary=document.createElement('p');summary.className='helptext';summary.textContent=d.total+' matching cues';box.append(summary);
+    for(const cue of d.cues||[]){const row=document.createElement('button');row.className='peak-row';const text=document.createElement('span');text.textContent=cue.text;const time=document.createElement('b');time.textContent=fmtClock(cue.start);row.append(text,time);row.onclick=()=>seekObservation(cue.start);box.append(row)}
+  }catch(e){if(request===transcriptRequest&&generation===playerGeneration)$('transcriptRows').textContent='Transcript unavailable.'}
+}
+async function importPlayerTranscript(){
+  const file=$('transcriptFile').files[0],id=playerId,generation=playerGeneration;$('transcriptFile').value='';if(!file||!id)return;
+  if(file.size>1024*1024)return toast('Subtitle file exceeds 1 MiB',true);
+  if(!confirm('Import or replace subtitles for this recording? Transcript text will be included in the next metadata backup.'))return;
+  try{const text=await file.text();if(id!==playerId||generation!==playerGeneration)return;await api('/api/recordings/'+encodeURIComponent(id)+'/transcript',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});if(id===playerId&&generation===playerGeneration){transcriptRendered=null;await refreshPlayer();toast('Subtitles imported');fetchRecordings()}}catch(e){if(id===playerId&&generation===playerGeneration)toast(e.message,true)}
+}
+async function startPlayerTranscription(){
+  const id=playerId,generation=playerGeneration;if(!id||$('transcribeButton').disabled)return;
+  if(!confirm('Transcribe this recording locally? This uses host CPU and a locally installed model. Transcript text will be included in the next metadata backup.'))return;
+  $('transcribeButton').disabled=true;
+  try{await api('/api/recordings/'+encodeURIComponent(id)+'/transcribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({language:$('transcriptLanguage').value})});if(id===playerId&&generation===playerGeneration){playerData.transcript_status='running';await refreshPlayer()}}catch(e){if(id===playerId&&generation===playerGeneration){toast(e.message,true);updateTranscriptControls()}}
+}
+function closeTranscriptSearch(){transcriptGlobalRequest++;$('transcriptGlobalQuery').value='';$('transcriptGlobalRows').replaceChildren();$('transcriptSearchOv').classList.remove('open')}
+function openTranscriptSearch(){closeTranscriptSearch();$('transcriptSearchOv').classList.add('open');$('transcriptGlobalQuery').focus()}
+async function searchLibraryTranscripts(){
+  const query=$('transcriptGlobalQuery').value.trim(),request=++transcriptGlobalRequest,generation=authGeneration;
+  if(query.length<2)return toast('Enter at least two characters',true);
+  try{const data=await api('/api/library/transcripts?q='+encodeURIComponent(query));if(request!==transcriptGlobalRequest||generation!==authGeneration)return;const box=$('transcriptGlobalRows');box.replaceChildren();for(const match of data.matches||[]){const row=document.createElement('button');row.className='peak-row';const text=document.createElement('span');text.textContent=(match.account||match.filename||'Recording')+' · '+match.text;const time=document.createElement('b');time.textContent=fmtClock(match.start);row.append(text,time);row.onclick=async()=>{closeTranscriptSearch();await openPlayer(match.id);if(playerId===match.id&&generation===authGeneration)seekObservation(match.start)};box.append(row)}if(!box.children.length)box.textContent='No matching subtitles.';else if(data.matches.length===data.limit){const note=document.createElement('p');note.className='helptext';note.textContent='First '+data.limit+' matches. Refine your search for more specific results.';box.append(note)}}catch(e){if(request===transcriptGlobalRequest&&generation===authGeneration)toast(e.message,true)}
+}
+function renderHighlights(rows){
+  const d=playerData,box=$('highlightRows');box.replaceChildren();
+  $('highlightPanel').hidden=!d||!(d.status==='completed'||d.status==='archived'||d.status==='error');
+  if($('highlightPanel').hidden)return;
+  const canClip=!!d.can_clip&&!clipRequest;
+  $('clipCreate').disabled=!canClip;
+  $('clipNotice').textContent=d.can_clip?'Choose a suggestion or enter your own range. The original is preserved.':'Local finished video with measured duration is required for clip creation.';
+  if(!rows.length){box.textContent='No measured highlight candidates. You can still select a manual clip range if local media is available.';return}
+  for(const r of rows){
+    const button=document.createElement('button');button.className='peak-row';
+    const label=document.createElement('span');label.textContent=fmtClock(r.start)+' – '+fmtClock(r.end)+' · '+({viewer_peak:'Observed viewers',viewer_growth:'Viewer increase',like_rate:'Like rate'}[r.metric]||'Observed activity');
+    const value=document.createElement('b');value.textContent=(r.metric==='viewer_growth'?'+':'')+Number(r.value).toLocaleString(undefined,{maximumFractionDigits:2})+(r.metric==='like_rate'?' likes/min':' viewers');
+    button.append(label,value);button.onclick=()=>{$('clipStart').value=r.start;$('clipEnd').value=r.end;seekObservation(r.start);$('clipNotice').textContent='Selected '+fmtClock(r.start)+' – '+fmtClock(r.end)+'. Review before creating a clip.'};box.append(button)
+  }
+}
+async function loadHighlights(){
+  const id=playerId,request=++highlightRequest,generation=playerGeneration;if(!id)return;
+  try{const d=await api('/api/recordings/'+encodeURIComponent(id)+'/highlights?length='+encodeURIComponent($('highlightLength').value));if(request===highlightRequest&&generation===playerGeneration&&id===playerId)renderHighlights(d.highlights||[])}catch(e){if(request===highlightRequest&&generation===playerGeneration)toast(e.message,true)}
+}
+function setClipBoundary(field){const v=$('playerVideo');if(playerData?.playable&&v.readyState>=1&&Number.isFinite(v.currentTime))$(field).value=v.currentTime.toFixed(1)}
+async function createSelectedClip(){
+  if(!playerId||!playerData?.can_clip||clipRequest)return;
+  const start=Number($('clipStart').value),end=Number($('clipEnd').value),duration=playerData.media_duration_seconds;
+  if(!$('clipStart').value||!$('clipEnd').value||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>duration+.1)return toast('Choose a valid start and end within the recording.',true);
+  if(!confirm('Create a separate clip from '+fmtClock(start)+' to '+fmtClock(end)+'? The original remains unchanged.'))return;
+  const token={id:playerId,generation:playerGeneration};clipRequest=token;$('clipCreate').disabled=true;$('clipNotice').textContent='Creating clip…';
+  try{const d=await api('/api/recordings/'+encodeURIComponent(token.id)+'/cut',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({start_time:start,end_time:end})});if(clipRequest===token){$('clipNotice').textContent='Clip created: '+d.filename;toast('Clip created');fetchRecordings()}}
+  catch(e){if(clipRequest===token){$('clipNotice').textContent=e.message;toast(e.message,true)}}
+  finally{if(clipRequest===token){clipRequest=null;$('clipCreate').disabled=!playerData?.can_clip}}
 }
 function renderLikesData(){
   const d=playerData,likes=d?.likes,panel=$('likesPanel');panel.hidden=!likes;if(!likes)return;
@@ -857,7 +962,7 @@ $('playerVideo').addEventListener('playing',()=>{if(playerId&&playerData?.playab
 $('playerVideo').addEventListener('pause',()=>savePlaybackPosition(true));
 $('playerVideo').addEventListener('timeupdate',()=>{updateChartCursor();savePlaybackPosition()});
 window.addEventListener('pagehide',()=>savePlaybackPosition(true));
-$('playerVideo').addEventListener('error',()=>{if(playerId&&$('playerVideo').getAttribute('src')){playerMediaError=true;pendingSeek=null;$('jumpPeak').disabled=true;updateChartCursor();$('playerError').hidden=false;$('playerError').textContent='This recording format or codec is not supported by your browser. Download the original; the viewer timestamps are still available.'}});
+$('playerVideo').addEventListener('error',()=>{if(playerId&&$('playerVideo').getAttribute('src')){playerMediaError=true;pendingSeek=null;$('jumpPeak').disabled=true;updateChartCursor();$('playerError').hidden=false;$('playerError').textContent=playerData?.backup_playback?'Backup playback failed. The destination may be unavailable or too slow, or the format unsupported. Restore a local copy and try again.':'This recording format or codec is not supported by your browser. Download the original; the viewer timestamps are still available.'}});
 
 window.addEventListener('resize',()=>{if(playerId&&playerData)renderViewerData()});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&playerId)closePlayer()});
@@ -969,6 +1074,15 @@ function renderBackupJob(job,p){
   const heading=document.createElement('b');heading.textContent=job.action+' · '+job.state;box.append(heading);
   const progress=document.createElement('progress');progress.className='backup-progress';progress.max=Math.max(1,job.total||p.total||0);progress.value=job.done||0;box.append(progress);
   const info=document.createElement('p');info.className='helptext';info.textContent=(job.done||0)+' / '+(job.total||p.total||0)+' processed · '+(job.succeeded||0)+' successful · '+Object.keys(job.failed||{}).length+' failed · '+fmtB(job.processed_bytes||0)+' / '+fmtB(job.total_bytes||0)+' media';box.append(info);
+  const transfer=p.transfer;
+  if(transfer&&Date.now()/1000-(transfer.updated_at||0)<15){
+    const line=document.createElement('p');line.className='helptext';
+    const parts=['Current copy: '+fmtB(Math.round(transfer.bytes||0))+(Number.isFinite(transfer.total_bytes)?' / '+fmtB(Math.round(transfer.total_bytes)):'')];
+    if(Number.isFinite(transfer.speed)&&transfer.speed>0)parts.push(fmtB(Math.round(transfer.speed))+'/s');
+    if(Number.isFinite(transfer.eta_seconds))parts.push('Copy ETA '+fmtClock(transfer.eta_seconds));
+    line.textContent=parts.join(' · ');box.append(line);
+    if(transfer.total_bytes>0){const bar=document.createElement('progress');bar.className='backup-progress';bar.max=transfer.total_bytes;bar.value=Math.min(transfer.bytes||0,transfer.total_bytes);box.append(bar)}
+  }else if(p.running){const line=document.createElement('p');line.className='helptext';line.textContent='Preparing, checking, hashing or waiting for copy statistics…';box.append(line)}
   if(job.current_file){const file=document.createElement('p');file.className='helptext';file.textContent='Current: '+job.current_file;box.append(file)}
   if(job.error){const err=document.createElement('p');err.className='error-note';err.textContent=job.error;box.append(err)}
   const actions=document.createElement('div');actions.className='backup-actions';box.append(actions);
@@ -1003,7 +1117,7 @@ async function saveBackup(){
 }
 async function runBackup(action){if(action==='sync'&&!confirm('Copy finished recordings and metadata to the saved destination?'))return;try{await api('/api/backup/'+action,{method:'POST'});toast(action==='sync'?'Sync started':'Verification started');await loadBackup(false)}catch(e){toast(e.message,true)}}
 async function backupRecord(id,action){if(action==='evict'&&!confirm('Back up and verify both the media and metadata, then remove ONLY the local file? Mounted storage does not prove cloud sync. The account and analytics will remain in your library.'))return;if(action==='sync'&&!confirm('Copy this recording and metadata to the selected destination?'))return;try{await api(`/api/backup/${encodeURIComponent(id)}/${action}`,{method:'POST'});toast('Backup job started');await loadBackup(false);if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
-function renderPlayerBackup(d,id){const panel=$('playerBackup');panel.hidden=!d.backup||d.local_available!==false;panel.textContent='';if(panel.hidden)return;const text=document.createElement('span');text.className='helptext';text.textContent=d.backup_playback?'Playing directly from the mounted backup after checksum verification. Restore for local downloads or editing.':'Media stored in backup. Viewer and like analytics are still available. Restore the local file to play or download.';const button=document.createElement('button');button.className='btn btn-ghost';button.textContent='Manage / restore backup';button.onclick=()=>{closePlayer();openBackup(id)};panel.append(text,button)}
+function renderPlayerBackup(d,id){const panel=$('playerBackup');panel.hidden=!d.backup||d.local_available!==false;panel.textContent='';if(panel.hidden)return;const text=document.createElement('span');text.className='helptext';text.textContent=d.backup_playback?'Playing directly from backup storage. Mounted files are checksum checked; remote playback uses periodic provider-reported object verification. Restore for local downloads or editing.':'Media stored in backup. Viewer and like analytics are still available. Restore the local file to play or download.';const button=document.createElement('button');button.className='btn btn-ghost';button.textContent='Manage / restore backup';button.onclick=()=>{closePlayer();openBackup(id)};panel.append(text,button)}
 
 /* settings */
 async function loadSettingsUI(){
@@ -1088,19 +1202,30 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){authGeneration++;closeLabels();closeCreatorComparison();resetThumbnails();backupGeneration++;backupData=null;backupLoading=false;$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];backupCatalogData=null;$('backupCatalogRows').textContent='';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer();channels={};recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;libraryRequest++;renderChannels();renderRecordings()}
+function clearAccountViews(){authGeneration++;closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;closeLabels();closeCreatorComparison();resetThumbnails();backupGeneration++;backupData=null;backupLoading=false;$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];backupCatalogData=null;$('backupCatalogRows').textContent='';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer();channels={};recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;libraryRequest++;renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}
 async function logoutAcc(){try{await api('/api/account/logout',{method:'POST'})}catch{}clearPasswordFields();clearAccountViews();acc.authed=false;renderAcc();closeAcc();openAcc()}
 
+/* In-app job notifications; do not send recording metadata to external services. */
+let backupAlertSeen=null,backupAlertPolling=false,backupAlertAt=0;
+function setBackupAlerts(enabled){backupAlertSeen=null;backupAlertAt=0;if(enabled)pollBackupAlerts()}
+async function pollBackupAlerts(){
+  if(!$('backupAlerts').checked||backupAlertPolling||Date.now()-backupAlertAt<15000||acc.exists&&!acc.authed)return;
+  backupAlertPolling=true;backupAlertAt=Date.now();const generation=authGeneration;
+  try{const d=await api('/api/backup/jobs');if(generation!==authGeneration||!$('backupAlerts').checked)return;const jobs=(d.jobs||[]).filter(j=>['completed','interrupted','cancelled'].includes(j.state));const keys=new Set(jobs.map(j=>j.id+':'+j.state));
+    if(backupAlertSeen!==null){const fresh=jobs.find(j=>!backupAlertSeen.has(j.id+':'+j.state));if(fresh){const failed=Object.keys(fresh.failed||{}).length;toast('Backup '+fresh.action+' '+fresh.state+' · '+(fresh.succeeded||0)+' succeeded, '+failed+' failed',failed>0||fresh.state==='interrupted')}}
+    backupAlertSeen=keys;
+  }catch{}finally{backupAlertPolling=false}
+}
 /* polling — pauses when tab hidden to stay light on resources */
 function startPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(()=>{
   if(document.hidden)return;
-  fetchSlots();if(acc.exists&&!acc.authed)return;fetchChannels();
+  fetchSlots();if(acc.exists&&!acc.authed)return;fetchChannels();pollBackupAlerts();
   if(logCh&&$('logDrawer').classList.contains('open'))refreshLog();
   if($('view-recordings').classList.contains('active'))fetchRecordings();
-  if(playerId&&(!playerData||playerFetchFailed||['starting','recording','finalizing'].includes(playerData.status)))refreshPlayer();
+  if(playerId&&(!playerData||playerFetchFailed||playerData.transcript_status==='running'||['starting','recording','finalizing'].includes(playerData.status)))refreshPlayer();
   if($('view-settings').classList.contains('active')&&$('pane-backup').style.display!=='none')loadBackup(false);
 },5000)}
 

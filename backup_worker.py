@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,7 @@ import time
 import threading
 
 from recording_library import MEDIA_SUFFIXES
+from offline_transcription import configured_engine, transcribe_file
 
 MAX_REQUEST = 16 * 1024 * 1024
 SAFE_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}\Z')
@@ -44,8 +46,53 @@ class BackupWorker:
         self.root = Path(root).resolve(); self.control = Path(control).resolve(); self.executable = executable
         self.playback_cache = {}
         self.playback_lock = threading.Lock()
+        self.remote_cache = {}
+        self.remote_slots = threading.BoundedSemaphore(2)
+        self.progress_lock = threading.Lock()
+        self.transfer_progress = None
+        self.transcription_lock = threading.Lock()
+
+    def progress(self):
+        with self.progress_lock:
+            return dict(self.transfer_progress) if self.transfer_progress else None
+
+    def _copy(self, args, timeout):
+        """Parse only numeric rclone stats; never expose filenames or credentials."""
+        with self.progress_lock:
+            self.transfer_progress={'bytes':0,'total_bytes':None,'speed':None,'eta_seconds':None,'updated_at':time.time()}
+        proc=None
+        reader=None
+        def read_stats():
+            for line in iter(lambda:proc.stderr.readline(65536),b''):
+                try:
+                    stats=json.loads(line).get('stats')
+                    if not isinstance(stats,dict):continue
+                    def numeric(key):
+                        v=stats.get(key)
+                        return v if type(v) in (int,float) and math.isfinite(v) and v>=0 else None
+                    progress={'bytes':numeric('bytes'),'total_bytes':numeric('totalBytes'),
+                              'speed':numeric('speed'),'eta_seconds':numeric('eta'),'updated_at':time.time()}
+                    with self.progress_lock:self.transfer_progress=progress
+                except (ValueError,TypeError,AttributeError):continue
+        try:
+            proc=subprocess.Popen([self.executable,'--retries','1','--low-level-retries','2',
+                '--contimeout','10s','--timeout','60s','--stats','1s','--stats-log-level','NOTICE',
+                '--use-json-log',*args],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            reader=threading.Thread(target=read_stats,daemon=True);reader.start()
+            if proc.wait(timeout=timeout):
+                raise RuntimeError('Backup destination unavailable or operation failed')
+            return ''
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill();proc.wait()
+                if reader is not None:reader.join()
+                proc.stderr.close()
+            with self.progress_lock:self.transfer_progress=None
 
     def run(self, *args, timeout=120):
+        if args and args[0]=='copyto':
+            return self._copy(args,timeout)
         result = subprocess.run([self.executable, '--retries', '1', '--low-level-retries', '2', '--contimeout', '10s', '--timeout', '60s', *args],
                                 capture_output=True, text=True, timeout=timeout, check=False)
         if result.returncode:
@@ -265,6 +312,70 @@ class BackupWorker:
         if not self.verify(ref): raise RuntimeError('Recovered media or metadata failed checksum verification')
         return {'recording':data['recording'],'ref':ref}
 
+    def remote_read(self, ref, offset, count):
+        """Read a bounded remote range after provider MD5/size checks.
+
+        Remote verification is a provider-reported object check, not a
+        per-block checksum. Recheck periodically during playback.
+        """
+        if type(offset) is not int or type(count) is not int or offset<0 or not 1<=count<=4*1024*1024:
+            raise ValueError('Invalid playback range')
+        if type(ref.get('bytes')) is not int or not 0<=offset<ref['bytes']:
+            raise ValueError('Invalid media receipt')
+        if not DIGEST.fullmatch(str(ref.get('md5',''))) or not DIGEST.fullmatch(str(ref.get('metadata_md5',''))):
+            raise ValueError('Invalid backup checksum')
+        parts=self.catalog_parts(ref['metadata'])
+        if (parts[4]!=ref['md5'] or parts[5]!='recording-'+ref['metadata_md5']+'.json'
+                or ref['media'].rsplit('/',1)[0]!=ref['metadata'].rsplit('/',1)[0]
+                or Path(ref['media']).suffix.lower() not in MEDIA_SUFFIXES):
+            raise ValueError('Invalid content-addressed backup paths')
+        if not self.remote_slots.acquire(blocking=False):
+            raise RuntimeError('Remote playback busy; retry')
+        try:
+            # A configured remote only; no inline rclone connection strings.
+            target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
+            media=self.target_file(target,ref['media'])
+            meta=self.target_file(target,ref['metadata'])
+            key=(media,meta,ref['md5'],ref['metadata_md5'],ref['bytes'],ref['metadata_bytes'])
+            with self.playback_lock:
+                checked=self.remote_cache.get(key,0)
+            if time.monotonic()-checked>60 or not checked:
+                if not self.verify(ref):
+                    with self.playback_lock:self.remote_cache.pop(key,None)
+                    raise RuntimeError('Remote backup failed verification')
+                with self.playback_lock:
+                    if len(self.remote_cache)>=32:self.remote_cache.clear()
+                    self.remote_cache[key]=time.monotonic()
+            count=min(count,ref['bytes']-offset)
+            proc=subprocess.Popen([self.executable,'--retries','1','--low-level-retries','1',
+                '--contimeout','10s','--timeout','30s','cat','--offset',str(offset),'--count',str(count),
+                '--',media],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+            result=[]
+            def bounded_read():
+                result.append(proc.stdout.read(count+1))
+            reader=threading.Thread(target=bounded_read,daemon=True)
+            reader.start()
+            try:
+                proc.wait(timeout=60)
+                reader.join()
+                if proc.returncode or not result or len(result[0])!=count:
+                    raise RuntimeError('Remote playback range unavailable')
+                return {'data':base64.b64encode(result[0]).decode('ascii')}
+            except BaseException:
+                with self.playback_lock:self.remote_cache.pop(key,None)
+                raise
+            finally:
+                if proc.poll() is None:
+                    proc.kill();proc.wait()
+                reader.join();proc.stdout.close()
+        finally:
+            self.remote_slots.release()
+
+    def read_range(self, ref, offset, count):
+        if ref['destination'].startswith('/'):
+            return self.local_read(ref,offset,count)
+        return self.remote_read(ref,offset,count)
+
     def local_read(self, ref, offset, count):
         """Bounded read of a checksum-verified immutable backup on a host mount."""
         if type(offset) is not int or type(count) is not int or offset < 0 or not 1 <= count <= 512 * 1024:
@@ -309,7 +420,13 @@ class BackupWorker:
         if op=='destinations': return {'remotes':self.remotes()}
         if op=='browse': return self.browse(req.get('path'), show_hidden=req.get('show_hidden') is True)
         if op=='ping': return {}
-        if op=='read_range': return self.local_read(req['ref'],req['offset'],req['count'])
+        if op=='transcription_status': return {'configured':bool(configured_engine()),'busy':self.transcription_lock.locked()}
+        if op=='transcribe':
+            if not self.transcription_lock.acquire(blocking=False): raise RuntimeError('Local transcription already running')
+            try: return {'cues':transcribe_file(self.source(req['source']),req.get('language','auto'))}
+            except (OSError,subprocess.SubprocessError,KeyError): raise RuntimeError('Local transcription failed') from None
+            finally:self.transcription_lock.release()
+        if op=='read_range': return self.read_range(req['ref'],req['offset'],req['count'])
         if op=='validate':
             target=self.destination(req['destination'])
             if target.startswith('/'):
@@ -416,13 +533,15 @@ class Handler(socketserver.StreamRequestHandler):
             req=json.loads(data)
             if not isinstance(req,dict): raise ValueError('Invalid backup request')
             if req.get('op')=='ping':
-                result={'busy':self.server.transfer_lock.locked()}
+                result={'busy':self.server.transfer_lock.locked(),'transfer':self.server.worker.progress()}
             elif req.get('op')=='browse':
                 result=self.server.worker.browse(req.get('path'),show_hidden=req.get('show_hidden') is True)
             elif req.get('op')=='destinations':
                 result={'remotes':self.server.worker.remotes()}
+            elif req.get('op') in ('transcription_status','transcribe'):
+                result=self.server.worker.execute(req)
             elif req.get('op')=='read_range':
-                result=self.server.worker.local_read(req['ref'],req['offset'],req['count'])
+                result=self.server.worker.read_range(req['ref'],req['offset'],req['count'])
             else:
                 if not self.server.transfer_lock.acquire(blocking=False):
                     raise RuntimeError('Backup transfer already running; retry after current file')
