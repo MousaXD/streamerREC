@@ -44,16 +44,12 @@ class SignerAccumulator(Accumulator):
                 raise ValueError('Invalid broker event units')
             stamp=_number(row['timestamp'],10**15)
             if stamp is None:
-                continue
+                raise ValueError('Invalid broker timestamp')
             if stamp>=10**12:
                 stamp/=1000
             events.append((metric,count,msg,stamp,group))
-        # Validate the complete batch before touching shared deduplication
-        # state. Expired IDs from an earlier connection must not consume
-        # capacity before the first fresh event can be accepted.
-        self.prune(now)
-        for metric,count,msg,stamp,group in events:
-            self.accept_count(metric,count,msg,stamp,now,group)
+        # An empty broker batch is a heartbeat; stale-only batches are not.
+        return self.accept_batch(events,now) or not rows
 
 
 async def collect(handle,room,media_start,key,current,save,status,seen):
@@ -86,27 +82,32 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
             try:
                 raw=await asyncio.wait_for(proc.stdout.readline(),timeout=5)
             except asyncio.TimeoutError:
-                if time.monotonic()-last_frame>75:
-                    raise RuntimeError('Local broker timed out')
+                pass
             else:
                 if not raw:
                     if await proc.wait()!=0:
                         raise RuntimeError('Local broker connection refused or unavailable')
                     return
+                if time.monotonic()-last_frame>75:
+                    raise RuntimeError('Local broker timed out')
                 if len(raw)>MAX_FRAME:
                     raise ValueError('Broker batch exceeds limit')
                 if not raw.endswith(b'\n'):
                     raise ValueError('Incomplete broker batch')
                 now=time.time()
-                last_frame=time.monotonic()
-                if acc is None:
+                candidate=acc
+                if candidate is None:
                     # Do not treat connection setup or the initial partial window
                     # as measured time.
-                    acc=SignerAccumulator(room,media_start,now,seen)
-                acc.frame(raw,now)
-                confirmed_at=now
-                if acc.verified:
-                    status('receiving')
+                    candidate=SignerAccumulator(room,media_start,now,seen)
+                if candidate.frame(raw,now):
+                    acc=candidate
+                    last_frame=time.monotonic()
+                    confirmed_at=now
+                    if acc.verified:
+                        status('receiving')
+            if time.monotonic()-last_frame>75:
+                raise RuntimeError('Local broker timed out')
             state=current()
             if state is None:
                 return
@@ -115,9 +116,7 @@ async def collect(handle,room,media_start,key,current,save,status,seen):
                 # A read timeout is not evidence that the broker is still
                 # delivering events. Only mature windows through the last
                 # complete frame, even if the recording has advanced.
-                rows=acc.drain(min(elapsed,confirmed_at-media_start),previous)
-                if rows:
-                    save(rows)
+                acc.drain(min(elapsed,confirmed_at-media_start),previous,save)
     finally:
         if proc.returncode is None:
             try:

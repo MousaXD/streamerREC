@@ -49,6 +49,9 @@ class Accumulator:
         self.media_start=media_start
         self.connected_at=connected_at
         self.seen=seen if seen is not None else {}
+        # IDs for unpublished buckets belong to this connection only. They
+        # must not suppress events after a failed frame, save, or reconnect.
+        self.pending={}
         self.buckets={}
         self.verified=False
         self.committed_end=0
@@ -57,10 +60,12 @@ class Accumulator:
         data=json.loads(raw)
         messages=data.get('messages') if isinstance(data,dict) else None
         if not isinstance(messages,list) or len(messages)>5000:
-            return
+            return False
+        events=[]
+        room_confirmed=False
         for event in messages:
             if not isinstance(event,dict) or not isinstance(event.get('data'),dict):
-                continue
+                raise ValueError('Invalid event batch')
             kind,payload=event.get('type'),event['data']
             if kind=='workerInfo':
                 if payload.get('isLoggedIn') is True:
@@ -73,6 +78,8 @@ class Accumulator:
                     raise ValueError('Room changed')
                 if payload.get('state') in ('reconnecting','offline','ended','error'):
                     raise ValueError('Event connection no longer continuous')
+                if str(room)==self.room and payload.get('state') in ('connected','live'):
+                    room_confirmed=True
             if kind in ('tiktok.disconnect','decodeError'):
                 raise ValueError('Event stream interrupted')
             if kind not in ('WebcastChatMessage','WebcastLikeMessage','WebcastGiftMessage','WebcastSocialMessage'):
@@ -92,10 +99,10 @@ class Accumulator:
                 continue
             if stamp>=10**12:
                 stamp/=1000
-            # Ignore initial history and delayed/replayed messages.
-            if stamp<self.connected_at-1 or stamp<now-30 or stamp>now+2 or stamp<self.media_start:
+            # Reject stale/future timestamps. Initial partial windows are
+            # excluded by the accumulator even when delivery is confirmed.
+            if stamp<now-30 or stamp>now+2 or stamp<self.media_start:
                 continue
-            self.verified=True
             metric,count,group=None,None,None
             if kind=='WebcastChatMessage':
                 metric,count='comments',1
@@ -104,6 +111,8 @@ class Accumulator:
             elif kind=='WebcastGiftMessage':
                 gift=payload.get('giftDetails')
                 if not isinstance(gift,dict) or type(gift.get('giftType')) is not int or gift['giftType']<=0:
+                    continue
+                if 'combo' in gift and type(gift['combo']) is not bool:
                     continue
                 combo=gift['giftType']==1 or gift.get('combo') is True
                 if combo:
@@ -122,50 +131,79 @@ class Accumulator:
                     metric,count='shares',_number(payload.get('shareCount'))
             if metric is None or count is None:
                 continue
-            self.accept_count(metric,count,msg,stamp,now,group)
+            events.append((metric,count,msg,stamp,group))
+        return self.accept_batch(events,now) or room_confirmed
 
-    def accept_count(self,metric,count,msg,stamp,now,group=None):
-        """Shared count accumulator; caller validates the event schema and room."""
-        if metric not in METRICS or type(count) is not int or not 0<count<=MAX_COUNT:
-            return
-        if stamp<self.connected_at-1 or stamp<now-30 or stamp>now+2 or stamp<self.media_start:
-            return
-        self.verified=True
-        ids=[('msg',msg)]
-        if group:
-            ids.append(('gift',group))
-        if any(i in self.seen for i in ids):
-            return
-        if len(self.seen)+len(ids)>MAX_SEEN:
-            raise ValueError('Event deduplication capacity reached')
-        for i in ids:
-            self.seen[i]=now
-        start=int((stamp-self.media_start)//WINDOW)*WINDOW
-        if start<self.committed_end or self.media_start+start<self.connected_at:
-            return
-        row=self.buckets.setdefault(start,{m:None for m in METRICS})
-        total=(row[metric] or 0)+count
-        if total>MAX_COUNT:
-            raise ValueError('Invalid event volume')
-        row[metric]=total
+    def accept_batch(self,events,now):
+        """Stage a validated batch; publish no partial counts or dedup IDs."""
+        expired={key for key,stamp in self.seen.items() if now-stamp>180}
+        new_ids={}
+        new_buckets={}
+        confirmed=False
+        for metric,count,msg,stamp,group in events:
+            if metric not in METRICS or type(count) is not int or not 0<count<=MAX_COUNT:
+                continue
+            if stamp<now-30 or stamp>now+2 or stamp<self.media_start:
+                continue
+            confirmed=True
+            start=int((stamp-self.media_start)//WINDOW)*WINDOW
+            # A fresh delayed message confirms delivery but its history
+            # cannot make the initial partial window fully observed.
+            if start<self.committed_end or self.media_start+start<self.connected_at:
+                continue
+            ids=[('msg',msg)]
+            if group:
+                ids.append(('gift',group))
+            if any((i in self.seen and i not in expired) or i in self.pending or i in new_ids for i in ids):
+                continue
+            if len(self.seen)-len(expired)+len(self.pending)+len(new_ids)+len(ids)>MAX_SEEN:
+                raise ValueError('Event deduplication capacity reached')
+            row=new_buckets.get(start)
+            if row is None:
+                row=new_buckets[start]=dict(self.buckets.get(start,{m:None for m in METRICS}))
+            total=(row[metric] or 0)+count
+            if total>MAX_COUNT:
+                raise ValueError('Invalid event volume')
+            row[metric]=total
+            for i in ids:
+                new_ids[i]=(start,now)
+        for key in expired:
+            del self.seen[key]
+        self.pending.update(new_ids)
+        self.buckets.update(new_buckets)
+        self.verified=self.verified or confirmed
+        return confirmed
 
-    def drain(self, elapsed, previous_end):
+    def drain(self, elapsed, previous_end, save=None):
         rows=[]
+        mature=set()
         for start in sorted(list(self.buckets)):
             # Wait for delayed events; only save fully captured intervals.
             if start+WINDOW>elapsed-30:
                 continue
-            values=self.buckets.pop(start)
+            mature.add(start)
+            values=self.buckets[start]
             if start>=previous_end:
                 rows.append(dict(start=start,end=start+WINDOW,room_id=self.room,**values))
+        if not mature:
+            self.committed_end=max(self.committed_end,previous_end)
+            return []
+        # Save first. A refusal or exception leaves the connection-local
+        # state intact and does not contaminate the next attempt's IDs.
+        if rows and save is not None and save(rows) is False:
+            return []
+        published={row['start'] for row in rows}
+        for key,(start,stamp) in list(self.pending.items()):
+            if start in mature:
+                if start in published:
+                    self.seen[key]=stamp
+                del self.pending[key]
+        for start in mature:
+            del self.buckets[start]
+        self.committed_end=max(self.committed_end,previous_end)
         if rows:
             self.committed_end=rows[-1]['end']
         return rows
-
-    def prune(self, now):
-        for key,stamp in list(self.seen.items()):
-            if now-stamp>180:
-                del self.seen[key]
 
 async def collect(handle, room, media_start, key, proxy, current, save, status, seen):
     """Single attempt. Caller manages bounded retry/backoff; never follows redirects."""
@@ -182,9 +220,10 @@ async def collect(handle, room, media_start, key, proxy, current, save, status, 
     async with NoRedirect(uri,proxy=proxy or None,open_timeout=10,close_timeout=3,
                           ping_interval=20,ping_timeout=15,max_size=MAX_FRAME,max_queue=8,
                           compression=None,logger=logger) as ws:
-        acc=Accumulator(room,media_start,time.time(),seen)
+        acc=None
         status('waiting_for_room_events')
-        last_frame=time.monotonic()
+        last_confirmed=time.monotonic()
+        confirmed_at=None
         while True:
             state=current()
             if state is None:
@@ -192,18 +231,23 @@ async def collect(handle, room, media_start, key, proxy, current, save, status, 
             try:
                 raw=await asyncio.wait_for(ws.recv(),timeout=5)
             except asyncio.TimeoutError:
-                if time.monotonic()-last_frame>60:
-                    return
+                pass
             else:
-                last_frame=time.monotonic()
-                acc.frame(raw,time.time())
-                if acc.verified:
-                    status('receiving')
+                if time.monotonic()-last_confirmed>60:
+                    return
+                now=time.time()
+                candidate=acc if acc is not None else Accumulator(room,media_start,now,seen)
+                if candidate.frame(raw,now):
+                    acc=candidate
+                    last_confirmed=time.monotonic()
+                    confirmed_at=now
+                    if acc.verified:
+                        status('receiving')
+            if time.monotonic()-last_confirmed>60:
+                return
             state=current()
             if state is None:
                 return
-            elapsed,previous=state
-            rows=acc.drain(elapsed,previous)
-            if rows:
-                save(rows)
-            acc.prune(time.time())
+            if acc is not None:
+                elapsed,previous=state
+                acc.drain(min(elapsed,confirmed_at-media_start),previous,save)

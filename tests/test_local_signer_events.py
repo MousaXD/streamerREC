@@ -7,13 +7,14 @@ import main
 import local_signer_events as ls
 from euler_events import MAX_SEEN
 
+# Synthetic normalized broker fixtures; they cannot establish live gift delivery.
 T=1800000000
 
 def event(metric,count,msg,stamp=T+32,room='123',group=None):
     return {'room_id':room,'msg_id':str(msg),'timestamp':stamp,'metric':metric,'count':count,'group_id':group}
 
 class SignerAccumulatorTests(unittest.TestCase):
-    def test_real_units_and_duplicate_gifts(self):
+    def test_synthetic_units_and_duplicate_gifts(self):
         a=ls.SignerAccumulator('123',T,T+1)
         events=[event('likes',120,1),event('comments',1,2),event('gifts',5,3,group='100'),
                 event('gifts',5,4,group='100'),event('shares',1,5),event('follows',1,6)]
@@ -52,8 +53,27 @@ class SignerAccumulatorTests(unittest.TestCase):
         seen={('msg',str(i)):T-200 for i in range(MAX_SEEN)}
         a=ls.SignerAccumulator('123',T,T+1,seen)
         a.frame(json.dumps([event('likes',120,1)]),T+33)
-        self.assertEqual(seen,{('msg','1'):T+33})
+        self.assertEqual(seen,{})
         self.assertEqual(a.drain(75,0)[0]['likes'],120)
+        self.assertEqual(seen,{('msg','1'):T+33})
+
+    def test_capacity_overflow_and_invalid_timestamp_are_atomic(self):
+        for bad,limit,error in (
+            (event('gifts',5,3,group='100'),2,'deduplication capacity'),
+            (event('likes',ls.MAX_COUNT,3),MAX_SEEN,'Invalid event volume'),
+            (event('likes',1,3,stamp=False),MAX_SEEN,'Invalid broker timestamp'),
+        ):
+            with self.subTest(error=error):
+                seen={}
+                a=ls.SignerAccumulator('123',T,T+1,seen)
+                a.frame(json.dumps([event('likes',5,1)]),T+33)
+                before=dict(a.pending)
+                with patch('euler_events.MAX_SEEN',limit),self.assertRaisesRegex(ValueError,error):
+                    a.frame(json.dumps([event('comments',1,2),bad]),T+33)
+                self.assertEqual(a.pending,before)
+                self.assertEqual(seen,{})
+                self.assertEqual(a.drain(75,0)[0]['likes'],5)
+                self.assertEqual(set(seen),{('msg','1')})
 
 class SignerTransportTests(unittest.IsolatedAsyncioTestCase):
     async def collect_frames(self,frames):
@@ -84,6 +104,13 @@ class SignerTransportTests(unittest.IsolatedAsyncioTestCase):
             (T+1,b'[]\n'),(T+33,payload),(T+80,None),(T+81,b'[]\n'),(T+82,b'')
         ])),[{'start':30,'end':45,'room_id':'123','likes':120,'gifts':None,
               'comments':None,'shares':None,'follows':None}])
+
+    async def test_stale_only_batch_does_not_confirm_coverage(self):
+        payload=(json.dumps([event('likes',120,1)])+'\n').encode()
+        stale=(json.dumps([event('comments',1,2,stamp=T+10)])+'\n').encode()
+        self.assertEqual(await self.collect_frames(iter([
+            (T+1,b'[]\n'),(T+33,payload),(T+80,stale),(T+81,b'')
+        ])),[])
 
     async def test_unterminated_broker_batch_rejected(self):
         with self.assertRaisesRegex(ValueError,'Incomplete broker batch'):

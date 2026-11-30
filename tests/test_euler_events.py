@@ -5,11 +5,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit,parse_qs
 import main
 import euler_events as eu
 
+# Synthetic protocol fixtures only; no live provider payloads.
 T=1800000000
 
 def event(kind,msg,t=32,room='123',**data):
@@ -37,6 +39,71 @@ class EulerParserTests(unittest.TestCase):
         self.assertEqual(a.drain(100,45),[])
         self.assertNotIn('private comment',repr(a.__dict__))
 
+    def test_synthetic_gift_streak_units_and_replay_after_reconnect(self):
+        seen={}
+        a=eu.Accumulator('123',T,T+1,seen)
+        a.frame(frame(
+            event('Gift',1,giftDetails={'giftType':1},groupId='100',repeatEnd=0,repeatCount=2),
+            event('Gift',2,giftDetails={'giftType':1},groupId='100',repeatEnd=1,repeatCount=5,diamondCount=999),
+            event('Gift',3,giftDetails={'giftType':1},groupId='100',repeatEnd=1,repeatCount=5),
+            event('Gift',4,giftDetails={'giftType':1},repeatEnd=1,repeatCount=8),
+            event('Gift',5,giftDetails={'giftType':2},repeatCount=2),
+            event('Gift',6,giftDetails={'giftType':2,'combo':True},groupId='101',repeatEnd=0,repeatCount=3),
+            event('Gift',9,giftDetails={'giftType':1},groupId='102',repeatEnd=True,repeatCount=99),
+            event('Gift',10,giftDetails={'giftType':2,'combo':'true'},groupId='103',repeatCount=99),
+        ),T+33)
+        self.assertEqual(seen,{})
+        self.assertEqual(a.drain(75,0)[0]['gifts'],7)
+        b=eu.Accumulator('123',T,T+76,seen)
+        b.frame(frame(
+            event('Gift',7,t=92,giftDetails={'giftType':1},groupId='100',repeatEnd=1,repeatCount=5),
+            event('Gift',8,t=92,giftDetails={'giftType':1},groupId='101',repeatEnd=1,repeatCount=4),
+        ),T+93)
+        self.assertEqual(b.drain(135,45)[0]['gifts'],4)
+
+    def test_atomic_batch_on_room_change_capacity_and_volume(self):
+        for bad,limit,error in (
+            (event('Chat',3,room='456'),eu.MAX_SEEN,'Room changed'),
+            (event('Chat',3),2,'deduplication capacity'),
+            (event('Like',3,likeCount=eu.MAX_COUNT),eu.MAX_SEEN,'Invalid event volume'),
+            ({'type':'tiktok.disconnect','data':{}},eu.MAX_SEEN,'interrupted'),
+            (None,eu.MAX_SEEN,'Invalid event batch'),
+        ):
+            with self.subTest(error=error):
+                seen={}
+                a=eu.Accumulator('123',T,T+1,seen)
+                a.frame(frame(event('Like',1,likeCount=5)),T+33)
+                before=dict(a.pending)
+                with patch.object(eu,'MAX_SEEN',limit),self.assertRaisesRegex(ValueError,error):
+                    a.frame(frame(event('Chat',2),bad),T+33)
+                self.assertEqual(seen,{})
+                self.assertEqual(a.pending,before)
+                self.assertEqual(a.drain(75,0)[0]['likes'],5)
+                self.assertEqual(set(seen),{('msg','1')})
+
+    def test_save_failure_or_refusal_does_not_publish_ids(self):
+        seen={}
+        a=eu.Accumulator('123',T,T+1,seen)
+        a.frame(frame(event('Gift',1,giftDetails={'giftType':1},groupId='100',repeatEnd=1,repeatCount=5)),T+33)
+        def fail(_):
+            raise RuntimeError('fixture write failed')
+        with self.assertRaises(RuntimeError):
+            a.drain(75,0,fail)
+        self.assertEqual(a.drain(75,0,lambda _:False),[])
+        self.assertEqual(seen,{})
+        b=eu.Accumulator('123',T,T+76,seen)
+        b.frame(frame(event('Gift',2,t=92,giftDetails={'giftType':1},groupId='100',repeatEnd=1,repeatCount=5)),T+93)
+        self.assertEqual(b.drain(135,0)[0]['gifts'],5)
+        self.assertIn(('gift','100'),seen)
+
+    def test_already_persisted_interval_does_not_publish_new_ids(self):
+        seen={}
+        a=eu.Accumulator('123',T,T+1,seen)
+        a.frame(frame(event('Chat',1)),T+33)
+        self.assertEqual(a.drain(75,45),[])
+        self.assertEqual(seen,{})
+        self.assertEqual(a.pending,{})
+
     def test_unmeasured_wrong_room_history_and_reconnect(self):
         a=eu.Accumulator('123',T,T+16)
         a.frame(frame(event('Like',1,t=10,likeCount=1),event('Like',2,t=30,likeCount=True),
@@ -58,6 +125,89 @@ class EulerParserTests(unittest.TestCase):
         self.assertIs(obj.process_redirect(exc),exc)
 
 class EulerIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_delayed_message_confirms_connection_but_not_initial_window(self):
+        clock=[T+33]
+        readings=iter([
+            (T+33,frame(event('Chat',1,t=30))),
+            (T+47,frame(event('Chat',2,t=45))),
+            (T+91,frame({'type':'room.status','data':{'roomId':'123','state':'live'}})),
+            (T+92,None),
+        ])
+        saved=[]
+        class Socket:
+            async def __aenter__(self):return self
+            async def __aexit__(self,*_):pass
+            async def recv(self):
+                clock[0],raw=next(readings)
+                if raw is None:raise asyncio.TimeoutError
+                return raw
+        fake_time=SimpleNamespace(time=lambda:clock[0],monotonic=lambda:clock[0]-T)
+        with patch.object(eu,'NoRedirect',return_value=Socket()),patch.object(eu,'time',fake_time):
+            await eu.collect('fixture','123',T,'fixture-key',None,
+                             lambda:None if clock[0]>T+91 else (clock[0]-T,0),
+                             saved.extend,lambda _:None,{})
+        self.assertEqual([(r['start'],r['comments']) for r in saved],[(45,1)])
+
+    async def test_heartbeat_after_confirmation_timeout_cannot_publish_pending_counts(self):
+        clock=[T+1]
+        readings=iter([
+            (T+1,frame({'type':'room.status','data':{'roomId':'123','state':'connected'}})),
+            (T+33,frame(event('Chat',1))),
+            (T+94,frame({'type':'room.status','data':{'roomId':'123','state':'live'}})),
+        ])
+        saved=[]
+        seen={}
+        class Socket:
+            async def __aenter__(self):return self
+            async def __aexit__(self,*_):pass
+            async def recv(self):
+                clock[0],raw=next(readings)
+                return raw
+        fake_time=SimpleNamespace(time=lambda:clock[0],monotonic=lambda:clock[0]-T)
+        with patch.object(eu,'NoRedirect',return_value=Socket()),patch.object(eu,'time',fake_time):
+            await eu.collect('fixture','123',T,'fixture-key',None,lambda:(clock[0]-T,0),
+                             saved.extend,lambda _:None,seen)
+        self.assertEqual(saved,[])
+        self.assertEqual(seen,{})
+
+    async def test_coverage_requires_room_confirmation_and_never_fills_zeros(self):
+        clock=[T+1]
+        readings=iter([
+            (T+1,frame({'type':'room.status','data':{'roomId':'123','state':'connected'}})),
+            (T+33,frame(event('Chat',1))),
+            (T+76,None),
+            (T+77,frame()),
+            (T+78,frame({'type':'workerInfo','data':{}})),
+            (T+79,frame(event('Chat',2,t=10))),
+            (T+80,frame({'type':'room.status','data':{'roomId':'123','state':'live'}})),
+        ])
+        saved=[]
+        observed=[]
+        class Socket:
+            async def __aenter__(self):return self
+            async def __aexit__(self,*_):pass
+            async def recv(self):
+                observed.append(list(saved))
+                clock[0],raw=next(readings)
+                if raw is None:raise asyncio.TimeoutError
+                return raw
+        def current():
+            return None if clock[0]>T+80 else (clock[0]-T,0)
+        # Stop on the next read after the last synthetic room heartbeat.
+        socket=Socket()
+        original=socket.recv
+        async def recv():
+            if clock[0]==T+80:
+                clock[0]=T+81
+                raise asyncio.TimeoutError
+            return await original()
+        socket.recv=recv
+        with patch.object(eu,'NoRedirect',return_value=socket),patch.object(eu.time,'time',side_effect=lambda:clock[0]):
+            await eu.collect('fixture','123',T,'fixture-key',None,current,saved.extend,lambda _:None,{})
+        self.assertTrue(all(not rows for rows in observed))
+        self.assertEqual(saved,[{'start':30,'end':45,'room_id':'123','likes':None,'gifts':None,
+                                'comments':1,'shares':None,'follows':None}])
+
     async def test_transport_sends_only_public_handle_and_euler_key(self):
         class Socket:
             async def __aenter__(self):return self
