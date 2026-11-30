@@ -48,6 +48,7 @@ services:
       RECORDINGS_DIR: /recordings
       STATIC_DIR: /app
       STREAMREC_HARDENED: '1'
+      STREAMREC_MIN_FREE_GIB: '5'
       STREAMREC_EGRESS_PROXY: http://egress:3128
       HTTP_PROXY: http://egress:3128
       HTTPS_PROXY: http://egress:3128

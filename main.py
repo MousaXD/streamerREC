@@ -3,6 +3,9 @@ import base64
 import hashlib
 import hmac
 import json
+import math
+import state_store
+from recovery import recover_record
 import logging
 import os
 import platform as _platform
@@ -32,7 +35,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
 from recording_library import build_library, probe_duration, media_duration, MEDIA_SUFFIXES, FINISHED
 from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
-from tiktok_viewers import probe_tiktok_viewers
+from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
     viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status,
     add_like_sample, like_analytics)
@@ -92,6 +95,7 @@ _LOGIN_COOLDOWN = 30  # seconds lockout
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _load_state()
+    _recover_backup_jobs()
     n = _sweep_orphan_recorders()
     if n:
         logger.warning("Killed %d orphaned recording process(es) from a previous run", n)
@@ -395,6 +399,11 @@ settings: dict = {
     "backup_destination_identity": None,
     "backup_auto": False,
     "backup_interval_minutes": 30,
+    "backup_mirrors": [],
+    "backup_destination_kind": None,
+    "backup_auto_cleanup": False,
+    "backup_keep_local_days": 7,
+    "minimum_free_gib": int(os.environ.get("STREAMREC_MIN_FREE_GIB", "0")),
 }
 
 # ── Cross-platform process helpers ────────────────────────────────────────────
@@ -604,8 +613,12 @@ def _safe_replace_file(src: Path, dst: Path, max_retries: int = 5, delay: float 
 
 # ── State persistence ─────────────────────────────────────────────────────────
 
+_state_load_failed = False
+
 def _save_state_sync(*, durable=False):
     """Write state to disk immediately (internal — prefer _save_state)."""
+    if _state_load_failed:
+        return False
     saved_channels = {}
     for cid, ch in list(channels.items()):
         c = dict(ch)
@@ -622,15 +635,12 @@ def _save_state_sync(*, durable=False):
         if rec.get("status") in ("completed", "error", "archived", "recording", "starting"):
             saved_recordings[rid] = {k: v for k, v in rec.items() if k not in ("pid", "_viewer_probe_at")}
     try:
+        data = {"channels": saved_channels, "settings": dict(settings), "recordings": saved_recordings}
+        state_store.save(STATE_FILE, data)
         tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({
-                "channels": saved_channels,
-                "settings": dict(settings),
-                "recordings": saved_recordings,
-            }, indent=2),
-            encoding="utf-8",
-        )
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        if not IS_WINDOWS:
+            os.chmod(tmp, 0o600)
         if durable:
             with tmp.open("rb") as f:
                 os.fsync(f.fileno())
@@ -658,11 +668,11 @@ def _save_state():
 
 
 def _load_state():
-    global settings
-    if not STATE_FILE.exists():
-        return
+    global settings, _state_load_failed
     try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        data = state_store.load(STATE_FILE)
+        if data is None:
+            return
         for cid, ch in data.get("channels", {}).items():
             ch["recording_id"] = None
             ch["is_live"]      = False
@@ -717,7 +727,9 @@ def _load_state():
                     logger.warning("Ignored invalid media path in recording index")
             recordings[rid] = rec
     except Exception as e:
-        logger.warning("Failed to load state: %s", e)
+        _state_load_failed = True
+        logger.error("Metadata load failed; refusing to start with an empty index: %s", e)
+        raise RuntimeError("Metadata database could not be loaded; preserve the original files and recover from a known-good copy") from e
 
 
 # ── Platform detection ────────────────────────────────────────────────────────
@@ -1059,6 +1071,11 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
             direct = await probe_tiktok_viewers(url, proxy, cookie_path, room_id=room_id, timeout=12)
             if direct.get("viewer_count") is not None or direct.get("live_check_status") == "offline":
                 return direct
+            alternate = await probe_tiktok_user_room(url, proxy, cookie_path, room_id=room_id or direct.get("room_id"))
+            if alternate.get("viewer_count") is not None or alternate.get("live_check_status") == "offline":
+                if direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None:
+                    alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
+                return alternate
         cmd = ["yt-dlp", "--dump-single-json", "--skip-download",
                "--socket-timeout", "8" if viewer_only else "20", "--playlist-items", "1"]
         if viewer_only:
@@ -1245,6 +1262,37 @@ async def _viewer_monitor():
 
 # ── Recording ─────────────────────────────────────────────────────────────────
 
+def _reserve_bytes():
+    return max(0, int(settings.get("minimum_free_gib", 0))) * 1024**3
+
+
+def _space_available(extra=0):
+    reserve = _reserve_bytes()
+    if not reserve and not extra:
+        return True
+    try:
+        return shutil.disk_usage(RECORDINGS_DIR).free >= reserve + max(0, extra)
+    except OSError:
+        return False
+
+
+async def _wait_media_process(proc, timeout):
+    """Always terminate and reap a timed-out or cancelled FFmpeg child."""
+    try:
+        return await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+        raise
+
+
+_finalizing_ids = set()
+
+
 async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoResolution | None = None) -> Optional[str]:
     # Per-channel lock prevents double-recording from concurrent calls
     lock = _get_recording_lock(ch_id)
@@ -1253,7 +1301,10 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
         if not ch:
             return None
         existing = ch.get("recording_id")
-        if existing and existing in recordings and recordings[existing]["status"] in ("recording", "starting"):
+        if existing and existing in recordings:
+            return None
+        if not _space_available():
+            ch["live_check_message"] = "Recording paused: free disk space below configured reserve"
             return None
         rec_id = str(uuid.uuid4())[:8]
         recordings[rec_id] = {
@@ -1297,6 +1348,8 @@ async def run_recording(rec_id: str, *, bigo_resolution: _BigoResolution | None 
             ch["recording_id"] = None
         _save_state()
         logger.exception("Recording %s failed before cleanup", rec_id)
+    finally:
+        _finalizing_ids.discard(rec_id)
 
 
 async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution: _BigoResolution | None = None):
@@ -1627,6 +1680,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     except Exception:
                         pass
                     break
+                if not _space_available() and not rec.get("stopping"):
+                    rec["log"].append("[StreamRec] Low disk space reserve reached — stopping gracefully")
+                    rec["storage_stop"] = True
+                    _stop_rec(rec, force=False)
                 # Stalled detection: no data written for 120s (240s in Pi mode)
                 stall_timeout = 240 if _is_pi() else 120
                 if time.time() - last_change > stall_timeout:
@@ -1737,6 +1794,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         logger.error("Recording %s exception: %s", rec_id, e)
 
     finally:
+        _finalizing_ids.add(rec_id)
         if size_task:
             size_task.cancel()
         if duration_task:
@@ -1780,6 +1838,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             and rec.get("status") == "completed"
             and fp
             and Path(fp).exists()
+            and _space_available(Path(fp).stat().st_size)
             and Path(fp).suffix.lower() != "." + target_fmt
         ):
             target_path = str(Path(fp).with_suffix(f".{target_fmt}"))
@@ -1794,7 +1853,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
-                    await asyncio.wait_for(remux_proc.wait(), timeout=REMUX_TIMEOUT)
+                    await _wait_media_process(remux_proc, REMUX_TIMEOUT)
                 if remux_proc.returncode == 0 and Path(target_path).exists():
                     (_media_path(fp) if HARDENED else Path(fp)).unlink(missing_ok=True)
                     rec["filepath"] = target_path
@@ -1812,7 +1871,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         # smooth playback (faststart).  Run on ALL completed recordings —
         # not just manual stops — so files play without lag on any device.
         fp = rec.get("filepath", "")
-        if platform != "bigo" and capture_engine != "streamlink" and fp and Path(fp).exists():
+        if platform != "bigo" and capture_engine != "streamlink" and fp and Path(fp).exists() and _space_available(Path(fp).stat().st_size):
             suffix    = Path(fp).suffix
             fixed_path = str(Path(fp).with_name(Path(fp).stem + "_fixed" + suffix))
             try:
@@ -1823,7 +1882,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
-                    await asyncio.wait_for(fix_proc.wait(), timeout=REMUX_TIMEOUT)
+                    await _wait_media_process(fix_proc, REMUX_TIMEOUT)
                 if fix_proc.returncode == 0 and Path(fixed_path).exists():
                     if _safe_replace_file(Path(fixed_path), Path(fp)):
                         try:
@@ -1844,7 +1903,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         auto_convert = ch.get("auto_convert_mp4", settings["auto_convert_mp4"])
         delete_orig  = ch.get("delete_original",  settings["delete_original"])
         fp = rec.get("filepath", "")
-        if auto_convert and fp and not fp.endswith(".mp4") and Path(fp).exists():
+        if auto_convert and fp and not fp.endswith(".mp4") and Path(fp).exists() and _space_available(Path(fp).stat().st_size):
             mp4_path = str(Path(fp).with_suffix(".mp4"))
             try:
                 async with _proc_semaphore:
@@ -1856,8 +1915,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
-                    await asyncio.wait_for(conv.wait(), timeout=REMUX_TIMEOUT)
-                if conv.returncode == 0:
+                    await _wait_media_process(conv, REMUX_TIMEOUT)
+                if conv.returncode == 0 and Path(mp4_path).is_file() and Path(mp4_path).stat().st_size > 0:
                     if delete_orig:
                         (_media_path(fp) if HARDENED else Path(fp)).unlink(missing_ok=True)
                     rec["filepath"] = mp4_path
@@ -1871,6 +1930,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
 
         await _measure_recording_duration(rec)
 
+        _finalizing_ids.discard(rec_id)
         # Only clear the channel's recording pointer if it still points at US —
         # a subsequent Record click could have already started a new rec_id.
         if ch_id := rec.get("channel_id"):
@@ -2039,7 +2099,7 @@ def _prune_channel_recordings(ch_id: str):
     kept = 0
     changed = False
     for rid, r in ch_recs:
-        if r.get("is_favorite") or r.get("backup") or settings.get("backup_destination") or rid in _backup_busy:
+        if r.get("is_favorite") or r.get("backup") or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
             continue  # Backup-managed media and metadata require explicit removal.
         kept += 1
         if kept > max_s:
@@ -2047,7 +2107,7 @@ def _prune_channel_recordings(ch_id: str):
                 try:
                     (_media_path(fp) if HARDENED else Path(fp)).unlink(missing_ok=True)
                 except Exception:
-                    pass
+                    continue
             recordings.pop(rid, None)
             changed = True
     if changed:
@@ -2063,7 +2123,7 @@ async def _run_retention_cleanup():
     for rec_id, rec in list(recordings.items()):
         if rec.get("status") not in ("completed", "error"):
             continue
-        if rec.get("is_favorite") or rec.get("backup") or settings.get("backup_destination") or rec_id in _backup_busy:
+        if rec.get("is_favorite") or rec.get("backup") or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
             continue  # Never prune backup-managed metadata or unsynced media.
         if rec.get("created_at", time.time()) > cutoff:
             continue
@@ -2071,7 +2131,7 @@ async def _run_retention_cleanup():
             try:
                 (_media_path(fp) if HARDENED else Path(fp)).unlink(missing_ok=True)
             except Exception:
-                pass
+                continue
         recordings.pop(rec_id, None)
     _save_state()
 
@@ -2228,6 +2288,7 @@ class UpdateSettingsRequest(BaseModel):
     max_duration:     Optional[int]  = None
     webhook_url:      Optional[str]  = None
     auto_stop_stalled: Optional[bool] = None
+    minimum_free_gib: Optional[int] = None
 
 class ReorderRequest(BaseModel):
     order: list[str]
@@ -2427,9 +2488,11 @@ async def record_channel(ch_id: str):
     existing = ch.get("recording_id")
     if existing and existing in recordings and recordings[existing]["status"] in ("recording", "starting"):
         raise HTTPException(400, "Already recording")
+    if not _space_available():
+        raise HTTPException(507, "Free disk space below recording reserve")
     rec_id = await _start_recording_for_channel(ch_id)
     if not rec_id:
-        raise HTTPException(400, "Already recording")
+        raise HTTPException(409, "Already recording or finalizing")
     return {"rec_id": rec_id}
 
 
@@ -2462,12 +2525,8 @@ async def kill_channel(ch_id: str):
         await asyncio.sleep(0.25)
         if rec.get("status") not in ("recording", "starting"):
             break
-    if rec.get("status") in ("recording", "starting"):
-        rec["status"]   = "completed"
-        rec["ended_at"] = time.time()
-        if ch_id in channels and channels[ch_id].get("recording_id") == rec_id:
-            channels[ch_id]["recording_id"] = None
-    return {"ok": True}
+    # Only the recording task may release its channel and mark completion.
+    return {"ok": True, "stopping": rec.get("status") in ("recording", "starting")}
 
 
 @app.post("/api/channels/{ch_id}/refresh")
@@ -2641,6 +2700,7 @@ def _public_recording(rec: dict) -> dict:
     r.pop("like_samples", None)
     r["local_available"] = bool(_library_media_path(rec))
     r["backup_status"] = _backup_record_status(rec)
+    r["backup_playback"] = _mounted_backup_available(rec)
     r["duration_seconds"] = media_duration(rec.get("duration_seconds"))
     if ch_id := rec.get("channel_id"):
         ch = channels.get(ch_id, {})
@@ -2661,6 +2721,11 @@ async def list_library():
     return {"accounts": accounts}
 
 
+@app.get("/api/library/all")
+async def all_library_recordings():
+    return {"recordings": sorted((_public_recording(r) for r in recordings.values() if _backup_eligible(r)), key=lambda r:r.get("created_at",0), reverse=True)}
+
+
 @app.get("/api/library/{account_id}/recordings")
 async def account_recordings(account_id: str):
     accounts, members = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
@@ -2671,20 +2736,105 @@ async def account_recordings(account_id: str):
 
 
 def _recording_finalizing(rec_id: str, rec: dict) -> bool:
-    return rec.get("status") not in ("recording", "starting") and any(
-        c.get("recording_id") == rec_id for c in channels.values())
+    return rec_id in _finalizing_ids or (rec.get("status") not in ("recording", "starting") and any(
+        c.get("recording_id") == rec_id for c in channels.values()))
 
 
 # ── Recording backup management (host rclone bridge) ──────────────────────────
 _backup_task = None
 _backup_busy = set()
 _backup_progress = {"running": False, "action": None, "done": 0, "total": 0, "last_finished": None, "error": None}
+_backup_job = None
+
+
+def _journal_backup():
+    if _backup_job is not None:
+        state_store.write_job(STATE_FILE, _backup_job)
+
+
+def _recover_backup_jobs():
+    global _backup_job
+    for job in state_store.jobs(STATE_FILE):
+        if job.get("state") in ("running", "pausing", "cancelling"):
+            job["state"] = "interrupted"
+            job["error"] = "Application restarted; review and resume remaining files"
+            state_store.write_job(STATE_FILE, job)
+        if _backup_job is None and job.get("state") in ("paused", "interrupted"):
+            _backup_job = job
+            _backup_progress.update(running=False, action=job["action"], done=job["done"], total=len(job["ids"]), error=job.get("error"))
+
+
+def _job_public(job):
+    if not job:
+        return None
+    return {k: v for k,v in job.items() if k not in ("ids", "destination_identity")}
+
+
+class BackupBulkRequest(BaseModel):
+    ids: list[str]
+    action: str
+    confirm_remove: bool = False
+
+
+class BackupJobControl(BaseModel):
+    action: str
+
+
+class BackupCatalogRequest(BaseModel):
+    metadata: list[str]
+
+
+
 
 
 class BackupSettingsRequest(BaseModel):
     destination: str
     auto_sync: bool = False
     interval_minutes: int = 30
+    mirrors: list[str] | None = None
+    auto_cleanup: bool | None = None
+    keep_local_days: int | None = None
+    confirm_cleanup: bool = False
+
+
+def _mirror_targets():
+    return [m for m in (settings.get("backup_mirrors") or []) if isinstance(m,dict) and m.get("destination")]
+
+
+def _all_receipts(rec):
+    return [ref for ref in [rec.get("backup"), *rec.get("backup_copies", [])] if isinstance(ref,dict)]
+
+
+def _store_receipt(rec, ref, primary=False):
+    def key(c): return (c.get("destination"),c.get("destination_identity"))
+    copies=[c for c in _all_receipts(rec) if key(c)!=key(ref)]
+    if primary or not rec.get("backup"):
+        rec["backup"]=ref
+        rec["backup_copies"]=copies
+    else:
+        old_primary=rec["backup"]
+        rec["backup_copies"]=[c for c in copies if key(c)!=key(old_primary)]+[ref]
+
+
+def _mirror_receipt(rec, target):
+    return next((r for r in _all_receipts(rec) if r.get("destination")==target["destination"] and r.get("destination_identity")==target.get("identity")),None)
+
+
+async def _sync_mirrors(rec, primary):
+    # Copies remain immutable and their receipts are independently persisted.
+    for target in _mirror_targets():
+        if target["destination"]==primary["destination"]:
+            continue
+        ref=_mirror_receipt(rec,target)
+        if ref and ref.get("md5")==primary.get("md5") and ref.get("metadata_md5")==primary.get("metadata_md5") and ref.get("destination_identity")==target.get("identity"):
+            result=await call_backup("verify",timeout=240,ref=ref)
+            if result.get("verified"):
+                _store_receipt(rec,{**ref,"verified_at":time.time()})
+                continue
+        result=await call_backup("replicate",timeout=14800,ref=primary,destination=target["destination"],destination_identity=target.get("identity"))
+        _store_receipt(rec,result["ref"])
+        if not _save_state_sync(durable=True):
+            raise RuntimeError("Could not persist secondary backup receipt")
 
 
 def _backup_record_status(rec):
@@ -2695,7 +2845,7 @@ def _backup_record_status(rec):
     if rec.get("backup_error"):
         return "unverified"
     if ref:
-        if local and ref.get("destination") != settings.get("backup_destination"):
+        if settings.get("backup_destination") and (ref.get("destination") != settings.get("backup_destination") or ref.get("destination_identity") != settings.get("backup_destination_identity")):
             return "different_destination"
         try:
             import hashlib
@@ -2706,12 +2856,16 @@ def _backup_record_status(rec):
                 return "outdated"
         except (KeyError, TypeError, OSError):
             return "unverified"
+        for target in _mirror_targets():
+            other=_mirror_receipt(rec,target)
+            if not other or other.get("md5")!=ref.get("md5") or other.get("metadata_md5")!=ref.get("metadata_md5"):
+                return "outdated"
         return "verified" if local else "backup_only"
     return "pending" if local else "missing_media"
 
 
 def _backup_eligible(rec):
-    return (rec.get("status") in FINISHED and not any(c.get("recording_id") == rec.get("id") for c in channels.values())
+    return (rec.get("status") in FINISHED and not _recording_finalizing(rec.get("id"), rec)
             and bool(_library_media_path(rec) or rec.get("backup")))
 
 
@@ -2733,6 +2887,55 @@ def _backup_metadata(rec):
     except ValueError:
         pass
     return out
+
+
+def _mounted_backup_available(rec):
+    ref = rec.get("backup") or {}
+    return (not _library_media_path(rec) and not rec.get("backup_error")
+            and isinstance(ref.get("destination"), str) and ref["destination"].startswith("/")
+            and type(ref.get("bytes")) is int and ref["bytes"] > 0)
+
+
+async def _backup_preview(rec, request):
+    ref = rec.get("backup")
+    size = ref["bytes"]
+    header = request.headers.get("range")
+    start, end = 0, size - 1
+    if header:
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", header.strip())
+        if not m or not any(m.groups()):
+            raise HTTPException(416, "Invalid Range header", headers={"Content-Range": f"bytes */{size}"})
+        first, last = m.groups()
+        if first:
+            start = int(first)
+            end = min(int(last) if last else size-1, start+PREVIEW_RANGE_CHUNK-1, size-1)
+        else:
+            start = max(0,size-int(last))
+        if start >= size or end < start:
+            raise HTTPException(416, "Requested range not satisfiable", headers={"Content-Range": f"bytes */{size}"})
+    async def read(offset, count):
+        data = await call_backup("read_range", timeout=180, ref=ref, offset=offset, count=count)
+        raw = base64.b64decode(data["data"],validate=True)
+        if len(raw) != count:
+            raise RuntimeError("Backup returned incomplete data")
+        return raw
+    chunk = min(512*1024,end-start+1)
+    try:
+        first_data = await read(start,chunk)
+    except (RuntimeError,ValueError,KeyError) as exc:
+        raise HTTPException(503, "Mounted backup is unavailable or could not be verified") from exc
+    async def stream():
+        yield first_data
+        offset=start+len(first_data)
+        while offset <= end:
+            raw=await read(offset,min(512*1024,end-offset+1))
+            yield raw
+            offset+=len(raw)
+    suffix=Path(rec.get("filename") or "").suffix.lower()
+    mime={".mp4":"video/mp4",".mkv":"video/x-matroska",".webm":"video/webm",".mp3":"audio/mpeg",".m4a":"audio/mp4",".ts":"video/mp2t",".flv":"video/x-flv"}.get(suffix,"application/octet-stream")
+    headers={"Accept-Ranges":"bytes","Content-Length":str(end-start+1),"Cache-Control":"private, no-store"}
+    if header: headers["Content-Range"]=f"bytes {start}-{end}/{size}"
+    return StreamingResponse(stream(),status_code=206 if header else 200,media_type=mime,headers=headers)
 
 
 def _backup_signature(path):
@@ -2778,6 +2981,8 @@ async def _backup_one(rec, destination, action):
         target = _media_path(rec["filepath"])
         if target.exists():
             raise RuntimeError("Local path already occupied")
+        if not _space_available(2 * ref["bytes"]):
+            raise RuntimeError("Not enough space above recording reserve for restore staging and output")
         try:
             await call_backup("restore", timeout=7500, ref=ref, token=token)
             if recordings.get(rid) is not rec or not _backup_eligible(rec):
@@ -2804,15 +3009,24 @@ async def _backup_one(rec, destination, action):
         meta = _backup_metadata(rec)
         for key in ("account_display_name", "account_username"):
             if not rec.get(key): rec[key] = meta[key]
-        rec["backup"] = result["ref"]
+        prior_copies = list(rec.get("backup_copies", []))
+        _store_receipt(rec,result["ref"],primary=True)
         rec.pop("backup_error", None)
-        if not _save_state_sync(durable=action == "evict"):
+        if not _save_state_sync(durable=True):
+            if ref is None: rec.pop("backup", None)
+            else: rec["backup"] = ref
+            rec["backup_copies"]=prior_copies
             raise RuntimeError("Could not persist backup metadata; local media retained")
+        await _sync_mirrors(rec,rec["backup"])
+        if not _save_state_sync(durable=True):
+            raise RuntimeError("Could not persist all backup receipts; local media retained")
         if action == "evict":
             # The host just verified BOTH objects. Persist receipt before unlink;
             # if interrupted, the existing file or the verified copy is retained.
-            if not (await call_backup("verify", timeout=240, ref=rec["backup"]))["verified"]:
-                raise RuntimeError("Backup verification failed; local media retained")
+            required=[rec["backup"]]+[_mirror_receipt(rec,t) for t in _mirror_targets()]
+            for copy in required:
+                if not copy or not (await call_backup("verify", timeout=240, ref=copy))["verified"]:
+                    raise RuntimeError("Backup verification failed; local media retained")
             if recordings.get(rid) is not rec or not _backup_eligible(rec) or _library_media_path(rec) != local or _backup_signature(local) != result["signature"]:
                 raise RuntimeError("Recording changed; local media retained")
             if _backup_metadata(rec) != metadata:
@@ -2823,7 +3037,16 @@ async def _backup_one(rec, destination, action):
         return
     if ref:
         if action == "sync" and not local:
-            rec["backup"] = (await call_backup("sync_metadata", timeout=300, ref=ref, metadata=_backup_metadata(rec)))["ref"]
+            updated=(await call_backup("sync_metadata", timeout=300, ref=ref, metadata=_backup_metadata(rec)))["ref"]
+            _store_receipt(rec,updated,primary=True)
+            if not _save_state_sync(durable=True):
+                raise RuntimeError("Could not persist backup metadata")
+            if destination and (destination!=updated["destination"] or updated.get("destination_identity")!=settings.get("backup_destination_identity")):
+                migrated=(await call_backup("replicate",timeout=14800,ref=updated,destination=destination,destination_identity=settings.get("backup_destination_identity")))["ref"]
+                _store_receipt(rec,migrated,primary=True)
+                if not _save_state_sync(durable=True):
+                    raise RuntimeError("Could not persist migrated backup receipt")
+            await _sync_mirrors(rec,rec["backup"])
             rec.pop("backup_error", None)
             _save_state()
             return
@@ -2836,6 +3059,11 @@ async def _backup_one(rec, destination, action):
                 raise RuntimeError("Local media or metadata differs; sync required")
         if not local and not (await call_backup("check_metadata", ref=ref, metadata=_backup_metadata(rec)))["verified"]:
             raise RuntimeError("Recording metadata differs; sync required")
+        for target in _mirror_targets():
+            copy=_mirror_receipt(rec,target)
+            if not copy or copy.get("md5")!=ref.get("md5") or copy.get("metadata_md5")!=ref.get("metadata_md5") or not (await call_backup("verify",timeout=240,ref=copy))["verified"]:
+                raise RuntimeError("Secondary backup is missing, outdated or unavailable")
+            copy["verified_at"]=time.time()
         ref["verified_at"] = time.time()
         rec.pop("backup_error", None)
         _save_state()
@@ -2846,49 +3074,248 @@ async def _backup_one(rec, destination, action):
         raise RuntimeError("No local media or backup receipt")
 
 
-async def _run_backup(action, ids, destination):
+async def _recover_one(metadata, destination):
+    payload=await call_backup("catalog_record",timeout=400,destination=destination,metadata=metadata,destination_identity=settings.get("backup_destination_identity"))
     try:
-        for rid in ids:
+        rec=recover_record(payload,RECORDINGS_DIR.resolve())
+    except (ValueError,KeyError,TypeError) as exc:
+        raise RuntimeError("Backup contains invalid or unsupported metadata") from exc
+    rid=rec["id"]
+    if rid in recordings:
+        return 0
+    recordings[rid]=rec
+    if not _save_state_sync(durable=True):
+        recordings.pop(rid,None)
+        raise RuntimeError("Could not persist recovered index")
+    return rec["bytes"]
+
+
+async def _run_backup(job):
+    try:
+        for index in range(job["done"], len(job["ids"])):
+            if job["state"] in ("pausing", "cancelling"):
+                break
+            rid = job["ids"][index]
             rec = recordings.get(rid)
-            if rec is None:
-                continue
-            _backup_busy.add(rid)
             _backup_progress["current"] = rid
+            job["current"] = rid
+            job["current_file"] = (rec or {}).get("filename") or rid
+            _journal_backup()
+            _backup_busy.add(rid)
             try:
-                await _backup_one(rec, destination, action)
+                if job["action"] == "recover":
+                    job["processed_bytes"] += await _recover_one(rid,job["destination"])
+                    job["succeeded"] += 1
+                    job["done"] = index + 1
+                    _backup_progress["done"] = job["done"]
+                    _journal_backup()
+                    continue
+                if rec is None:
+                    raise RuntimeError("Recording no longer exists")
+                if job.get("verified_only") and (rec.get("is_favorite") or not rec.get("backup") or not _library_media_path(rec)):
+                    raise RuntimeError("Protected favorite, missing receipt, or missing local file; skipped")
+                await _backup_one(rec, job["destination"], job["action"])
+                if not _save_state_sync(durable=True):
+                    raise RuntimeError("Could not persist recording state")
+                job["succeeded"] += 1
+                job["processed_bytes"] += int(rec.get("bytes") or 0)
             except Exception as exc:
-                rec["backup_error"] = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; local media retained"
-                _backup_progress["error"] = rec["backup_error"]
-                _save_state()
+                error = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; local media retained"
+                if rec is not None:
+                    rec["backup_error"] = error
+                    _save_state()
+                job["failed"][rid] = error
+                job["error"] = error
+                _backup_progress["error"] = error
             finally:
                 _backup_busy.discard(rid)
-                _backup_progress["done"] += 1
+            job["done"] = index + 1
+            _backup_progress["done"] = job["done"]
+            _journal_backup()
+        job["state"] = {"pausing":"paused", "cancelling":"cancelled"}.get(job["state"], "completed")
+    except asyncio.CancelledError:
+        job["state"] = "interrupted"
+        raise
+    except Exception:
+        job["state"] = "interrupted"
+        job["error"] = "Backup journal unavailable; review and resume"
+        logger.exception("Backup journal failed")
     finally:
-        _backup_progress.update(running=False, current=None, last_finished=time.time())
+        job["current"] = None
+        job["current_file"] = None
+        job["finished_at"] = time.time()
+        _backup_progress.update(running=False, current=None, last_finished=time.time(), error=job.get("error"))
+        try:
+            _journal_backup()
+        except Exception:
+            logger.exception("Failed to save backup job")
 
 
-def _start_backup(action, ids=None):
-    global _backup_task
+def _launch_backup(job):
+    global _backup_task, _backup_job
+    _backup_job = job
+    job.update(state="running", finished_at=None, error=None)
+    try:
+        _journal_backup()
+    except Exception as exc:
+        job["state"] = "interrupted"
+        raise HTTPException(507, "Could not persist backup job") from exc
+    _backup_progress.update(running=True, action=job["action"], done=job["done"], total=len(job["ids"]), error=None, current=None)
+    _backup_task = asyncio.create_task(_run_backup(job))
+
+
+def _start_backup(action, ids=None, *, verified_only=False):
     if _backup_task and not _backup_task.done():
         raise HTTPException(409, "Backup job already running")
     destination = settings.get("backup_destination", "")
     if not BACKUP_SOCKET.exists() or (action in ("sync", "evict") and not destination):
         raise HTTPException(409, "Choose a destination and start the host backup worker")
-    ids = list(ids) if ids is not None else [rid for rid, rec in recordings.items() if _backup_eligible(rec)]
-    _backup_progress.update(running=True, action=action, done=0, total=len(ids), error=None, current=None)
-    _backup_task = asyncio.create_task(_run_backup(action, ids, destination))
+    ids = list(dict.fromkeys(ids)) if ids is not None else [rid for rid, rec in recordings.items() if _backup_eligible(rec)]
+    if action=="check":
+        ids=[rid for rid in ids if recordings.get(rid,{}).get("backup")]
+    if not ids:
+        raise HTTPException(409, "No eligible recordings")
+    _launch_backup({"id":uuid.uuid4().hex, "action":action, "ids":ids, "destination":destination,
+                    "destination_identity":settings.get("backup_destination_identity"), "mirrors":_mirror_targets(), "verified_only":verified_only,
+                    "done":0, "succeeded":0, "failed":{}, "processed_bytes":0,
+                    "total":len(ids), "total_bytes":sum(int(recordings.get(rid,{}).get("bytes") or 0) for rid in ids),
+                    "started_at":time.time(), "state":"running"})
+
+
+@app.get("/api/backup/catalog")
+async def backup_catalog(offset: int = 0):
+    destination=settings.get("backup_destination")
+    if not destination:
+        raise HTTPException(400,"Choose a backup destination")
+    if _backup_progress["running"]:
+        raise HTTPException(409,"Wait for the current backup job")
+    try:
+        result=await call_backup("catalog",timeout=240,destination=destination,destination_identity=settings.get("backup_destination_identity"),offset=offset)
+        for entry in result["entries"]:
+            entry["indexed"]=entry["id"] in recordings
+        return result
+    except RuntimeError as exc:
+        raise HTTPException(503,str(exc)) from None
+
+
+@app.post("/api/backup/catalog/recover")
+async def backup_catalog_recover(req: BackupCatalogRequest):
+    if not settings.get("backup_destination") or not 1<=len(req.metadata)<=1000:
+        raise HTTPException(400,"Choose a destination and up to 1000 metadata files")
+    # Validate exact catalog path shape before sending to the worker.
+    for relative in req.metadata:
+        if not re.fullmatch(r"StreamRec/[A-Za-z0-9_.-]{1,180}/[A-Za-z0-9_.-]{1,180}/[A-Za-z0-9_-]{1,64}/[0-9a-f]{32}/recording-[0-9a-f]{32}\.json",relative):
+            raise HTTPException(400,"Invalid catalog metadata path")
+    _start_backup("recover",req.metadata)
+    return {"ok":True,"job":_job_public(_backup_job)}
+
+
+@app.get("/api/backup/jobs")
+async def backup_jobs():
+    return {"jobs":[_job_public(j) for j in state_store.jobs(STATE_FILE)]}
+
+
+@app.post("/api/backup/jobs/{job_id}/control")
+async def backup_job_control(job_id: str, req: BackupJobControl):
+    global _backup_job
+    job = _backup_job
+    if job and job["id"] == job_id and _backup_progress["running"]:
+        if req.action not in ("pause", "cancel"):
+            raise HTTPException(409, "Job is already running")
+        job["state"] = "pausing" if req.action == "pause" else "cancelling"
+        _journal_backup()
+        return {"job":_job_public(job)}
+    if _backup_progress["running"]:
+        raise HTTPException(409, "Another backup job is running")
+    job = next((j for j in state_store.jobs(STATE_FILE) if j["id"] == job_id), None)
+    if job is None:
+        raise HTTPException(404, "Backup job not found")
+    if req.action == "cancel" and job["state"] in ("paused", "interrupted"):
+        job["state"] = "cancelled"
+        state_store.write_job(STATE_FILE,job)
+        if _backup_job and _backup_job["id"] == job_id:
+            _backup_job = job
+        return {"job":_job_public(job)}
+    if req.action != "resume" or job["state"] not in ("paused", "interrupted"):
+        raise HTTPException(409, "Job cannot be resumed")
+    if (job["destination"] != settings.get("backup_destination") or
+            job.get("destination_identity") != settings.get("backup_destination_identity") or job.get("mirrors",[])!=_mirror_targets()):
+        raise HTTPException(409, "Restore the original destination before resuming")
+    _launch_backup(job)
+    return {"job":_job_public(job)}
+
+
+@app.post("/api/backup/bulk")
+async def backup_bulk(req: BackupBulkRequest):
+    if req.action not in ("sync", "check", "evict", "restore") or not 1 <= len(req.ids) <= 1000:
+        raise HTTPException(400, "Select 1-1000 recordings and a valid operation")
+    ids = list(dict.fromkeys(req.ids))
+    if req.action == "evict" and not req.confirm_remove:
+        raise HTTPException(400, "Explicit local removal confirmation required")
+    for rid in ids:
+        rec = recordings.get(rid)
+        if not rec or not _backup_eligible(rec):
+            raise HTTPException(409, "Selection includes an unavailable or active recording")
+        if req.action == "evict" and (rec.get("is_favorite") or not _library_media_path(rec) or _backup_record_status(rec) != "verified"):
+            raise HTTPException(409, "Bulk removal requires verified local media; favorites are protected")
+        if req.action == "check" and not rec.get("backup"):
+            raise HTTPException(409, "Verification requires an existing backup receipt")
+        if req.action == "restore" and (_library_media_path(rec) or not rec.get("backup")):
+            raise HTTPException(409, "Restore selection must contain backup-only recordings")
+    _start_backup(req.action, ids, verified_only=req.action == "evict")
+    return {"ok":True, "job":_job_public(_backup_job)}
+
+
+def _cleanup_candidates():
+    if not _reserve_bytes():
+        return []
+    try:
+        shortage=max(0,2*_reserve_bytes()-shutil.disk_usage(RECORDINGS_DIR).free)
+    except OSError:
+        return []
+    cutoff=time.time()-max(0,int(settings.get("backup_keep_local_days",7)))*86400
+    chosen=[]
+    for rec in sorted(recordings.values(),key=lambda r:r.get("created_at",0)):
+        if shortage<=0: break
+        if rec.get("is_favorite") or rec.get("created_at",0)>cutoff or not _backup_eligible(rec) or _backup_record_status(rec)!="verified":
+            continue
+        local=_library_media_path(rec)
+        if not local: continue
+        size=local.stat().st_size
+        chosen.append({"id":rec["id"],"filename":rec.get("filename"),"bytes":size})
+        shortage-=size
+    return chosen
+
+
+@app.get("/api/backup/cleanup-plan")
+async def backup_cleanup_plan():
+    rows=_cleanup_candidates()
+    return {"recordings":rows,"bytes":sum(r["bytes"] for r in rows),"automatic_allowed":settings.get("backup_destination_kind")=="direct_cloud","enabled":bool(settings.get("backup_auto_cleanup"))}
 
 
 async def _backup_monitor():
     while True:
         await asyncio.sleep(30)
-        if not settings.get("backup_auto") or not settings.get("backup_destination") or not BACKUP_SOCKET.exists() or (_backup_task and not _backup_task.done()):
+        if (_backup_job and _backup_job.get("state") in ("paused", "interrupted")) or not settings.get("backup_auto") or not settings.get("backup_destination") or not BACKUP_SOCKET.exists() or (_backup_task and not _backup_task.done()):
             continue
         if time.time() - (_backup_progress.get("last_finished") or 0) < max(5, int(settings.get("backup_interval_minutes", 30))) * 60:
             continue
         try:
-            _start_backup("sync")
-        except HTTPException:
+            if settings.get("backup_auto_cleanup") and settings.get("backup_destination_kind")=="direct_cloud" and not _space_available():
+                destination=settings["backup_destination"]
+                identity=settings.get("backup_destination_identity")
+                validated=await call_backup("validate",timeout=20,destination=destination)
+                if (validated.get("kind")=="direct_cloud" and validated.get("identity")==identity
+                        and settings.get("backup_destination")==destination and settings.get("backup_destination_identity")==identity
+                        and settings.get("backup_auto") and settings.get("backup_auto_cleanup") and not _space_available()):
+                    candidates=_cleanup_candidates()
+                    if candidates:
+                        _start_backup("evict",[r["id"] for r in candidates],verified_only=True)
+                        continue
+            pending=[rid for rid,rec in recordings.items() if _backup_eligible(rec) and _backup_record_status(rec) not in ("verified","backup_only")]
+            if pending:
+                _start_backup("sync",pending)
+        except (HTTPException,RuntimeError,OSError):
             pass
 
 
@@ -2902,7 +3329,7 @@ async def backup_status():
         rows.append({"id": rec.get("id"), "filename": rec.get("filename"), "platform": meta.get("platform"),
                      "account": meta.get("account_display_name"), "username": meta.get("account_username"),
                      "bytes": rec.get("bytes", 0), "status": _backup_record_status(rec), "local_available": bool(_library_media_path(rec)),
-                     "backup": rec.get("backup"), "error": rec.get("backup_error")})
+                     "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite"))})
     counts = {s: sum(r["status"] == s for r in rows) for s in ("pending", "verified", "backup_only", "unverified", "working", "different_destination", "outdated")}
     worker_available = BACKUP_SOCKET.exists()
     if worker_available and not _backup_progress["running"]:
@@ -2911,6 +3338,10 @@ async def backup_status():
         except RuntimeError:
             worker_available = False
     return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
+            "job": _job_public(_backup_job),
+            "mirrors": _mirror_targets(), "destination_kind": settings.get("backup_destination_kind") or ("mounted_folder" if settings.get("backup_destination","").startswith("/") else "unknown_remote"),
+            "auto_cleanup":bool(settings.get("backup_auto_cleanup")),"keep_local_days":settings.get("backup_keep_local_days",7),
+            "reserve_bytes":_reserve_bytes(),
             "interval_minutes": settings.get("backup_interval_minutes", 30), "worker_available": worker_available,
             "progress": dict(_backup_progress), "counts": counts, "recordings": rows, "excluded": len(recordings)-len(rows)}
 
@@ -2925,8 +3356,6 @@ async def backup_destinations():
 
 @app.get("/api/backup/folders")
 async def backup_folders(path: str | None = None, show_hidden: bool = False):
-    if _backup_progress["running"]:
-        raise HTTPException(409, "Wait for the running backup to finish")
     try:
         return await call_backup("browse", timeout=15, path=path, show_hidden=show_hidden)
     except RuntimeError as exc:
@@ -2941,16 +3370,45 @@ async def backup_settings(req: BackupSettingsRequest):
         raise HTTPException(400, "Interval must be 5–1440 minutes")
     target = ""
     identity = None
+    validated = {}
     if req.destination.strip():
         try:
             validated = await call_backup("validate", timeout=20, destination=req.destination.strip())
             target, identity = validated["destination"], validated.get("identity")
         except RuntimeError as exc:
             raise HTTPException(400, str(exc)) from None
+    if _backup_task and not _backup_task.done():
+        raise HTTPException(409, "Wait for the running backup to finish")
     if req.auto_sync and not target:
         raise HTTPException(400, "Choose a destination first")
-    previous = {k: settings.get(k) for k in ("backup_destination", "backup_destination_identity", "backup_auto", "backup_interval_minutes")}
-    settings.update(backup_destination=target, backup_destination_identity=identity, backup_auto=req.auto_sync, backup_interval_minutes=req.interval_minutes)
+    mirrors=_mirror_targets()
+    if req.mirrors is not None:
+        if len(req.mirrors)>4:
+            raise HTTPException(400,"At most four secondary destinations")
+        mirrors=[]
+        for value in dict.fromkeys(req.mirrors):
+            try:
+                other=await call_backup("validate",timeout=20,destination=value)
+            except RuntimeError as exc:
+                raise HTTPException(400,str(exc)) from None
+            if other["destination"]!=target:
+                mirrors.append({"destination":other["destination"],"identity":other.get("identity"),"kind":other.get("kind")})
+    if _backup_task and not _backup_task.done():
+        raise HTTPException(409,"Wait for the running backup to finish")
+    if not target and mirrors:
+        raise HTTPException(400,"Choose a primary destination before adding mirrors")
+    auto_cleanup=settings.get("backup_auto_cleanup",False) if req.auto_cleanup is None else req.auto_cleanup
+    keep_days=settings.get("backup_keep_local_days",7) if req.keep_local_days is None else req.keep_local_days
+    if not 0<=keep_days<=3650:
+        raise HTTPException(400,"Keep local days must be 0-3650")
+    kind=validated.get("kind") if target else None
+    if auto_cleanup and (not req.auto_sync or kind!="direct_cloud" or not _reserve_bytes()):
+        raise HTTPException(400,"Automatic cleanup requires automatic sync, a direct cloud destination and a positive disk reserve; mounted folders are not sufficient")
+    if auto_cleanup and (not settings.get("backup_auto_cleanup") or target!=settings.get("backup_destination") or identity!=settings.get("backup_destination_identity") or mirrors!=_mirror_targets() or keep_days!=settings.get("backup_keep_local_days",7)) and not req.confirm_cleanup:
+        raise HTTPException(400,"Explicit automatic cleanup confirmation required")
+    previous = {k: settings.get(k) for k in ("backup_destination", "backup_destination_identity", "backup_auto", "backup_interval_minutes","backup_mirrors","backup_destination_kind","backup_auto_cleanup","backup_keep_local_days")}
+    settings.update(backup_destination=target, backup_destination_identity=identity, backup_auto=req.auto_sync, backup_interval_minutes=req.interval_minutes,
+                    backup_mirrors=mirrors,backup_destination_kind=kind,backup_auto_cleanup=auto_cleanup,backup_keep_local_days=keep_days)
     if not _save_state_sync():
         settings.update(previous)
         raise HTTPException(500, "Could not save backup settings")
@@ -3016,13 +3474,14 @@ async def recording_viewers(rec_id: str):
             playable = path.is_file() and path.stat().st_size > 0
         except (ValueError, OSError, TypeError):
             pass
+    backup_playback = not finalizing and _mounted_backup_available(rec)
     return {"samples": samples, "summary": viewer_summary(samples), "interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
             "timing": "approximate", "status": "finalizing" if finalizing else rec.get("status"),
             "elapsed_seconds": elapsed, "media_duration_seconds": duration,
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
-            "filename": rec.get("filename"), "playable": playable,
+            "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,
             "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec))}
 
 
@@ -3057,20 +3516,8 @@ async def delete_recording(rec_id: str):
         raise HTTPException(404, "Not found")
     if rec_id in _backup_busy or rec.get("backup") or settings.get("backup_destination"):
         raise HTTPException(409, "Use verified local removal in Backup; the recording index is protected")
-    # Stop active recording process before deleting
-    if rec.get("status") in ("recording", "starting"):
-        _stop_rec(rec, force=True)
-        # Wait for run_recording's finally block to release the file handles
-        for _ in range(20):
-            await asyncio.sleep(0.25)
-            if rec.get("status") not in ("recording", "starting"):
-                break
-        if rec.get("status") in ("recording", "starting"):
-            rec["status"] = "completed"
-            rec["ended_at"] = time.time()
-            if (ch_id := rec.get("channel_id")) and ch_id in channels \
-                    and channels[ch_id].get("recording_id") == rec_id:
-                channels[ch_id]["recording_id"] = None
+    if rec.get("status") in ("starting", "recording") or _recording_finalizing(rec_id, rec):
+        raise HTTPException(409, "Stop recording and wait for finalization before deleting")
     if fp := rec.get("filepath"):
         try:
             (_media_path(fp) if HARDENED else Path(fp)).unlink(missing_ok=True)
@@ -3086,7 +3533,7 @@ async def archive_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
-    if rec_id in _backup_busy or rec.get("backup"):
+    if rec_id in _backup_busy or rec.get("backup") or _recording_finalizing(rec_id, rec):
         raise HTTPException(409, "Backup-managed recordings cannot be moved; use Backup instead")
     if rec.get("status") not in ("completed", "error"):
         raise HTTPException(400, "Only completed recordings can be archived")
@@ -3118,7 +3565,7 @@ async def restore_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
-    if rec_id in _backup_busy or rec.get("backup"):
+    if rec_id in _backup_busy or rec.get("backup") or _recording_finalizing(rec_id, rec):
         raise HTTPException(409, "Backup-managed recordings cannot be moved; use Backup instead")
     if rec.get("status") != "archived":
         raise HTTPException(400, "Only archived recordings can be restored")
@@ -3167,6 +3614,8 @@ async def preview_recording(rec_id: str, request: Request):
         except (ValueError, OSError, TypeError):
             raise HTTPException(404, "File not found")
     if not fp or not Path(fp).exists():
+        if _mounted_backup_available(rec):
+            return await _backup_preview(rec, request)
         raise HTTPException(404, "File not found")
     file_path = Path(fp)
     file_size = file_path.stat().st_size
@@ -3253,7 +3702,9 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
             raise HTTPException(404, "File not found")
     if not fp or not Path(fp).exists():
         raise HTTPException(404, "Source file not found")
-    if req.start_time < 0 or req.end_time <= req.start_time:
+    if rec.get("status") not in FINISHED or _recording_finalizing(rec_id, rec) or rec_id in _backup_busy:
+        raise HTTPException(409, "Recording is busy")
+    if not math.isfinite(req.start_time) or not math.isfinite(req.end_time) or req.start_time < 0 or req.end_time <= req.start_time:
         raise HTTPException(400, "Invalid start or end time")
 
     src_path = Path(fp)
@@ -3262,6 +3713,11 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
     safe_clip = re.sub(r'[^\w\-]', '_', clip_name)
     dst_path  = src_path.parent / f"{safe_clip}_{clip_id}{src_path.suffix}"
 
+    measured = media_duration(rec.get("duration_seconds"))
+    if measured is not None and req.end_time > measured + 0.1:
+        raise HTTPException(400, "Clip exceeds recording duration")
+    if not _space_available(Path(fp).stat().st_size):
+        raise HTTPException(507, "Insufficient space for clip")
     duration = req.end_time - req.start_time
     ffmpeg_threads = get_ffmpeg_threads()
 
@@ -3275,7 +3731,7 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(proc.wait(), timeout=120)
+            await _wait_media_process(proc, 120)
 
         if proc.returncode != 0 or not dst_path.exists() or dst_path.stat().st_size == 0:
             if dst_path.exists():
@@ -3314,6 +3770,9 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
         _save_state()
         return {"ok": True, "clip_id": clip_rec_id, "filename": dst_path.name, "bytes": dst_path.stat().st_size}
 
+    except asyncio.CancelledError:
+        dst_path.unlink(missing_ok=True)
+        raise
     except asyncio.TimeoutError:
         if dst_path.exists():
             dst_path.unlink(missing_ok=True)
@@ -3336,6 +3795,8 @@ async def get_settings():
 @app.patch("/api/settings")
 async def update_settings(req: UpdateSettingsRequest):
     _validate_hardened_options(req.model_dump(exclude_none=True))
+    if req.minimum_free_gib is not None and not 0 <= req.minimum_free_gib <= 1024:
+        raise HTTPException(400, "Free space reserve must be 0–1024 GiB")
     for field, val in req.model_dump(exclude_none=True).items():
         settings[field] = val
     _save_state()
@@ -3625,7 +4086,7 @@ async def disk_usage():
     global _disk_cache, _disk_cache_ts
     now = time.time()
     if _disk_cache and now - _disk_cache_ts < get_disk_cache_ttl():
-        return _disk_cache
+        return {**_disk_cache, "reserve_bytes": _reserve_bytes(), "reserve_reached": _disk_cache["free"] < _reserve_bytes()}
     try:
         usage     = shutil.disk_usage(str(RECORDINGS_DIR))
         rec_bytes = sum(
@@ -3635,6 +4096,7 @@ async def disk_usage():
         _disk_cache = {
             "total": usage.total, "used": usage.used,
             "free":  usage.free,  "recordings_bytes": rec_bytes,
+            "reserve_bytes": _reserve_bytes(), "reserve_reached": usage.free < _reserve_bytes(),
         }
         _disk_cache_ts = now
         return _disk_cache

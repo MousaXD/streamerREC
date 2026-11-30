@@ -185,6 +185,18 @@ FastAPI auto-docs at `/docs`. Quick reference:
 | `GET/POST` | `/api/account` | Local auth |
 | `GET` | `/api/health` `/api/disk` | Status |
 
+## Reliability and backup upgrade
+
+- Docker deployments reserve 5 GiB of free space by default. Adjust **Minimum free space** in General settings; zero disables the reserve. New recordings are blocked below the reserve and existing captures are stopped gracefully. Media conversion, clipping and restore also check available space.
+- The first upgraded startup imports the existing JSON index into `recordings/state.sqlite3` without changing media files. SQLite transactions are authoritative; `state.json` remains an atomic compatibility export. Preserve both files and back up the recording directory before upgrades. A corrupt index fails closed rather than silently starting an empty library. For a downgrade, stop the application first and retain the SQLite database as well as the JSON export. If the older version later changes the JSON, archive the stale SQLite database before deliberately importing that newer JSON on re-upgrade. Never remove either index while the application is running.
+- In Settings → Backup, choose a primary destination, optionally add up to four secondary destinations, and save. Saving does not transfer files unless automatic sync is enabled. Manual sync copies media and metadata, verifies both hashes and persists independent receipts. Existing destinations are retained as historical receipts when migrated. Bulk local removal requires explicit confirmation, verified receipts and fresh checks of all configured copies; favorites are excluded from bulk cleanup.
+- Backup jobs retain progress and history across application restarts. Pause/cancel takes effect after the current file; interrupted jobs require explicit resume. Progress bytes are processed media bytes, not network-transfer speed. Manual cancel does not disable scheduled sync.
+- Automatic local cleanup is disabled by default. It requires explicit confirmation, automatic sync, a positive disk reserve and a validated direct cloud backend. It only considers old, non-favorite verified recordings. Mounted folders (including Cryptomator) cannot prove cloud-provider durability, so they are ineligible for automatic cleanup.
+- The backup catalog can recover missing index entries from verified sidecar metadata and media. Existing recording IDs are never overwritten. Mounted backups support checksum-verified playback without restoring the full file; direct remote playback still requires restoring locally.
+- The recording library includes an All recordings view, creator/title search and a local-date filter. The TikTok viewer collector now falls back to the user-room endpoint used by Streamlink, accepting only matching creator and room identities and explicit concurrent viewer counts. Like-rate data requires a genuine room-level like counter; unavailable likes are not estimated.
+
+Restart the host backup worker when upgrading its code, and recreate the recorder container only after any active capture and backup job finishes. Test with disposable media before enabling removal policies. Cloud catalog recovery and playback depend on the selected storage backend.
+
 ## Raspberry Pi / low-power mode
 
 Set `STREAMREC_PI_MODE=1` (or toggle in Settings): concurrent subprocess cap drops 6 → 3, polling intervals double, ffmpeg runs single-threaded, and download buffers shrink to 32 KB.

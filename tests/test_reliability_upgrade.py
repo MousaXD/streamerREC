@@ -1,0 +1,116 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+import main
+import state_store
+
+class TransactionalStoreTests(unittest.TestCase):
+    def test_migrate_reload_and_journal(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json'
+            snapshot={'channels':{'a':{'id':'a'}},'settings':{'backup_auto':False},'recordings':{'r':{'id':'r','backup':{'md5':'fixture'},'viewer_samples':[{'seconds':1,'viewers':8}]}}}
+            path.write_text(json.dumps(snapshot))
+            self.assertEqual(state_store.load(path),snapshot)
+            self.assertTrue(path.with_suffix('.sqlite3').is_file())
+            job={'id':'job','state':'paused','ids':['r'],'done':0}
+            state_store.write_job(path,job)
+            path.write_text('invalid JSON')
+            self.assertEqual(state_store.load(path),snapshot)
+            snapshot['recordings']['r']['status']='completed'
+            state_store.save(path,snapshot)
+            self.assertEqual(state_store.load(path),snapshot)
+            self.assertEqual(state_store.jobs(path),[job])
+
+    def test_bad_legacy_not_migrated(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json';path.write_text('invalid JSON')
+            with self.assertRaises(ValueError):state_store.load(path)
+            self.assertFalse(path.with_suffix('.sqlite3').exists())
+            self.assertEqual(path.read_text(),'invalid JSON')
+
+class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timed_out_media_child_is_reaped(self):
+        proc=await asyncio.create_subprocess_exec(__import__('sys').executable,'-c','import time;time.sleep(30)')
+        with self.assertRaises(asyncio.TimeoutError):await main._wait_media_process(proc,0.05)
+        self.assertIsNotNone(proc.returncode)
+
+    async def test_reserve_blocks_recording_and_manual_action(self):
+        ch={'id':'c','recording_id':None}
+        with patch.object(main,'channels',{'c':ch}),patch.object(main,'recordings',{}),patch.object(main,'_space_available',return_value=False):
+            self.assertIsNone(await main._start_recording_for_channel('c'))
+            self.assertIsNone(ch['recording_id'])
+            with self.assertRaises(main.HTTPException) as err:await main.record_channel('c')
+            self.assertEqual(err.exception.status_code,507)
+
+    async def test_finalizing_media_not_eligible(self):
+        rec={'id':'r','status':'completed','filepath':'fixture'}
+        with patch.object(main,'_finalizing_ids',{'r'}),patch.object(main,'channels',{}),patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}),patch.object(main,'_library_media_path',return_value=Path('fixture')):
+            self.assertFalse(main._backup_eligible(rec))
+            with self.assertRaises(main.HTTPException) as e:await main.delete_recording('r')
+            self.assertEqual(e.exception.status_code,409)
+
+    async def test_persistent_pause_resume_and_bulk_confirmation(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json';socket=Path(d)/'worker.sock';socket.touch()
+            recs={k:{'id':k,'status':'completed','bytes':100,'filename':k+'.mp4'} for k in ('r1','r2')}
+            progress={'running':False}
+            async def copy(rec,dest,action):
+                if rec['id']=='r1':main._backup_job['state']='pausing'
+            with patch.object(main,'STATE_FILE',path),patch.object(main,'BACKUP_SOCKET',socket),patch.object(main,'recordings',recs),patch.object(main,'settings',{'backup_destination':'gdrive:fixture'}),patch.object(main,'_backup_progress',progress),patch.object(main,'_backup_job',None),patch.object(main,'_backup_task',None),patch.object(main,'_backup_busy',set()),patch.object(main,'_backup_one',AsyncMock(side_effect=copy)) as transfer,patch.object(main,'_save_state_sync',return_value=True):
+                main._start_backup('sync',['r1','r2']);await main._backup_task
+                job=state_store.jobs(path)[0];self.assertEqual((job['state'],job['done'],job['succeeded']),('paused',1,1))
+                await main.backup_job_control(job['id'],main.BackupJobControl(action='resume'));await main._backup_task
+                self.assertEqual([call.args[0]['id'] for call in transfer.await_args_list],['r1','r2'])
+                job=state_store.jobs(path)[0];self.assertEqual((job['state'],job['done'],job['succeeded']),('completed',2,2))
+                with self.assertRaises(main.HTTPException):await main.backup_bulk(main.BackupBulkRequest(ids=['r1'],action='evict'))
+
+    async def test_interrupted_job_requires_explicit_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json'
+            job={'id':'job','state':'running','ids':['r'],'done':0,'action':'evict','destination':'gdrive:fixture'}
+            state_store.write_job(path,job)
+            with patch.object(main,'STATE_FILE',path),patch.object(main,'_backup_job',None),patch.object(main,'_backup_progress',{}):
+                main._recover_backup_jobs()
+                self.assertEqual(main._backup_job['state'],'interrupted')
+                self.assertFalse(main._backup_progress['running'])
+
+    async def test_mounted_backup_http_range(self):
+        import base64
+        from types import SimpleNamespace
+        rec={'id':'r','status':'completed','filename':'test.mp4','backup':{'destination':'/mnt/fixture','bytes':100}}
+        raw=b'0123456789'*10
+        async def read(op,**kw):
+            self.assertEqual(op,'read_range')
+            return {'data':base64.b64encode(raw[kw['offset']:kw['offset']+kw['count']]).decode()}
+        with patch.object(main,'call_backup',side_effect=read):
+            response=await main._backup_preview(rec,SimpleNamespace(headers={'range':'bytes=10-19'}))
+            self.assertEqual(response.status_code,206)
+            self.assertEqual(response.headers['content-range'],'bytes 10-19/100')
+            self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),raw[10:20])
+            with self.assertRaises(main.HTTPException):await main._backup_preview(rec,SimpleNamespace(headers={'range':'bytes=100-110'}))
+
+    async def test_recovered_metadata_preserves_identity_and_rejects_unsafe_paths(self):
+        from recovery import recover_record
+        with tempfile.TemporaryDirectory() as d:
+            raw={'id':'r1','status':'completed','filename':'test.mp4','created_at':123,'bytes':100,'platform':'TikTok','account_username':'creator','url':'https://www.tiktok.com/@creator/live','viewer_samples':[{'seconds':1,'viewers':9}],'like_samples':[{'seconds':1,'total':25,'room_id':'123'}]}
+            ref={'destination':'/mnt/fixture','media':'StreamRec/TikTok/creator/r1/hash/test.mp4','bytes':100,'verified_at':1000}
+            rec=recover_record({'recording':raw,'ref':ref},Path(d))
+            self.assertEqual(rec['account_username'],'creator');self.assertEqual(rec['viewer_samples'],raw['viewer_samples']);self.assertEqual(rec['like_samples'],raw['like_samples']);self.assertFalse(Path(rec['filepath']).exists())
+            with self.assertRaises(ValueError):recover_record({'recording':{**raw,'filename':'../test.mp4'},'ref':ref},Path(d))
+
+    async def test_mirrors_preserved_and_failed_mirror_prevents_removal(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'test.mp4';path.write_bytes(b'fixture')
+            rec={'id':'r','status':'completed','filepath':str(path),'filename':'test.mp4','account_display_name':'creator','account_username':'creator','bytes':7}
+            receipt={'destination':'gdrive:primary','destination_identity':None,'bytes':7,'md5':'fixture','metadata_md5':'fixture','signature':main._backup_signature(path)}
+            settings={'backup_destination':'gdrive:primary','backup_mirrors':[{'destination':'gdrive:secondary','identity':None}]}
+            old={'destination':'gdrive:old','bytes':7}
+            rec['backup']=old
+            with patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{}),patch.object(main,'settings',settings),patch.object(main,'RECORDINGS_DIR',Path(d)),patch.object(main,'_save_state_sync',return_value=True),patch.object(main,'HARDENED',False),patch.object(main,'call_backup',AsyncMock(side_effect=[{'ref':receipt,'signature':main._backup_signature(path)},RuntimeError('Secondary unavailable')])):
+                with self.assertRaises(RuntimeError):await main._backup_one(rec,'gdrive:primary','evict')
+                self.assertTrue(path.exists());self.assertEqual(rec['backup']['destination'],'gdrive:primary')
+                self.assertIn(old,rec['backup_copies'])

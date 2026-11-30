@@ -1,6 +1,7 @@
 """Host-only rclone bridge. No credentials or general command access in Docker."""
 from __future__ import annotations
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import shutil
 import tempfile
 import time
+import threading
 
 from recording_library import MEDIA_SUFFIXES
 
@@ -40,6 +42,8 @@ def component(value):
 class BackupWorker:
     def __init__(self, root, control, executable='rclone'):
         self.root = Path(root).resolve(); self.control = Path(control).resolve(); self.executable = executable
+        self.playback_cache = {}
+        self.playback_lock = threading.Lock()
 
     def run(self, *args, timeout=120):
         result = subprocess.run([self.executable, '--retries', '1', '--low-level-retries', '2', '--contimeout', '10s', '--timeout', '60s', *args],
@@ -182,6 +186,119 @@ class BackupWorker:
             if not self.stat_matches(target,path,md5,size): return False
         return True
 
+    def replicate(self, ref, destination, identity=None):
+        """Copy an existing verified backup to another configured destination."""
+        source=self.checked_destination(ref['destination'],ref.get('destination_identity'))
+        target=self.checked_destination(destination,identity)
+        if not self.verify(ref): raise RuntimeError('Source backup failed verification')
+        target_identity=self.identity(target)
+        for path, md5, size in ((ref['media'],ref['md5'],ref['bytes']),(ref['metadata'],ref['metadata_md5'],ref['metadata_bytes'])):
+            if not self.stat_matches(target,path,md5,size):
+                self.run('copyto','--immutable','--checksum','--',self.target_file(source,path),self.target_file(target,path),timeout=7200)
+            if not self.stat_matches(target,path,md5,size):
+                raise RuntimeError('Secondary copy verification failed')
+        if self.identity(target)!=target_identity: raise RuntimeError('Destination filesystem changed')
+        return {'ref':{**ref,'destination':target,'destination_identity':target_identity,'verified_at':time.time()}}
+
+    @staticmethod
+    def catalog_parts(relative):
+        if not isinstance(relative,str): raise ValueError('Invalid metadata path')
+        parts=relative.split('/')
+        if (len(parts)!=6 or parts[0]!='StreamRec' or not SAFE_ID.fullmatch(parts[3])
+            or not DIGEST.fullmatch(parts[4]) or not re.fullmatch(r'recording-[0-9a-f]{32}\.json',parts[5])
+            or any(not SAFE_PART.fullmatch(x) or x in ('.','..') for x in parts)):
+            raise ValueError('Invalid metadata path')
+        return parts
+
+    def catalog(self, destination, identity=None, offset=0):
+        if type(offset) is not int or not 0<=offset<=100000: raise ValueError('Invalid catalog offset')
+        target=self.checked_destination(destination,identity)
+        latest={}
+        if target.startswith('/'):
+            root=Path(target)/'StreamRec'
+            if root.is_symlink(): raise ValueError('Unsafe backup folder')
+            rows=((str(p.relative_to(Path(target))),p.stat().st_mtime,p.stat().st_size)
+                  for p in root.glob('*/*/*/*/recording-*.json')
+                  if not p.is_symlink() and p.resolve()==p and p.is_file())
+        else:
+            root=target+('' if target.endswith(':') else '/')+'StreamRec'
+            data=json.loads(self.run('lsjson','--recursive','--files-only','--include','recording-*.json','--',root,timeout=180))
+            rows=(('StreamRec/'+row['Path'],row.get('ModTime',''),row.get('Size',0)) for row in data)
+        for relative,modified,size in rows:
+            try: parts=self.catalog_parts(relative)
+            except ValueError: continue
+            if type(size) is not int or not 0<size<=MAX_REQUEST: continue
+            entry={'id':parts[3],'platform':parts[1],'account':parts[2],'metadata':relative,'modified':modified}
+            old=latest.get(parts[3])
+            if old is None or (modified,relative)>(old['modified'],old['metadata']):
+                latest[parts[3]]=entry
+            if len(latest)>100000: raise RuntimeError('Catalog too large; split destination into smaller folders')
+        ordered=sorted(latest.values(),key=lambda x:x['id'])
+        return {'entries':ordered[offset:offset+200],'total':len(ordered),'next_offset':offset+200 if offset+200<len(ordered) else None}
+
+    def catalog_record(self, destination, relative, identity=None):
+        parts=self.catalog_parts(relative)
+        target=self.checked_destination(destination,identity)
+        obj=self.target_file(target,relative)
+        if target.startswith('/'):
+            path=Path(obj)
+            if path.stat().st_size>MAX_REQUEST: raise ValueError('Metadata is too large')
+            payload=path.read_bytes()
+        else:
+            # Limit the provider response to the largest supported metadata document.
+            proc=subprocess.run([self.executable,'--retries','1','--low-level-retries','1','--contimeout','10s','--timeout','60s','cat','--count',str(MAX_REQUEST+1),'--',obj],capture_output=True,timeout=120)
+            if proc.returncode: raise RuntimeError('Metadata could not be read')
+            payload=proc.stdout
+        md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
+        if len(payload)>MAX_REQUEST or parts[5]!='recording-'+md5+'.json':
+            raise ValueError('Metadata checksum mismatch')
+        data=json.loads(payload)
+        if not isinstance(data,dict) or data.get('schema')!=1 or not isinstance(data.get('recording'),dict):
+            raise ValueError('Unsupported metadata schema')
+        media=data.get('media')
+        if (data.get('md5')!=parts[4] or not isinstance(media,str) or media.rsplit('/',1)[0]!=relative.rsplit('/',1)[0]
+            or data['recording'].get('id')!=parts[3] or Path(media).suffix.lower() not in MEDIA_SUFFIXES
+            or type(data.get('bytes')) is not int or data['bytes']<=0):
+            raise ValueError('Invalid recording metadata')
+        ref={'destination':target,'destination_identity':self.identity(target),'media':media,'md5':data['md5'],'bytes':data['bytes'],
+             'metadata':relative,'metadata_md5':md5,'metadata_bytes':len(payload),'verified_at':time.time()}
+        if not self.verify(ref): raise RuntimeError('Recovered media or metadata failed checksum verification')
+        return {'recording':data['recording'],'ref':ref}
+
+    def local_read(self, ref, offset, count):
+        """Bounded read of a checksum-verified immutable backup on a host mount."""
+        if type(offset) is not int or type(count) is not int or offset < 0 or not 1 <= count <= 512 * 1024:
+            raise ValueError('Invalid playback range')
+        target = self.checked_destination(ref['destination'], ref.get('destination_identity'))
+        if not target.startswith('/'):
+            raise ValueError('Direct playback requires a mounted folder')
+        if not DIGEST.fullmatch(str(ref.get('md5',''))) or not DIGEST.fullmatch(str(ref.get('metadata_md5',''))):
+            raise ValueError('Invalid backup checksum')
+        media = Path(self.target_file(target,ref['media']))
+        meta = Path(self.target_file(target,ref['metadata']))
+        if media.parent != meta.parent or media.parent.name != ref['md5'] or meta.name != 'recording-'+ref['metadata_md5']+'.json':
+            raise ValueError('Invalid content-addressed backup paths')
+        if media.suffix.lower() not in MEDIA_SUFFIXES or type(ref.get('bytes')) is not int or ref['bytes'] <= 0 or offset >= ref['bytes']:
+            raise ValueError('Invalid media receipt')
+        key=(str(media),str(meta),ref['md5'],ref['metadata_md5'])
+        def snapshot():
+            return tuple((x.stat().st_dev,x.stat().st_ino,x.stat().st_size,x.stat().st_mtime_ns,x.stat().st_ctime_ns) for x in (media,meta))
+        with self.playback_lock:
+            before=snapshot()
+            if before[0][2]!=ref['bytes'] or before[1][2]!=ref['metadata_bytes']:
+                raise RuntimeError('Backup size mismatch')
+            cached=self.playback_cache.get(key)
+            if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
+                if digest(media)!=ref['md5'] or digest(meta)!=ref['metadata_md5'] or snapshot()!=before:
+                    raise RuntimeError('Backup checksum mismatch')
+                if len(self.playback_cache)>=64:self.playback_cache.clear()
+                self.playback_cache[key]=(before,time.monotonic())
+        with media.open('rb') as f:
+            f.seek(offset);data=f.read(min(count,ref['bytes']-offset))
+        if snapshot()!=before or len(data)!=min(count,ref['bytes']-offset):
+            raise RuntimeError('Backup changed during playback')
+        return {'data':base64.b64encode(data).decode('ascii')}
+
     def execute(self, req):
         stage=self.control/'staging'
         if stage.is_dir():
@@ -192,9 +309,24 @@ class BackupWorker:
         if op=='destinations': return {'remotes':self.remotes()}
         if op=='browse': return self.browse(req.get('path'), show_hidden=req.get('show_hidden') is True)
         if op=='ping': return {}
+        if op=='read_range': return self.local_read(req['ref'],req['offset'],req['count'])
         if op=='validate':
-            target=self.destination(req['destination']); return {'destination':target,'identity':self.identity(target)}
+            target=self.destination(req['destination'])
+            if target.startswith('/'):
+                if not os.access(target,os.W_OK|os.X_OK): raise ValueError('Destination is not writable')
+                kind='mounted_folder'
+            else:
+                # A configured rclone alias/local/union/crypt backend is not
+                # independent proof of direct upstream provider durability.
+                name=target.split(':',1)[0]+':'
+                rows=self.run('listremotes','--long',timeout=15).splitlines()
+                backend=next((row[len(name):].strip().split()[0] for row in rows if row.startswith(name+' ') and row[len(name):].strip()),'')
+                kind='direct_cloud' if backend in ('drive','onedrive','dropbox','s3','b2','azureblob','google cloud storage','googlecloudstorage') else 'unknown_remote'
+            return {'destination':target,'identity':self.identity(target),'kind':kind}
         if op=='verify': return {'verified':self.verify(req['ref']),'checked_at':time.time()}
+        if op=='replicate': return self.replicate(req['ref'],req['destination'],req.get('destination_identity'))
+        if op=='catalog': return self.catalog(req['destination'],req.get('destination_identity'),req.get('offset',0))
+        if op=='catalog_record': return self.catalog_record(req['destination'],req['metadata'],req.get('destination_identity'))
         if op in ('check_metadata','sync_metadata'):
             ref=req['ref']; target=self.checked_destination(ref['destination'],ref.get('destination_identity')); payload=self.metadata_payload(ref,req['metadata']); md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
             if op=='check_metadata': return {'verified':md5==ref['metadata_md5']}
@@ -250,13 +382,52 @@ class BackupWorker:
         raise ValueError('Unsupported backup operation')
 
 
+class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    # Bound concurrent host requests. Read-only browsing/ping do not wait for
+    # a long rclone transfer; writes and staging cleanup stay serialized.
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(8)
+        self.transfer_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try: request.sendall(b'{"ok":false,"error":"Backup worker busy"}\n')
+            finally: self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try: super().process_request_thread(request, client_address)
+        finally: self.slots.release()
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(30)
         try:
             data=self.rfile.readline(MAX_REQUEST+1)
             if len(data)>MAX_REQUEST: raise ValueError('Backup request too large')
-            result=self.server.worker.execute(json.loads(data))
+            req=json.loads(data)
+            if not isinstance(req,dict): raise ValueError('Invalid backup request')
+            if req.get('op')=='ping':
+                result={'busy':self.server.transfer_lock.locked()}
+            elif req.get('op')=='browse':
+                result=self.server.worker.browse(req.get('path'),show_hidden=req.get('show_hidden') is True)
+            elif req.get('op')=='destinations':
+                result={'remotes':self.server.worker.remotes()}
+            elif req.get('op')=='read_range':
+                result=self.server.worker.local_read(req['ref'],req['offset'],req['count'])
+            else:
+                if not self.server.transfer_lock.acquire(blocking=False):
+                    raise RuntimeError('Backup transfer already running; retry after current file')
+                try: result=self.server.worker.execute(req)
+                finally: self.server.transfer_lock.release()
             response={'ok':True,**result}
         except (ValueError,KeyError,TypeError,RuntimeError,OSError,subprocess.TimeoutExpired) as exc:
             response={'ok':False,'error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else 'Backup operation failed'}
@@ -268,7 +439,7 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('--recordings',required=True);p.add_argument('--control',required=True);a=p.parse_args()
     control=Path(a.control).resolve();socket=control/'worker.sock'
     if socket.exists(): socket.unlink()
-    with socketserver.UnixStreamServer(str(socket),Handler) as server:
+    with BoundedBackupServer(str(socket),Handler) as server:
         server.worker=BackupWorker(a.recordings,control)
         os.chmod(socket,0o666) # access restricted by control directory ACL
         server.serve_forever()

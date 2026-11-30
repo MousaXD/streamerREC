@@ -64,3 +64,51 @@ class WorkerTests(unittest.TestCase):
         folder=self.worker.browse(str(hidden),True);self.assertTrue(folder['selectable']);self.assertEqual([f['name'] for f in folder['folders']],['share'])
         for bad in ('/etc',str(self.control),str(self.source),str(hidden/'link')):
             with self.assertRaises((ValueError,OSError)):self.worker.browse(bad,True)
+
+    def test_replicate_catalog_and_mounted_range(self):
+        import base64
+        ref=self.sync()
+        other=self.base/'second';other.mkdir()
+        copied=self.worker.execute({'op':'replicate','ref':ref,'destination':str(other)})['ref']
+        self.assertTrue(self.worker.verify(ref));self.assertTrue(self.worker.verify(copied))
+        self.assertEqual((other/copied['media']).read_bytes(),self.media.read_bytes())
+        catalog=self.worker.execute({'op':'catalog','destination':str(other)})
+        self.assertEqual(catalog['total'],1);self.assertEqual(catalog['entries'][0]['id'],'r1')
+        recovered=self.worker.execute({'op':'catalog_record','destination':str(other),'metadata':catalog['entries'][0]['metadata']})
+        self.assertEqual(recovered['recording'],self.meta)
+        self.assertEqual(recovered['ref']['md5'],ref['md5'])
+        data=self.worker.execute({'op':'read_range','ref':copied,'offset':10,'count':100})
+        self.assertEqual(base64.b64decode(data['data']),self.media.read_bytes()[10:110])
+        (other/copied['media']).write_bytes(b'!'*self.media.stat().st_size)
+        with self.assertRaises(RuntimeError):self.worker.execute({'op':'read_range','ref':copied,'offset':10,'count':100})
+        with self.assertRaises(ValueError):self.worker.execute({'op':'catalog_record','destination':str(other),'metadata':'../outside.json'})
+        self.assertTrue(self.worker.verify(ref))
+
+    def test_worker_ping_and_browser_during_transfer(self):
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'test.sock'
+        started=threading.Event();release=threading.Event()
+        original=self.worker.execute
+        def blocked(req):
+            if req.get('op')=='sync':
+                started.set();release.wait(5);return {'fixture':True}
+            return original(req)
+        with BoundedBackupServer(str(sock),Handler) as server:
+            server.worker=self.worker;self.worker.execute=blocked
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            def send(req):
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                    client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+                    with client.makefile('rb') as stream:return json.loads(stream.readline())
+            results=[]
+            transfer=threading.Thread(target=lambda:results.append(send({'op':'sync'})),daemon=True);transfer.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertTrue(send({'op':'ping'})['busy'])
+                self.assertTrue(send({'op':'browse'})['ok'])
+                self.assertFalse(send({'op':'verify'})['ok'])
+            finally:
+                release.set();transfer.join(5);server.shutdown();thread.join(5)
+            self.assertTrue(results[0]['fixture'])

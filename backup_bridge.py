@@ -10,7 +10,7 @@ async def call_backup(op, timeout=120, **payload):
     writer=None
     try:
         async with asyncio.timeout(timeout):
-            reader,writer=await asyncio.open_unix_connection(str(SOCKET),limit=1024*1024)
+            reader,writer=await asyncio.open_unix_connection(str(SOCKET),limit=20*1024*1024)
             writer.write(json.dumps({'op':op,**payload},ensure_ascii=False).encode()+b'\n');await writer.drain()
             response=json.loads(await reader.readline())
             if not response.get('ok'): raise RuntimeError(response.get('error','Backup failed'))

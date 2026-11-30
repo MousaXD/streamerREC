@@ -152,3 +152,24 @@ class CountProbeTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class UserRoomFallbackTests(unittest.IsolatedAsyncioTestCase):
+    def fixture(self, count=42, handle='fixture', room_id=ROOM):
+        return {'statusCode':0,'data':{'user':{'uniqueId':handle,'roomId':room_id},
+                'liveRoom':{'status':2,'streamId':'999','liveRoomStats':{'userCount':count,'enterCount':9999}}}}
+
+    def test_only_matching_room_owner_and_concurrent_count(self):
+        for count in (42,0):
+            out=tv.parse_user_room(self.fixture(count), 'FIXTURE', ROOM)
+            self.assertEqual(out['viewer_count'],count)
+            self.assertEqual(out['room_id'],ROOM)
+            self.assertEqual(out['viewer_source'],'tiktok-user-room')
+            self.assertIsNone(out['like_total'])
+        for data in (self.fixture(None),self.fixture(handle='other'),self.fixture(room_id='123'),self.fixture(True)):
+            self.assertIsNone(tv.parse_user_room(data,'fixture',ROOM)['viewer_count'])
+
+    async def test_probe_fetches_fixed_endpoint(self):
+        with patch.object(tv,'_get',AsyncMock(return_value=json.dumps(self.fixture()).encode())) as get:
+            out=await tv.probe_tiktok_user_room(URL,room_id=ROOM)
+        self.assertEqual(out['viewer_count'],42)
+        self.assertTrue(get.await_args.args[0].startswith(tv._USER_ROOM+'?'))

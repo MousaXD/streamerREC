@@ -1,0 +1,55 @@
+"""Validate untrusted recovered metadata before inserting it in the local library."""
+import math
+import re
+from pathlib import Path
+from recording_library import MEDIA_SUFFIXES
+from network_policy import approved_url
+
+def recover_record(payload, root):
+    raw,ref=payload['recording'],payload['ref']
+    rid=raw.get('id')
+    if not isinstance(rid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',rid): raise ValueError('Invalid recording ID')
+    if raw.get('status') not in ('completed','error','archived'): raise ValueError('Invalid recording state')
+    filename=raw.get('filename') or Path(ref['media']).name
+    if not isinstance(filename,str) or len(filename)>200 or Path(filename).name!=filename or '\\' in filename or any(ord(c)<32 for c in filename) or Path(filename).suffix.lower() not in MEDIA_SUFFIXES:
+        raise ValueError('Unsafe recovered filename')
+    # Reject malformed data rather than silently changing signed historical metadata.
+    allowed_text={'id','channel_id','platform','account_display_name','account_username','filename','stream_title','status','quality','format','source_recording_id','url'}
+    allowed_numbers={'created_at','started_at','media_started_at','ended_at','last_media_at','duration_seconds','bytes','clip_duration_seconds','viewer_attempts','viewer_misses','viewer_target_interval_seconds'}
+    allowed_bool={'is_favorite','is_clip'}
+    def number(x):return type(x) in (int,float) and math.isfinite(x) and 0<=x<=1e18
+    record={}
+    for key in allowed_text:
+        if key in raw:
+            value=raw[key]
+            if value is not None and (not isinstance(value,str) or len(value)>4096 or any(ord(c)<32 for c in value)):
+                raise ValueError('Invalid text metadata')
+            record[key]=value
+    for key in allowed_numbers:
+        if key in raw:
+            value=raw[key]
+            if value is not None and not number(value):raise ValueError('Invalid numeric metadata')
+            record[key]=value
+    for key in allowed_bool:
+        if key in raw:
+            if type(raw[key]) is not bool:raise ValueError('Invalid boolean metadata')
+            record[key]=raw[key]
+    for key,metric in (('viewer_samples','viewers'),('like_samples','total')):
+        if key not in raw:continue
+        values=raw[key]
+        if not isinstance(values,list) or len(values)>100000:raise ValueError('Invalid analytics history')
+        for v in values:
+            if not isinstance(v,dict) or not number(v.get('seconds')) or type(v.get(metric)) is not int or not number(v[metric]):raise ValueError('Invalid analytics observation')
+            if key=='like_samples' and (not isinstance(v.get('room_id'),str) or not v['room_id']):raise ValueError('Invalid room identity')
+            if any(k not in ('seconds',metric,'observed_at','source','room_id','field') or (k in ('observed_at',) and not number(x)) or (k in ('source','room_id','field') and (not isinstance(x,str) or len(x)>128)) for k,x in v.items()):raise ValueError('Invalid analytics metadata')
+        record[key]=values
+    if 'viewer_miss_reasons' in raw:
+        reasons=raw['viewer_miss_reasons']
+        if not isinstance(reasons,dict) or any(not isinstance(k,str) or len(k)>128 or type(v) is not int or not number(v) for k,v in reasons.items()):raise ValueError('Invalid miss history')
+        record['viewer_miss_reasons']=reasons
+    if record.get('url'): approved_url(record['url'])
+    if record.get('bytes')!=ref['bytes'] or not record.get('created_at'):raise ValueError('Invalid recorded size or date')
+    path=Path(root)/'_recovered'/rid/filename
+    if path.resolve()!=path or path.exists():raise ValueError('Recovery path is already occupied or unsafe')
+    record.update(filepath=str(path),filename=filename,backup=ref,local_removed_at=ref['verified_at'])
+    return record

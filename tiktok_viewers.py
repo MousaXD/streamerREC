@@ -19,7 +19,9 @@ from live_features import viewer_count
 _ROOM_INFO = 'https://webcast.tiktok.com/webcast/room/info'
 _SOURCE = 'tiktok-room-info'
 _MAX_BODY = 4 * 1024 * 1024
-_USER_AGENT = 'Mozilla/5.0'
+_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:157.0) Gecko/20100101 Firefox/157.0'
+_USER_ROOM = 'https://www.tiktok.com/api-live/user/room'
+_USER_ROOM_SOURCE = 'tiktok-user-room'
 
 
 class _Unavailable(Exception):
@@ -153,6 +155,52 @@ def parse_room_viewers(payload, room_id: str) -> dict:
         if count is not None:
             return _result('ok', room_id=room_id, count=count, field=field, likes=likes, like_field=like_field, live=True, check='live')
     return _result('missing', room_id=room_id, likes=likes, like_field=like_field, live=True, check='live')
+
+
+def parse_user_room(payload, handle, expected_room=None):
+    """Accept concurrent counts only from a matching creator and room.
+    The pinned Streamlink endpoint reports user.roomId, not liveRoom.streamId.
+    """
+    def result(status, **kw):
+        return {**_result(status, **kw), 'viewer_source': _USER_ROOM_SOURCE}
+    if not isinstance(payload,dict) or type(payload.get('statusCode')) is not int or payload['statusCode']!=0:
+        return result('error',room_id=expected_room)
+    data=payload.get('data')
+    user=_at(data,'user')
+    live=_at(data,'liveRoom')
+    if not isinstance(user,dict) or not isinstance(live,dict):
+        return result('error',room_id=expected_room)
+    owner=user.get('uniqueId')
+    if not isinstance(owner,str) or owner.casefold()!=handle.casefold():
+        return result('error',room_id=expected_room)
+    room=_room_id(user.get('roomId'))
+    if not room or (expected_room and room!=expected_room):
+        return result('room_changed' if room else 'missing',room_id=room)
+    status=live.get('status')
+    if type(status) is not int:
+        return result('error',room_id=room)
+    if status==4:
+        return result('offline',room_id=room,check='offline')
+    if status!=2:
+        return result('error',room_id=room)
+    count=viewer_count(_at(live,'liveRoomStats','userCount'))
+    # Never use enterCount, profile stats, streamId or inferred likes.
+    return result('ok' if count is not None else 'missing',room_id=room,count=count,
+                  field='liveRoom.liveRoomStats.userCount' if count is not None else None,live=True,check='live')
+
+
+async def probe_tiktok_user_room(url,proxy='',cookie_path='',*,room_id=None,timeout=9):
+    handle=_handle(url)
+    expected=_room_id(room_id)
+    if not handle or (room_id is not None and not expected):
+        return {**_result('error'),'viewer_source':_USER_ROOM_SOURCE}
+    endpoint=_USER_ROOM+'?'+urlencode({'aid':1988,'sourceType':54,'staleTime':600000,'uniqueId':handle.lower()})
+    try:
+        async with asyncio.timeout(timeout):
+            raw=await _get(endpoint,proxy,cookie_path,'https://www.tiktok.com/@'+handle+'/live')
+            return parse_user_room(json.loads(raw),handle,expected)
+    except (TimeoutError,OSError,ValueError,RecursionError,_Unavailable):
+        return {**_result('unavailable',room_id=expected),'viewer_source':_USER_ROOM_SOURCE}
 
 
 async def _get(url: str, proxy: str, cookie_path: str, referer: str) -> bytes:

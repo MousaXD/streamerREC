@@ -109,3 +109,12 @@ class ViewerReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.ch.update(id='c', is_live=True, viewer_checked_at=time.time()-61)
         result = (await main.list_channels())[0]
         self.assertIsNone(result['viewer_count']); self.assertGreaterEqual(result['viewer_age_seconds'], 60)
+
+    async def test_user_room_fallback_preserves_verified_like_sample(self):
+        direct=self.observation(None,like_total=75,like_field='like_count',like_observed_at=1)
+        alternate={**self.observation(42),'viewer_source':'tiktok-user-room'}
+        with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=direct)), patch.object(main,'probe_tiktok_user_room',AsyncMock(return_value=alternate)), patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn:
+            result=await main.probe_live(URL,viewer_only=True,allow_fallback=False,room_id='123')
+        self.assertEqual(result['viewer_count'],42)
+        self.assertEqual(result['like_total'],75)
+        spawn.assert_not_awaited()
