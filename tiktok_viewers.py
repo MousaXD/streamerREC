@@ -28,6 +28,10 @@ class _Unavailable(Exception):
     pass
 
 
+class _AccessRefused(_Unavailable):
+    """An explicit HTTP access/rate-limit refusal; don't probe other paths."""
+
+
 def _handle(url: str) -> str | None:
     try:
         parsed = urlsplit(url)
@@ -41,6 +45,8 @@ def _handle(url: str) -> str | None:
 
 def _room_id(value) -> str | None:
     if type(value) is int:
+        if not 0 < value < 10**30:
+            return None
         value = str(value)
     return value if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,29}', value) else None
 
@@ -51,6 +57,10 @@ def _at(value, *keys):
             return None
         value = value.get(key)
     return value
+
+
+def _matching_identity(data, room_id):
+    return isinstance(data, dict) and all(_room_id(data[k]) == room_id for k in ('id', 'id_str', 'roomId', 'room_id') if k in data)
 
 
 class _RoomScripts(HTMLParser):
@@ -128,9 +138,8 @@ def parse_room_viewers(payload, room_id: str) -> dict:
         return _result('error', room_id=room_id)
     # If the service returns a room identity, reject contradictions instead of
     # attributing another room's audience to this recording.
-    for key in ('id', 'id_str'):
-        if key in data and _room_id(data[key]) != room_id:
-            return _result('error', room_id=room_id)
+    if not _matching_identity(data, room_id):
+        return _result('error', room_id=room_id)
     status = data.get('status')
     if type(status) not in (int, str):
         return _result('error', room_id=room_id)
@@ -145,12 +154,13 @@ def parse_room_viewers(payload, room_id: str) -> dict:
         stats = data.get('stats')
         # Nested stats may carry an independent room identity. Never accept
         # a contradictory ID even when the outer room is verified.
-        if isinstance(stats, dict) and all(_room_id(stats[k]) == room_id for k in ('id', 'id_str') if k in stats):
+        if _matching_identity(stats, room_id):
             likes = viewer_count(stats.get('like_count'))
             if likes is not None:
                 like_field = 'stats.like_count'
+    nested = data.get('liveRoomStats')
     for field, raw in (('user_count', data.get('user_count')),
-                       ('liveRoomStats.userCount', _at(data, 'liveRoomStats', 'userCount'))):
+                       ('liveRoomStats.userCount', nested.get('userCount') if _matching_identity(nested, room_id) else None)):
         count = viewer_count(raw)
         if count is not None:
             return _result('ok', room_id=room_id, count=count, field=field, likes=likes, like_field=like_field, live=True, check='live')
@@ -176,6 +186,9 @@ def parse_user_room(payload, handle, expected_room=None):
     room=_room_id(user.get('roomId'))
     if not room or (expected_room and room!=expected_room):
         return result('room_changed' if room else 'missing',room_id=room)
+    # The live room may include its own explicit room ID (not streamId).
+    if any(_room_id(live[k]) != room for k in ('roomId', 'room_id') if k in live):
+        return result('error',room_id=room)
     status=live.get('status')
     if type(status) is not int:
         return result('error',room_id=room)
@@ -183,7 +196,8 @@ def parse_user_room(payload, handle, expected_room=None):
         return result('offline',room_id=room,check='offline')
     if status!=2:
         return result('error',room_id=room)
-    count=viewer_count(_at(live,'liveRoomStats','userCount'))
+    stats=live.get('liveRoomStats')
+    count=viewer_count(stats.get('userCount')) if _matching_identity(stats,room) else None
     # Never use enterCount, profile stats, streamId or inferred likes.
     return result('ok' if count is not None else 'missing',room_id=room,count=count,
                   field='liveRoom.liveRoomStats.userCount' if count is not None else None,live=True,check='live')
@@ -199,6 +213,8 @@ async def probe_tiktok_user_room(url,proxy='',cookie_path='',*,room_id=None,time
         async with asyncio.timeout(timeout):
             raw=await _get(endpoint,proxy,cookie_path,'https://www.tiktok.com/@'+handle+'/live')
             return parse_user_room(json.loads(raw),handle,expected)
+    except _AccessRefused:
+        return {**_result('access_refused',room_id=expected),'viewer_source':_USER_ROOM_SOURCE}
     except (TimeoutError,OSError,ValueError,RecursionError,_Unavailable):
         return {**_result('unavailable',room_id=expected),'viewer_source':_USER_ROOM_SOURCE}
 
@@ -209,14 +225,15 @@ async def _get(url: str, proxy: str, cookie_path: str, referer: str) -> bytes:
     # as the caller's other probes.
     args = ['curl', '-q', '--silent', '--fail', '--proto', '=https',
             '--connect-timeout', '5', '--max-time', '8', '--max-filesize', str(_MAX_BODY),
-            '--user-agent', _USER_AGENT, '--referer', referer]
+            '--user-agent', _USER_AGENT, '--referer', referer,
+            '--write-out', '%{stderr}%{http_code} %{http_connect}']
     if proxy:
         args += ['--proxy', proxy, '--noproxy', '']
     if cookie_path:
         args += ['--cookie', cookie_path]
     proc = await asyncio.create_subprocess_exec(*args, '--', url,
                                                stdout=asyncio.subprocess.PIPE,
-                                               stderr=asyncio.subprocess.DEVNULL)
+                                               stderr=asyncio.subprocess.PIPE)
     try:
         body = bytearray()
         while chunk := await proc.stdout.read(65536):
@@ -227,6 +244,11 @@ async def _get(url: str, proxy: str, cookie_path: str, referer: str) -> bytes:
         if code == 28:  # curl's operation timeout
             raise TimeoutError()
         if code != 0:
+            # Silent curl writes only bounded status codes, including CONNECT
+            # failures from the proxy. Never log response bodies or headers.
+            statuses = (await proc.stderr.read(8)).split()
+            if any(status in (b'401', b'403', b'407', b'429', b'451') for status in statuses):
+                raise _AccessRefused()
             raise _Unavailable()
         return bytes(body)
     finally:
@@ -260,6 +282,8 @@ async def probe_tiktok_viewers(url: str, proxy: str = '', cookie_path: str = '',
                 for page in (profile, live_page):
                     try:
                         known_room = room_id_from_page(await _get(page, proxy, cookie_path, live_page), handle)
+                    except _AccessRefused:
+                        raise
                     except _Unavailable:
                         continue
                     if known_room:
@@ -271,5 +295,7 @@ async def probe_tiktok_viewers(url: str, proxy: str = '', cookie_path: str = '',
             return parse_room_viewers(json.loads(body), known_room)
     except TimeoutError:
         return _result('timeout', room_id=known_room)
+    except _AccessRefused:
+        return _result('access_refused', room_id=known_room)
     except (OSError, ValueError, RecursionError, _Unavailable):
         return _result('error', room_id=known_room)

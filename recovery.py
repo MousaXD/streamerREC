@@ -1,5 +1,4 @@
 """Validate untrusted recovered metadata before inserting it in the local library."""
-import math
 import re
 from pathlib import Path
 from recording_library import MEDIA_SUFFIXES
@@ -10,7 +9,14 @@ from engagement import validate_windows
 from recording_library import media_duration
 
 def recover_record(payload, root):
+    if not isinstance(payload,dict) or not isinstance(payload.get('recording'),dict) or not isinstance(payload.get('ref'),dict):
+        raise ValueError('Invalid recovery payload')
     raw,ref=payload['recording'],payload['ref']
+    def number(x):return type(x) in (int,float) and 0<=x<=1e18
+    if (type(ref.get('bytes')) is not int or not 0<ref['bytes']<=1e18 or
+            not number(ref.get('verified_at')) or not ref['verified_at'] or
+            not isinstance(ref.get('media'),str)):
+        raise ValueError('Invalid backup receipt')
     rid=raw.get('id')
     if not isinstance(rid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',rid): raise ValueError('Invalid recording ID')
     if raw.get('status') not in ('completed','error','archived'): raise ValueError('Invalid recording state')
@@ -21,7 +27,6 @@ def recover_record(payload, root):
     allowed_text={'id','channel_id','platform','account_display_name','account_username','filename','stream_title','status','quality','format','source_recording_id','url'}
     allowed_numbers={'created_at','started_at','media_started_at','ended_at','last_media_at','duration_seconds','bytes','clip_duration_seconds','viewer_attempts','viewer_misses','viewer_target_interval_seconds'}
     allowed_bool={'is_favorite','is_clip'}
-    def number(x):return type(x) in (int,float) and math.isfinite(x) and 0<=x<=1e18
     record={}
     for key in allowed_text:
         if key in raw:
@@ -66,8 +71,11 @@ def recover_record(payload, root):
         record['transcript_source']=raw['transcript_source']
         record['transcript_status']='completed'
     if record.get('url'): approved_url(record['url'])
-    if record.get('bytes')!=ref['bytes'] or not record.get('created_at'):raise ValueError('Invalid recorded size or date')
+    if type(record.get('bytes')) is not int or record['bytes']!=ref['bytes'] or not record.get('created_at'):raise ValueError('Invalid recorded size or date')
     path=Path(root)/'_recovered'/rid/filename
-    if path.resolve()!=path or path.exists():raise ValueError('Recovery path is already occupied or unsafe')
+    try:
+        if path.resolve()!=path or path.exists():raise ValueError('Recovery path is already occupied or unsafe')
+    except (OSError,RuntimeError) as exc:
+        raise ValueError('Recovery path is unsafe') from exc
     record.update(filepath=str(path),filename=filename,backup=ref,local_removed_at=ref['verified_at'])
     return record

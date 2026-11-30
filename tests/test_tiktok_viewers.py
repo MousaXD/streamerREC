@@ -65,6 +65,15 @@ class RoomParsingTests(unittest.TestCase):
         self.assertIsNone(out['viewer_count'])
         self.assertFalse(out['is_live'])
 
+    def test_nested_identity_mismatch_never_attributes_foreign_counts(self):
+        result = tv.parse_room_viewers(room(liveRoomStats={'roomId':'123','userCount':99},
+                                           stats={'room_id':'123','like_count':88}), ROOM)
+        self.assertIsNone(result['viewer_count'])
+        self.assertIsNone(result['like_total'])
+        self.assertEqual(result['live_check_status'], 'live')
+        self.assertEqual(tv.parse_room_viewers(room(room_id='123',user_count=99), ROOM)['live_check_status'], 'unknown')
+        self.assertIsNone(tv._room_id(10**5000))
+
     def test_discover_only_confirmed_handle_in_pinned_paths(self):
         self.assertEqual(tv.room_id_from_page(profile(), 'FIXTURE'), ROOM)
         self.assertIsNone(tv.room_id_from_page(profile(handle='different'), 'fixture'))
@@ -149,6 +158,35 @@ class CountProbeTests(unittest.IsolatedAsyncioTestCase):
         proc.kill.assert_called_once()
         proc.communicate.assert_awaited_once()
 
+    async def test_access_refusal_ends_discovery_without_alternate_request(self):
+        with patch.object(tv, '_get', AsyncMock(side_effect=tv._AccessRefused)) as get:
+            result = await tv.probe_tiktok_viewers(URL)
+            self.assertEqual(result['viewer_status'], 'access_refused')
+            self.assertEqual(result['live_check_status'], 'unknown')
+            self.assertIsNone(result['viewer_count'])
+            get.assert_awaited_once()
+            get.reset_mock()
+            result = await tv.probe_tiktok_user_room(URL, room_id=ROOM)
+            self.assertEqual(result['viewer_status'], 'access_refused')
+            self.assertEqual(result['room_id'], ROOM)
+            get.assert_awaited_once()
+
+    async def test_curl_http_and_connect_refusals_are_distinguished(self):
+        for code, status in ((22,b'403 200'),(22,b'429 000'),(56,b'000 407'),(22,b'404 200')):
+            proc = AsyncMock()
+            proc.stdout.read.return_value = b''
+            proc.stderr.read.return_value = status
+            proc.wait.return_value = code
+            proc.returncode = code
+            with patch.object(tv.asyncio, 'create_subprocess_exec', AsyncMock(return_value=proc)):
+                if status.startswith(b'404'):
+                    with self.assertRaises(tv._Unavailable) as exc:
+                        await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '', URL)
+                    self.assertNotIsInstance(exc.exception,tv._AccessRefused)
+                else:
+                    with self.assertRaises(tv._AccessRefused):
+                        await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '', URL)
+
 
 if __name__ == '__main__':
     unittest.main()
@@ -173,3 +211,11 @@ class UserRoomFallbackTests(unittest.IsolatedAsyncioTestCase):
             out=await tv.probe_tiktok_user_room(URL,room_id=ROOM)
         self.assertEqual(out['viewer_count'],42)
         self.assertTrue(get.await_args.args[0].startswith(tv._USER_ROOM+'?'))
+
+    def test_nested_room_identity_conflicts_are_rejected(self):
+        data=self.fixture()
+        data['data']['liveRoom']['liveRoomStats']['roomId']='123'
+        self.assertIsNone(tv.parse_user_room(data,'fixture',ROOM)['viewer_count'])
+        data=self.fixture()
+        data['data']['liveRoom']['room_id']='123'
+        self.assertEqual(tv.parse_user_room(data,'fixture',ROOM)['live_check_status'],'unknown')
