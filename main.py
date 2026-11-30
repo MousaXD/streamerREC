@@ -2924,11 +2924,11 @@ async def backup_destinations():
 
 
 @app.get("/api/backup/folders")
-async def backup_folders(path: str | None = None):
+async def backup_folders(path: str | None = None, show_hidden: bool = False):
     if _backup_progress["running"]:
         raise HTTPException(409, "Wait for the running backup to finish")
     try:
-        return await call_backup("browse", timeout=15, path=path)
+        return await call_backup("browse", timeout=15, path=path, show_hidden=show_hidden)
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from None
 

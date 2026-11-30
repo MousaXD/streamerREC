@@ -75,14 +75,14 @@ class BackupWorker:
         return [("Home", Path.home().resolve()), ("Mounted drives", Path('/mnt')),
                 ("Removable drives", Path('/media'))]
 
-    def browse_path(self, value):
+    def browse_path(self, value, show_hidden=False):
         if not isinstance(value, str) or not value or len(value) > 4096 or any(ord(c) < 32 for c in value):
             raise ValueError('Invalid folder')
         path = Path(value)
         if not path.is_absolute() or path != path.resolve(strict=True) or not path.is_dir():
             raise ValueError('Folder is unavailable or not a real directory')
         root = next((r for _, r in self.browse_roots() if path.is_relative_to(r)), None)
-        if root is None or any(part.startswith('.') for part in path.relative_to(root).parts):
+        if root is None or (not show_hidden and any(part.startswith('.') for part in path.relative_to(root).parts)):
             raise ValueError('Folder is outside the allowed locations')
         if any(path.is_relative_to(r) for r in (self.root, self.control)):
             raise ValueError('Recording and backup-control directories cannot be browsed')
@@ -90,7 +90,7 @@ class BackupWorker:
             raise ValueError('Folder is not accessible')
         return path, root
 
-    def browse(self, value=None):
+    def browse(self, value=None, show_hidden=False):
         if value is None:
             roots = []
             for label, root in self.browse_roots():
@@ -100,16 +100,16 @@ class BackupWorker:
                     continue
                 roots.append({'name': label, 'path': str(root)})
             return {'path': None, 'parent': None, 'selectable': False, 'folders': roots}
-        path, root = self.browse_path(value)
+        path, root = self.browse_path(value, show_hidden)
         folders = []
         with os.scandir(path) as entries:
             for entry in entries:
-                if entry.name.startswith('.') or any(ord(c) < 32 for c in entry.name):
+                if (not show_hidden and entry.name.startswith('.')) or any(ord(c) < 32 for c in entry.name):
                     continue
                 try:
                     if not entry.is_dir(follow_symlinks=False):
                         continue
-                    child, _ = self.browse_path(entry.path)
+                    child, _ = self.browse_path(entry.path, show_hidden)
                 except (ValueError, OSError):
                     continue
                 folders.append({'name': entry.name, 'path': str(child)})
@@ -190,7 +190,7 @@ class BackupWorker:
                     f.unlink(missing_ok=True)
         op=req.get('op')
         if op=='destinations': return {'remotes':self.remotes()}
-        if op=='browse': return self.browse(req.get('path'))
+        if op=='browse': return self.browse(req.get('path'), show_hidden=req.get('show_hidden') is True)
         if op=='ping': return {}
         if op=='validate':
             target=self.destination(req['destination']); return {'destination':target,'identity':self.identity(target)}

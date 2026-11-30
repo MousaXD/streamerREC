@@ -91,7 +91,9 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         data={'path':None,'parent':None,'selectable':False,'folders':[{'name':'Home','path':'/home/fixture'}]}
         with patch.object(main,'call_backup',AsyncMock(return_value=data)) as call:
             self.assertEqual(await main.backup_folders(),data)
-            call.assert_awaited_once_with('browse',timeout=15,path=None)
+            call.assert_awaited_once_with('browse',timeout=15,path=None,show_hidden=False)
+            await main.backup_folders('/home/fixture',show_hidden=True)
+            call.assert_awaited_with('browse',timeout=15,path='/home/fixture',show_hidden=True)
         with patch.object(main,'call_backup',AsyncMock(side_effect=RuntimeError('Folder is outside the allowed locations'))):
             with self.assertRaises(main.HTTPException) as exc:
                 await main.backup_folders('/etc')

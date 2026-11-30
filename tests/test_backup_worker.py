@@ -54,3 +54,13 @@ class WorkerTests(unittest.TestCase):
         for bad in ('/','/etc',str(self.source),str(self.control),str(self.dest/'.private'),str(self.dest/'linked'),str(self.dest/'ordinary.txt')):
             with self.subTest(bad=bad),self.assertRaises((ValueError,OSError)):
                 self.worker.execute({'op':'browse','path':bad})
+
+    def test_hidden_folder_opt_in_preserves_path_restrictions(self):
+        hidden=self.base/'.local';hidden.mkdir();(hidden/'share').mkdir();(hidden/'link').symlink_to(self.control,target_is_directory=True)
+        visible=self.worker.browse(str(self.base));self.assertNotIn('.local',[f['name'] for f in visible['folders']])
+        with self.assertRaises(ValueError):self.worker.browse(str(hidden))
+        shown=self.worker.execute({'op':'browse','path':str(self.base),'show_hidden':True})
+        self.assertIn('.local',[f['name'] for f in shown['folders']])
+        folder=self.worker.browse(str(hidden),True);self.assertTrue(folder['selectable']);self.assertEqual([f['name'] for f in folder['folders']],['share'])
+        for bad in ('/etc',str(self.control),str(self.source),str(hidden/'link')):
+            with self.assertRaises((ValueError,OSError)):self.worker.browse(bad,True)
