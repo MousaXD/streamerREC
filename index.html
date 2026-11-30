@@ -133,6 +133,11 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
 .rec-body{padding:11px 13px;display:flex;flex-direction:column;gap:8px}
 .rec-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rec-meta{display:flex;gap:8px;font-size:11px;color:var(--mut);font-family:var(--mono);flex-wrap:wrap}
+.rec-media-summary{font-size:12px;color:var(--dim);line-height:1.5;overflow-wrap:anywhere}
+.media-detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:8px;margin:8px 0}
+.media-detail-grid div{padding:8px 10px;border:1px solid var(--line);border-radius:8px;min-width:0}
+.media-detail-grid dt{font-size:11px;color:var(--dim);margin-bottom:4px}
+.media-detail-grid dd{margin:0;font-size:13px;font-weight:600;overflow-wrap:anywhere}
 .rec-act{display:flex;gap:5px;border-top:1px solid var(--line);padding:9px 13px}
 .rec-act .ibtn{width:29px;height:28px}
 .rec-status{font-size:11px;font-weight:700}
@@ -501,8 +506,9 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
     <div class="player-head"><h2 id="playerTitle">Recording insights</h2><button class="btn btn-ghost" onclick="closePlayer()">Close</button></div>
     <div id="playerMedia" class="player-media" hidden><video id="playerVideo" controls preload="metadata" playsinline></video></div>
     <p class="error-note" id="playerError" hidden></p><p class="error-note" id="viewerFetchError" hidden></p><div id="playerBackup" class="backup-row" hidden></div>
+    <section class="player-section" id="playerMetadata" hidden><h3>Media details</h3><dl class="media-detail-grid" id="mediaDetailRows"></dl><p class="chart-note" id="mediaDetailNotice" role="status"></p></section>
     <div class="stats-grid"><div class="stat-box"><b id="statPeak">—</b><span>Highest observed viewers</span></div><div class="stat-box"><b id="statAvg">—</b><span>Average of samples</span></div><div class="stat-box"><b id="statSamples">0</b><span>Viewer samples</span></div></div>
-    <div class="chart-wrap"><div class="chart-title">Viewer timeline <span id="chartSample">Loading…</span></div><div id="viewerChartBox" class="viewer-empty">Loading viewer counts…</div><div id="viewerCoverage" class="chart-note" aria-live="polite"></div><div id="viewerSelected" class="chart-note" aria-live="polite"></div></div>
+    <div class="chart-wrap"><div class="chart-title">Viewer timeline <span id="chartSample">Loading…</span></div><p id="viewerRefusal" class="chart-note" role="status" hidden></p><div id="viewerChartBox" class="viewer-empty">Loading viewer counts…</div><div id="viewerCoverage" class="chart-note" aria-live="polite"></div><div id="viewerSelected" class="chart-note" aria-live="polite"></div></div>
     <div class="player-section"><h3>Top viewer moments</h3><div class="peak-list" id="peakList"></div><p class="chart-note">Platform-reported concurrent viewers, not unique or total views. Counts may lag the platform. Gaps are unmeasured, not zero; peaks and averages describe only observed samples. Playback offsets are approximate because of buffering or pauses.</p></div>
     <section id="likesPanel" class="player-section" hidden>
       <div class="chart-title"><h3>TikTok like rate</h3><select id="likesUnit" aria-label="Like rate unit" onchange="renderLikesData()"><option value="per_minute">Likes / min</option><option value="per_second">Likes / sec</option></select></div>
@@ -610,7 +616,8 @@ const swOn=id=>$(id)?.classList.toggle('on',true);
 /* channels */
 function platEmoji(p){p=(p||'').toLowerCase();return p.includes('twitch')?'🟣':p.includes('youtube')?'🔴':p.includes('tiktok')?'⚫':p.includes('kick')?'🟢':p.includes('bilibili')?'🔵':'📺'}
 function viewerAge(ch){return Number.isFinite(ch.viewer_age_seconds)?Math.max(0,ch.viewer_age_seconds+Math.floor((performance.now()-channelReceivedAt)/1000)):null}
-function visibleViewerCount(ch){const age=viewerAge(ch);return age!==null&&age<=60?ch.viewer_count:null}
+function viewerAccessRefused(data){return data?.viewer_access_refused===true||(Number.isFinite(data?.viewer_miss_reasons?.access_refused)&&data.viewer_miss_reasons.access_refused>0)}
+function visibleViewerCount(ch){const age=viewerAge(ch);return !viewerAccessRefused(ch)&&age!==null&&age<=60?ch.viewer_count:null}
 function card(ch){
   const isRec=ch.rec_status==='recording'||ch.rec_status==='starting';
   const mon=ch.monitoring!==false;
@@ -629,7 +636,7 @@ function card(ch){
   </div>
   ${ch.stream_title?`<div class="stitle" title="${esc(ch.stream_title)}">${esc(ch.stream_title)}</div>`:''}
   ${!isRec&&unknown?`<div class="error-note" style="padding:6px 0">${esc(ch.live_check_message||'Live status could not be verified.')}</div>`:''}
-  ${(confirmedLive||isRec)?`<div class="live-metrics"><span class="viewer-chip">${visibleViewerCount(ch)==null?'—':fmtViews(visibleViewerCount(ch))} <small>${visibleViewerCount(ch)==null?'viewers unavailable':`checked ${viewerAge(ch)}s ago${channelPollFailed?' · refresh failed':''}`}</small></span>${ch.viewer_peak!=null?`<span class="viewer-peak">Peak ${fmtViews(ch.viewer_peak)}</span>`:''}</div>`:''}
+  ${(confirmedLive||isRec)?`<div class="live-metrics"><span class="viewer-chip">${visibleViewerCount(ch)==null?'—':fmtViews(visibleViewerCount(ch))} <small>${viewerAccessRefused(ch)?'Viewer sampling stopped: access refused':visibleViewerCount(ch)==null?'viewers unavailable':`checked ${viewerAge(ch)}s ago${channelPollFailed?' · refresh failed':''}`}</small></span>${ch.viewer_peak!=null?`<span class="viewer-peak">Observed peak ${fmtViews(ch.viewer_peak)}</span>`:''}</div>`:''}
   ${isRec?`<div class="metrics">${ch.rec_engine==='streamlink'?'<span class="metric">Streamlink fallback</span>':''}<span class="metric">⏱ ${fmtDur(ch.rec_started)}</span><span class="metric">⚡ ${esc(ch.rec_speed||'—')}</span><span class="metric">💾 ${fmtB(ch.rec_bytes)}</span></div>`:''}
   <div class="cact">
     <div class="cact-l"><button type="button" class="sw ${mon?'on':''}" role="switch" aria-label="Monitor ${esc(name)}" aria-checked="${mon}" onclick="tglMon('${ch.id}')"></button>${mon?'Active':'Paused'}</div>
@@ -718,6 +725,25 @@ function changeLibraryPage(delta){libraryPage=Math.max(0,libraryPage+delta);rend
 function updateLibraryPages(total){const pages=Math.max(1,Math.ceil(total/LIBRARY_PAGE_SIZE));if(libraryPage>=pages){libraryPage=pages-1;$('libraryScroll').scrollTop=0}const start=libraryPage*LIBRARY_PAGE_SIZE,end=Math.min(start+LIBRARY_PAGE_SIZE,total);$('libraryPages').hidden=pages===1;$('libraryPrev').disabled=libraryPage===0;$('libraryNext').disabled=libraryPage>=pages-1;const text=total?`${start+1}–${end} of ${total} · Page ${libraryPage+1}/${pages}`:'';if($('libraryPageInfo').textContent!==text)$('libraryPageInfo').textContent=text;return {start,end}}
 function clearLibraryFilters(){resetLibraryFilters();$('rq').value='';renderRecordings();$('rq').focus()}
 function libraryTime(seconds){const n=Math.max(0,Math.round(Number(seconds)||0));const h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;return h?h+'h '+m+'m':m?m+'m '+s+'s':s+'s'}
+function measuredMediaDuration(data){return [data?.media_metadata?.duration_seconds,data?.media_duration_seconds,data?.duration_seconds].find(n=>Number.isFinite(n)&&n>0)}
+function fmtMediaDuration(seconds){return seconds<1?seconds.toLocaleString(undefined,{maximumSignificantDigits:3})+' s':fmtClock(seconds)}
+function mediaDetails(data){
+  const m=data?.media_metadata,positive=n=>Number.isFinite(n)&&n>0,integer=n=>Number.isSafeInteger(n)&&n>0,slug=s=>typeof s==='string'&&/^[a-z0-9][a-z0-9_-]{0,63}$/.test(s);
+  const duration=measuredMediaDuration(data);
+  const resolution=integer(m?.width)&&integer(m?.height)?m.width+' × '+m.height:null;
+  const fps=positive(m?.fps)?m.fps.toLocaleString(undefined,{maximumSignificantDigits:5})+' fps':null;
+  const video=slug(m?.video_codec)?m.video_codec:null,audio=slug(m?.audio_codec)?m.audio_codec:null;
+  const bitrate=integer(m?.bitrate_bps)?(m.bitrate_bps>=1000000?(m.bitrate_bps/1000000).toLocaleString(undefined,{maximumSignificantDigits:4})+' Mbps':m.bitrate_bps>=1000?(m.bitrate_bps/1000).toLocaleString(undefined,{maximumSignificantDigits:4})+' kbps':m.bitrate_bps+' bps'):null;
+  const container=typeof m?.container==='string'&&m.container.length<=256&&m.container.split(',').every(slug)?m.container.split(',').join(', '):null;
+  return {duration,resolution,fps,video,audio,bitrate,container};
+}
+function mediaCardSummary(details){return [details.resolution,details.fps,details.video&&'Video: '+details.video,details.audio&&'Audio: '+details.audio].filter(Boolean).join(' · ')||[details.container,details.bitrate].filter(Boolean).join(' · ')||'Format details not measured'}
+function renderMediaDetails(data,notice){
+  const rows=$('mediaDetailRows');rows.replaceChildren();$('playerMetadata').hidden=false;
+  const m=mediaDetails(data),fields=[['Measured duration',m.duration==null?null:fmtMediaDuration(m.duration)],['Resolution',m.resolution],['Reported frame rate',m.fps],['Video codec',m.video],['Audio codec',m.audio],['Reported bitrate',m.bitrate],['Reported container format',m.container]];
+  for(const [label,value] of fields){if(value==null)continue;const row=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;row.append(dt,dd);rows.append(row)}
+  const message=notice??(rows.children.length?'Only measured fields are shown; missing details are unknown.':'Media details not measured.');if($('mediaDetailNotice').textContent!==message)$('mediaDetailNotice').textContent=message;
+}
 function totalTime(a){return (a.unknown_durations?'≥ ':'')+libraryTime(a.duration_seconds)}
 function libraryTotals(rows){return rows.reduce((t,a)=>({recordings:t.recordings+a.recordings,live_recordings:t.live_recordings+a.live_recordings,clips:t.clips+a.clips,duration_seconds:t.duration_seconds+a.duration_seconds,unknown_durations:t.unknown_durations+a.unknown_durations,bytes:t.bytes+a.bytes,local_bytes:t.local_bytes+(a.local_bytes??a.bytes),backup_only:t.backup_only+(a.backup_only||0)}),{recordings:0,live_recordings:0,clips:0,duration_seconds:0,unknown_durations:0,bytes:0,local_bytes:0,backup_only:0})}
 function resetLibraryFilters(){$('libraryDay').value='';$('libraryCollection').value='';$('libraryTag').value='';libraryPage=0;libraryFilterKey=''}
@@ -803,7 +829,7 @@ function renderRecordings(){
   let list=(Array.isArray(recs)?recs:[]).filter(r=>{if(day){const d=new Date((r.created_at||0)*1000);const date=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');if(day!==date)return false}return (!collection||(r.collections||[]).includes(collection))&&(!tag||(r.tags||[]).includes(tag))&&(!q||[r.filename,r.channel_display_name,r.account_username,r.platform,r.stream_title,...(r.tags||[]),...(r.collections||[])].join(' ').toLowerCase().includes(q))});
   if(sort.value==='peak')list.sort((a,b)=>(b.viewer_summary?.peak_viewers??-1)-(a.viewer_summary?.peak_viewers??-1)||b.created_at-a.created_at);
   else if(sort.value==='played')list.sort((a,b)=>(b.last_played_at||0)-(a.last_played_at||0)||b.created_at-a.created_at);
-  else if(sort.value==='duration')list.sort((a,b)=>(b.duration_seconds??-1)-(a.duration_seconds??-1)||b.created_at-a.created_at);
+  else if(sort.value==='duration')list.sort((a,b)=>(measuredMediaDuration(b)??-1)-(measuredMediaDuration(a)??-1)||b.created_at-a.created_at);
   const grouped=sort.value==='broadcast',groupCounts=new Map();
   if(grouped){const groups=new Map();for(const r of list){const key=r.broadcast_key||'single:'+r.id;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(r)}list=[...groups.values()].flat();for(const [key,rows] of groups)groupCounts.set(key,rows.length)}
   const {start,end}=updateLibraryPages(list.length);
@@ -812,7 +838,7 @@ function renderRecordings(){
   const grid=$('recGrid'),active=document.activeElement,focusedCard=grid.contains(active)?active.closest('.rec-card'):null,focusedId=focusedCard?.dataset.recordingId,focusedTitle=focusedCard?active.getAttribute('title'):null;
   grid.innerHTML=list.length?list.slice(start,end).map(r=>{
     const size=r.bytes?fmtB(r.bytes):'—';
-    const dur=Number.isFinite(r.duration_seconds)?fmtClock(r.duration_seconds):'—';
+    const media=mediaDetails(r),dur=media.duration==null?'Duration unknown':fmtMediaDuration(media.duration);
     const group=r.broadcast_key||'single:'+r.id;
     const heading=grouped&&previousGroup!==group?`<div class="library-date">${esc(r.channel_display_name||r.account_username||'Recording')} · ${r.broadcast_key?'Identified broadcast · '+groupCounts.get(group)+' file(s)':r.is_clip?'Clip':'Broadcast not identified'}</div>`:'';
     previousGroup=group;
@@ -821,14 +847,15 @@ function renderRecordings(){
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/><path d="M10 12l4 3-4 3z"/></svg>
       ${$('libraryThumbnails').checked&&r.local_available!==false?`<img hidden alt="" data-src="/api/recordings/${encodeURIComponent(r.id)}/thumbnail">`:''}
       ${r.is_favorite?`<span class="fav"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></span>`:''}
-      <span class="dur">${dur==='—'?size:dur+' · '+size}</span>
+      <span class="dur">${dur} · ${size}</span>
     </button>
     <div class="rec-body">
       <div class="rec-name" title="${esc(r.filename||'')}">${esc(r.filename||r.id)}</div>
       <div class="rec-meta"><span class="rec-status ${r.status}">${r.status}</span><span>${esc(r.channel_display_name||'')}</span><span>${new Date((r.created_at||0)*1e3).toLocaleDateString()}</span></div>${r.backup?`<div class="backup-tag ${esc(r.backup_status)}">${esc(backupLabel(r.backup_status))}${r.local_available===false?(r.backup_playback?' · Play from backup':' · Restore to play'):''}</div>`:''}
+      <p class="rec-media-summary">${esc(mediaCardSummary(media))}</p>
     </div>
     ${(r.tags?.length||r.collections?.length||r.playback_position>0)?`<div class="rec-body" style="padding-top:0"><div class="rec-labels">${(r.collections||[]).map(v=>'<span>Collection: '+esc(v)+'</span>').join('')}${(r.tags||[]).map(v=>'<span>'+esc(v)+'</span>').join('')}${r.playback_position>0?'<span>Resume '+fmtClock(r.playback_position)+'</span>':''}</div></div>`:''}
-    ${r.viewer_summary?.peak_viewers!=null?`<div class="rec-body" style="padding-top:0"><span class="rec-peak">Peak ${fmtViews(r.viewer_summary.peak_viewers)} viewers · ${fmtClock(r.viewer_summary.peak_seconds)}</span></div>`:''}
+    ${r.viewer_summary?.peak_viewers!=null||viewerAccessRefused(r)?`<div class="rec-body" style="padding-top:0">${r.viewer_summary?.peak_viewers!=null?`<span class="rec-peak">Observed peak ${fmtViews(r.viewer_summary.peak_viewers)} viewers · ${fmtClock(r.viewer_summary.peak_seconds)}</span>`:''}${viewerAccessRefused(r)?'<span class="helptext">Viewer sampling stopped: access refused</span>':''}</div>`:''}
     <div class="rec-act">
       <button class="ibtn" title="Edit tags and collections" onclick="openLabels('${r.id}')">#</button>
       <button class="ibtn" title="Download local file" ${r.local_available===false?'disabled':''} onclick="location='/api/download/${r.id}'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></button>
@@ -854,9 +881,9 @@ async function delRec(id){
 
 /* Player and audience timeline */
 let highlightRequest=0,clipRequest=null;
-function closePlayer(){resetPlayerTranscript();highlightRequest++;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
+function closePlayer(){resetPlayerTranscript();highlightRequest++;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
 async function openPlayer(id){
-  closePlayer();playerId=id;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('engagementPanel').hidden=true;$('engagementMetric').value='likes';$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';$('playerOv').classList.add('open');await refreshPlayer();
+  closePlayer();playerId=id;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('engagementPanel').hidden=true;$('engagementMetric').value='likes';$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';renderMediaDetails(null,'Loading media details…');$('playerOv').classList.add('open');await refreshPlayer();
 }
 async function refreshPlayer(){
   const id=playerId,generation=playerGeneration;if(!id||playerRequest)return;
@@ -867,8 +894,8 @@ async function refreshPlayer(){
     const v=$('playerVideo'),download=$('playerDownload');
     if(data.playable){if(!v.getAttribute('src')&&!playerMediaError)v.src='/api/preview/'+id;$('playerMedia').hidden=playerMediaError;download.hidden=!!data.backup_playback;download.href='/api/download/'+id;}
     else{$('playerMedia').hidden=true;download.hidden=true;if(v.getAttribute('src')){v.removeAttribute('src');v.load()}}
-    updateTranscriptPanel(data,id);renderHighlights(data.highlights||[]);const resume=$('resumePlayback');resume.hidden=!data.playable||!(data.playback_position>2)||playerPlayed;resume.textContent='Resume '+fmtClock(data.playback_position);renderViewerData();renderPlayerBackup(data,id);
-  }catch(e){if(current()){playerFetchFailed=true;$('viewerFetchError').textContent=playerData?'Refresh failed — showing the last successful observation history. Retrying…':'Viewer analytics could not load. Retrying…';$('viewerFetchError').hidden=false;if(!playerData)$('viewerChartBox').textContent='Viewer analytics unavailable'}}
+    updateTranscriptPanel(data,id);renderHighlights(data.highlights||[]);const resume=$('resumePlayback');resume.hidden=!data.playable||!(data.playback_position>2)||playerPlayed;resume.textContent='Resume '+fmtClock(data.playback_position);renderMediaDetails(data);renderViewerData();renderPlayerBackup(data,id);
+  }catch(e){if(current()){playerFetchFailed=true;$('viewerFetchError').textContent=playerData?'Refresh failed — showing the last successfully loaded recording details. Retrying…':'Recording details could not load. Retrying…';$('viewerFetchError').hidden=false;if(!playerData){$('viewerChartBox').textContent='Viewer analytics unavailable';renderMediaDetails(null,'Media details could not load. Retrying…')}}}
   finally{if(playerRequest===token)playerRequest=null}
 }
 let transcriptRequest=0,transcriptGlobalRequest=0,transcriptNextOffset=null,transcriptEngine=null,transcriptRendered=null;
@@ -958,8 +985,9 @@ function renderLikesData(){
   const rate=n=>Number.isFinite(n)?n.toLocaleString(undefined,{maximumFractionDigits:2}):'—';
   $('likesPeakLabel').textContent='Peak '+label;$('likesAverageLabel').textContent='Average '+label;
   $('likesPeak').textContent=rate(likes.peak?.[unit]);$('likesAverage').textContent=rate(likes.average_per_minute==null?null:likes.average_per_minute/(unit==='per_second'?60:1));$('likesObserved').textContent=fmtViews(likes.observed_likes);
-  $('likesCoverage').textContent=`${likes.observations} total readings · ${fmtClock(likes.covered_seconds)} measured intervals`+(likes.latest_total!=null?` · Last reported room total: ${fmtViews(likes.latest_total)} likes`:'');
-  if(!windows.length){$('likesChart').className='viewer-empty';$('likesChart').textContent='No like rates collected yet. Two valid readings are needed; older recordings cannot be backfilled.';$('likesMoments').textContent='';return}
+  const refused=viewerAccessRefused(d);
+  $('likesCoverage').textContent=`${likes.observations} total readings · ${fmtClock(likes.covered_seconds)} measured intervals`+(likes.latest_total!=null?` · Last reported room total: ${fmtViews(likes.latest_total)} likes`:'')+(refused?' · Room-count sampling stopped after access refusal.':'');
+  if(!windows.length){$('likesChart').className='viewer-empty';$('likesChart').textContent=refused?'No measured like rates before room-count sampling stopped. Two valid readings are needed.':'No like rates collected yet. Two valid readings are needed; older recordings cannot be backfilled.';$('likesMoments').textContent='';return}
   const box=$('likesChart');box.className='';const width=Math.max(280,Math.round(box.clientWidth||800)),height=170,left=58,right=12,top=12,bottom=30,plotW=width-left-right,plotH=height-top-bottom,end=Math.max(1,d.elapsed_seconds||0,windows.at(-1).end),max=Math.max(1,...windows.map(w=>w[unit]));
   const x=t=>left+plotW*t/end,y=n=>top+plotH*(1-n/max);
   const grid=[0,max/2,max].map(n=>`<line x1="${left}" x2="${width-right}" y1="${y(n)}" y2="${y(n)}" stroke="var(--line2)"/><text x="${left-6}" y="${y(n)+4}" text-anchor="end" font-size="11" fill="var(--dim)">${rate(n)}</text>`).join('')+[0,.5,1].map(f=>`<text x="${x(end*f)}" y="${height-8}" text-anchor="${f===0?'start':f===1?'end':'middle'}" font-size="11" fill="var(--dim)">${fmtClock(end*f)}</text>`).join('');
@@ -989,15 +1017,17 @@ function renderEngagementData(){
   for(const w of [...rows].sort((a,b)=>b[metric]/(b.end-b.start)-a[metric]/(a.end-a.start)).slice(0,5)){const b=document.createElement('button');b.className='peak-row';const label=document.createElement('span');label.textContent=fmtClock(w.start)+' – '+fmtClock(w.end)+' · '+fmt(w[metric])+' '+metric;const value=document.createElement('b');value.textContent=fmt(w[metric]*60/(w.end-w.start))+'/min';b.append(label,value);b.onclick=()=>seekObservation(w.start);peaks.append(b)}
 }
 function renderViewerData(){
-  const d=playerData;if(!d)return;renderLikesData();renderEngagementData();const summary=d.summary||{},samples=d.samples||[],video=$('playerVideo');
+  const d=playerData;if(!d)return;renderLikesData();renderEngagementData();const summary=d.summary||{},samples=d.samples||[],video=$('playerVideo'),refused=viewerAccessRefused(d);
   $('statPeak').textContent=fmtViews(summary.peak_viewers);$('statAvg').textContent=fmtViews(summary.average_viewers);$('statSamples').textContent=(summary.samples||0).toLocaleString();
   const interval=d.interval_seconds||30,elapsed=Math.max(0,d.elapsed_seconds||0,samples.at(-1)?.seconds||0),expected=Math.max(1,Math.ceil(elapsed/interval));
-  $('chartSample').textContent=d.status==='finalizing'?'Finalizing media…':`Target: every ${interval}s`;
+  $('chartSample').textContent=refused?'Sampling stopped':d.status==='finalizing'?'Finalizing media…':`Target: every ${interval}s`;
+  const refusal=$('viewerRefusal'),notice=refused?'The provider refused viewer access. Viewer sampling stopped for this recording. Previously measured observations remain available; unmeasured periods are unknown.':'';
+  if(refusal.textContent!==notice)refusal.textContent=notice;refusal.hidden=!refused;
   const attempts=d.viewer_attempts,misses=d.viewer_misses;
-  const coverage=elapsed>=interval?`${samples.length} of ~${expected} target observations`:`${samples.length} observations`;
+  const coverage=refused?`${samples.length} measured observations`:elapsed>=interval?`${samples.length} of ~${expected} target observations`:`${samples.length} observations`;
   $('viewerCoverage').textContent=coverage+(attempts!=null?` · ${misses||0} unavailable of ${attempts} completed checks`:' · historical attempt data unavailable')+(elapsed>=interval&&samples.length/expected<.5?' · Sparse data — peak and average may not represent this recording.':'');
   $('jumpPeak').disabled=!(d.playable&&!playerMediaError&&summary.peak_seconds!=null&&(!Number.isFinite(d.media_duration_seconds)||summary.peak_seconds<=d.media_duration_seconds));
-  if(!samples.length){$('viewerChartBox').className='viewer-empty';$('viewerChartBox').textContent='No concurrent viewer data collected. Older recordings cannot be backfilled; live platforms may not report counts.';$('peakList').textContent='No measured peaks yet.';return}
+  if(!samples.length){$('viewerChartBox').className='viewer-empty';$('viewerChartBox').textContent=refused?'No viewer observations were collected before access was refused.':'No concurrent viewer data collected. Older recordings cannot be backfilled; live platforms may not report counts.';$('peakList').textContent='No measured peaks.';return}
   const width=Math.max(280,Math.round($('viewerChartBox').clientWidth||800)),height=200,left=width<450?42:56,right=12,top=18,bottom=35,plotW=width-left-right,plotH=height-top-bottom;
   const end=Math.max(1,elapsed),max=Math.max(1,...samples.map(p=>p.viewers));
   const x=t=>left+plotW*t/end,y=n=>top+plotH*(1-n/max);

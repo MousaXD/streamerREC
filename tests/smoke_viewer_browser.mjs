@@ -34,6 +34,13 @@ try {
       playerData.engagement={input_enabled:true,windows:[{start:15,end:30,gifts:3,likes:null}],summary:{gifts:{total:3,per_minute:12,peak_per_minute:12,covered_seconds:15}}};
       $('engagementMetric').value='gifts';renderEngagementData();checks.engagement=$('engagementTotal').textContent==='3'&&$('engagementRate').textContent==='12'&&$('engagementChart').querySelectorAll('rect').length===1;
       $('engagementMetric').value='likes';renderEngagementData();checks.missingEngagement=$('engagementTotal').textContent==='—'&&$('engagementChart').textContent.includes('No received event data');
+      playerData.viewer_miss_reasons={access_refused:1};playerData.viewer_attempts=9;playerData.viewer_misses=1;renderViewerData();
+      checks.refusal=!$('viewerRefusal').hidden&&$('viewerRefusal').textContent.includes('sampling stopped for this recording')&&$('chartSample').textContent==='Sampling stopped'&&$('statPeak').textContent==='166'&&!!$('viewerChart')&&$('viewerCoverage').textContent.includes('8 measured observations')&&!$('viewerCoverage').textContent.includes('target observations');
+      const refusedCard=card({id:'fixture-channel',display_name:'Fixture',is_live:true,rec_status:'recording',viewer_access_refused:true,viewer_age_seconds:1,viewer_count:123,viewer_peak:166});
+      checks.refusedChannel=refusedCard.includes('Viewer sampling stopped: access refused')&&refusedCard.includes('Observed peak 166')&&visibleViewerCount({viewer_access_refused:true,viewer_age_seconds:1,viewer_count:123})===null;
+      playerData.samples=[];playerData.summary={};renderViewerData();
+      checks.refusalWithoutSamples=$('viewerChartBox').textContent.includes('before access was refused')&&$('statPeak').textContent==='—'&&$('statSamples').textContent==='0'&&!$('viewerChart');
+      delete playerData.viewer_miss_reasons;renderViewerData();checks.ordinaryMissing=$('viewerRefusal').hidden&&!$('viewerRefusal').textContent&&$('viewerChartBox').textContent.includes('No concurrent viewer data collected');
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}
@@ -42,5 +49,5 @@ try {
   const result=spawnSync(process.env.CHROME_BIN||'google-chrome',['--headless','--disable-gpu','--no-sandbox','--disable-background-networking','--no-first-run','--no-default-browser-check','--user-data-dir='+join(dir,'profile'),'--window-size=1069,915','--virtual-time-budget=2000','--dump-dom',pathToFileURL(path).href],{encoding:'utf8',timeout:20000,maxBuffer:8*1024*1024});
   const checks=result.stdout?.match(/data-viewer-checks="([^"]*)"/)?.[1];
   if(result.status!==0||!result.stdout?.includes('data-viewer-smoke="PASS"')) throw Error('Browser viewer fixture failed: '+(checks||result.error||result.stderr?.slice(-500)));
-  console.log('Browser viewer layout, sparse coverage, gaps, stale and zero counts, like-rate units and selection: PASS');
+  console.log('Browser viewer layout, sparse coverage, gaps, stale and zero counts, like rates, refusal with and without samples: PASS');
 } finally {rmSync(dir,{recursive:true,force:true});}
