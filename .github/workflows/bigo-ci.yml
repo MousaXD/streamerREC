@@ -128,7 +128,11 @@ jobs:
         run: |
           set -euo pipefail
           contract=$(mktemp -d "$RUNNER_TEMP/signer-contract.XXXXXXXX")
-          chmod 755 "$contract"
+          # The builder runs as UID 0 with all capabilities dropped. It cannot
+          # override permissions on the runner-owned bind mount. Give only
+          # this disposable synthetic fixture directory to that UID.
+          sudo chown 0:0 "$contract"
+          sudo chmod 755 "$contract"
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
             --cpus 2 --memory 8g --memory-swap 8g --pids-limit 512 \
             --mount type=bind,source="$contract",target=/contract \
