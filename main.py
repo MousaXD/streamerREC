@@ -50,7 +50,7 @@ from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
 from live_features import validate_viewer_refusal, extractor_viewer_refusal
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
     viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status,
-    add_like_sample, like_analytics)
+    add_like_sample, like_analytics, MAX_SAMPLES)
 from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
@@ -4644,7 +4644,6 @@ def _local_collector_target(rec_id):
     return rec,min(now,last_media)-rec["media_started_at"]
 
 
-@app.get("/api/engagement/targets")
 async def engagement_targets():
     """Only authenticated, opted-in local collectors may discover active rooms."""
     if not settings.get("engagement_input"):
@@ -4662,7 +4661,38 @@ async def engagement_targets():
     return {"targets":targets}
 
 
+@app.get("/api/engagement/targets")
+async def engagement_targets_http(request: Request):
+    _require_maintenance_auth(request)
+    return await engagement_targets()
+
+
+async def _local_collector_json(request, model):
+    if request.headers.get("content-type","").split(";")[0].lower()!="application/json":
+        raise HTTPException(415,"JSON required")
+    body=bytearray()
+    async for chunk in request.stream():
+        if len(body)+len(chunk)>64*1024:
+            raise HTTPException(413,"Local collector batch exceeds 64 KiB")
+        body.extend(chunk)
+    try:
+        return model.model_validate_json(bytes(body))
+    except (ValueError,TypeError,RecursionError):
+        raise HTTPException(400,"Invalid local collector batch") from None
+
+
 @app.post("/api/recordings/{rec_id}/engagement")
+async def ingest_engagement_http(rec_id: str, request: Request):
+    _require_maintenance_auth(request)
+    rec,_=_local_collector_target(rec_id)
+    req=await _local_collector_json(request,EngagementInput)
+    _require_maintenance_auth(request)
+    current,_=_local_collector_target(rec_id)
+    if current is not rec:
+        raise HTTPException(409,"Recording changed")
+    return await ingest_engagement(rec_id,req)
+
+
 async def ingest_engagement(rec_id: str, req: EngagementInput):
     rec,elapsed=_local_collector_target(rec_id)
     old=rec.get("engagement_windows",[])
@@ -4687,6 +4717,11 @@ async def ingest_engagement(rec_id: str, req: EngagementInput):
     return {"accepted":len(pending),"duplicates":len(rows)-len(pending)}
 
 
+# Leave at least half of each native sample budget available to platform probes.
+LOCAL_AUDIENCE_MAX_SAMPLES=MAX_SAMPLES//2
+LOCAL_AUDIENCE_MIN_INTERVAL=5
+
+
 class AudienceObservation(BaseModel):
     model_config = {"extra": "forbid", "strict": True}
     seconds: float = Field(ge=0, allow_inf_nan=False)
@@ -4706,29 +4741,27 @@ async def ingest_audience(rec_id: str, request: Request):
     """Accept separately authorized gauges; never use them to authorize a room."""
     _require_maintenance_auth(request)
     rec,_=_local_collector_target(rec_id)
-    if request.headers.get("content-type","").split(";")[0].lower()!="application/json":
-        raise HTTPException(415,"JSON required")
-    body=bytearray()
-    async for chunk in request.stream():
-        if len(body)+len(chunk)>64*1024:
-            raise HTTPException(413,"Audience batch exceeds 64 KiB")
-        body.extend(chunk)
+    req=await _local_collector_json(request,AudienceInput)
     _require_maintenance_auth(request)
     current,elapsed=_local_collector_target(rec_id)
     if current is not rec:
         raise HTTPException(409,"Recording changed")
-    try:
-        req=AudienceInput.model_validate_json(bytes(body))
-    except (ValueError,TypeError,RecursionError):
-        raise HTTPException(400,"Invalid audience observations") from None
     if req.confirm is not True:
         raise HTTPException(400,"Explicit authorization required")
     if req.room_id!=rec["viewer_room_id"]:
         raise HTTPException(409,"Audience room changed")
     staged=dict(rec)
     keys=("viewer_samples","like_samples")
+    source_tags={"viewer_samples":("source","trusted_local_collector"),
+                 "like_samples":("field","trusted_local_collector.total_likes")}
+    by_time,local_count,local_last={},{},{}
     for k in keys:
         staged[k]=list(rec.get(k,[]))
+        by_time[k]={p["seconds"]:p for p in staged[k]}
+        tag,tag_value=source_tags[k]
+        local=[p["seconds"] for p in staged[k] if p.get(tag)==tag_value]
+        local_count[k]=len(local)
+        local_last[k]=local[-1] if local else None
     accepted=duplicates=0
     previous_seconds=-1
     for item in req.observations:
@@ -4747,7 +4780,7 @@ async def ingest_audience(rec_id: str, request: Request):
             if value is None:
                 continue
             points=staged[key]
-            match=next((p for p in reversed(points) if abs(p["seconds"]-seconds)<1e-6),None)
+            match=by_time[key].get(seconds)
             if match is not None:
                 if match.get(metric)!=value or match.get("room_id")!=req.room_id or match.get(tag)!=tag_value:
                     raise HTTPException(409,"Conflicting audience observation")
@@ -4755,12 +4788,19 @@ async def ingest_audience(rec_id: str, request: Request):
                 continue
             if points and seconds<=points[-1]["seconds"]:
                 raise HTTPException(409,"Audience observation is out of order")
+            if local_count[key]>=LOCAL_AUDIENCE_MAX_SAMPLES:
+                raise HTTPException(409,"Local audience sample budget reached")
+            if local_last[key] is not None and seconds-local_last[key]<LOCAL_AUDIENCE_MIN_INTERVAL-1e-6:
+                raise HTTPException(409,"Local audience observations must be at least five seconds apart per metric")
             if key=="viewer_samples":
                 ok=add_viewer_sample(staged,value,observed_at,source=tag_value,room_id=req.room_id)
             else:
                 ok=add_like_sample(staged,value,observed_at,req.room_id,field=tag_value)
             if not ok:
                 raise HTTPException(409,"Audience recording limit reached")
+            local_count[key]+=1
+            local_last[key]=seconds
+            by_time[key][seconds]=points[-1]
             accepted+=1
     if accepted:
         original={k:rec[k] for k in keys if k in rec}

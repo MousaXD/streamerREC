@@ -327,3 +327,31 @@ class TrustedChatTests(ChatApiTests):
             self.assertEqual((await call("/api/recordings/r/audience-observations",{
                 "confirm":True,"room_id":"123","observations":[{"seconds":50,"viewers":30}]}))[0],409)
             self.assertEqual([p["viewers"] for p in self.rec["viewer_samples"]],[11,12])
+
+    async def test_audience_sampling_budget_and_cadence(self):
+        with self.assertRaises(main.HTTPException) as err:
+            await self.audience(rows=[{"seconds":30,"viewers":1},{"seconds":31,"viewers":2}])
+        self.assertEqual(err.exception.status_code,409)
+        self.assertNotIn("viewer_samples",self.rec)
+        with patch.object(main,"LOCAL_AUDIENCE_MAX_SAMPLES",1):
+            await self.audience(rows=[{"seconds":30,"viewers":1}])
+            self.assertEqual(await self.audience(rows=[{"seconds":30,"viewers":1}]),{"accepted":0,"duplicates":1})
+            with self.assertRaises(main.HTTPException) as err:
+                await self.audience(rows=[{"seconds":40,"viewers":2}])
+            self.assertEqual(err.exception.status_code,409)
+            self.assertTrue(main.add_viewer_sample(self.rec,3,self.rec["media_started_at"]+50,source="tiktok-room-info",room_id="123"))
+        self.assertEqual([p["viewers"] for p in self.rec["viewer_samples"]],[1,3])
+
+    async def test_collector_http_requires_account_and_caps_counts_body(self):
+        with patch.object(main,"HARDENED",False),patch.object(main,"_load_account",return_value=None):
+            for fn in (lambda:main.engagement_targets_http(request()),lambda:main.ingest_engagement_http("r",request({"windows":[]}))):
+                with self.assertRaises(main.HTTPException) as err:await fn()
+                self.assertEqual(err.exception.status_code,401)
+        with self.assertRaises(main.HTTPException) as err:
+            await main.ingest_engagement_http("r",request({"windows":[],"extra":"x"*65536}))
+        self.assertEqual(err.exception.status_code,413)
+        with self.assertRaises(main.HTTPException) as err:
+            await main.ingest_engagement_http("r",request({"windows":[{"private":"PRIVATE_FIXTURE"}]}))
+        self.assertEqual(err.exception.status_code,400)
+        self.assertNotIn("PRIVATE_FIXTURE",err.exception.detail)
+        self.assertNotIn("engagement_windows",self.rec)

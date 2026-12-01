@@ -116,12 +116,16 @@ viewers. Gauges are not engagement deltas: received likes and cumulative
 likes remain separate, and rates do not bridge sources. Exact repeated
 observations from the same source are idempotent within the accepted time
 window. Conflicting or out-of-order observations reject the entire batch.
-A response counts individual accepted/duplicate metric observations, not
-rows. A failed durable save restores both previous sample arrays. Source
+Per metric, new local samples must be at least five seconds apart and
+are capped at half of the native viewer sample budget (20,160 samples).
+This leaves capacity for independent platform samples. A response counts
+individual accepted/duplicate metric observations, not rows. A failed durable save restores both previous sample arrays. Source
 labels distinguish local observations from independent metadata probes.
 No credentials or provider event payloads are accepted.
 
-Both the target list and all three local input routes enforce the shared
-collector gate. No production settings are changed by installation.
+Both the target list and all three local input routes require an actual
+configured account and authenticated session, even in legacy guest mode,
+and enforce the shared collector gate. Count and audience requests are
+limited to 64 KiB before JSON parsing; chat requests are limited to 128 KiB. No production settings are changed by installation.
 No working live provider is bundled; permission and actual event delivery
 must be established before using the interface.
