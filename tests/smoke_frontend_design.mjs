@@ -42,7 +42,10 @@ try {
     if(path==='/api/operations/maintenance')return json({enabled:false,ready:false,generation:0,active_recordings:2,finalizing_recordings:0,backup_running:false,transcription_running:false,clips_running:0});
     if(path==='/api/disk')return json({total:10000000000,free:5000000000,recordings_bytes:1000000000});
     if(path==='/api/cookies')return json([]);
-    if(path==='/api/platform-accounts')return json([]);
+    if(path==='/api/platform-accounts')return json([
+      {platform:'tiktok',label:'TikTok Live',login_url:'https://www.tiktok.com/login',session_stored:true,session_available:true,local_status:'ready',updated_at:123,usable_cookies:19,login_cookie_hint:true,default_channels:3,override_channels:1,last_checks:{viewer:{status:'access_refused',checked_at:456,refusal:{origin:'upstream_http',stage:'user_room',status:403}}}},
+      {platform:'bigo',label:'BIGO Live',login_url:'https://www.bigo.tv/',session_stored:true,session_available:false,local_status:'refresh_needed',updated_at:123,usable_cookies:0,last_checks:{}}
+    ]);
     if(path==='/api/library')return json({accounts:[]});
     if(path.startsWith('/api/library/accounts/page?'))return json({accounts:[],total:0,page:0,page_size:48,pages:1,totals:{recordings:0,live_recordings:0,clips:0,unknown_durations:0,backup_only:0,bytes:0,local_bytes:0,duration_seconds:0},platforms:[]});
     if(path==='/api/backup')return json({destination:'',worker_available:true,counts:{},recordings:[],progress:{running:false},auto_sync:false,interval_minutes:30});
@@ -118,6 +121,14 @@ try {
             for(const pane of panes){
               const tab=document.querySelector('[data-pane="'+pane+'"]');reachable(tab,'settings tab '+pane,width);tab.click();await pause();
               check(visible($('pane-'+pane)),'settings pane '+pane+' not reachable');
+              if(pane==='accounts'){
+                await until(()=>$('platformAccounts').querySelectorAll('.platform-account').length===2,'platform cards');
+                const t=$('platformAccounts').querySelector('[data-platform=tiktok]'),b=$('platformAccounts').querySelector('[data-platform=bigo]');
+                check(t.textContent.includes('login unverified')&&t.textContent.includes('19 usable cookies')&&t.textContent.includes('HTTP 403')&&t.textContent.includes('Anonymous only'),'TikTok status evidence');
+                check(b.textContent.includes('Refresh needed'),'expired session status');
+                check(t.querySelector('button').getAttribute('onclick')==='connectAccount("tiktok")','connect handler');
+                horizontal(t,'TikTok status card',width);horizontal(b,'BIGO status card',width);reachable($('platformRefresh'),'check sessions',width);
+              }
               check(panes.filter(p=>visible($('pane-'+p))).length===1,'multiple settings panes visible');
               horizontal($('pane-'+pane),'settings pane '+pane,width);
               // Upload controls intentionally use hidden native file inputs;

@@ -467,8 +467,16 @@ def _platform_cookie_name(platform: str) -> str:
     return f"platform-{platform}.txt"
 
 
+# Session diagnostics are process-local, revision-bound and contain no credentials.
+_platform_probe_evidence = {}
+
+
+def _cookie_revision(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 @contextmanager
-def _cookie_snapshot(url: str, name: str = ""):
+def _cookie_snapshot(url: str, name: str = "", *, evidence=None):
     platform = platform_key(url)
     selected = name
     if not selected and platform:
@@ -488,7 +496,11 @@ def _cookie_snapshot(url: str, name: str = ""):
             if path.stat().st_size > 1024 * 1024:
                 raise ValueError("Cookie file exceeds size limit")
             try:
-                content = scoped_cookie_text(platform, parse_netscape_cookies(path.read_text(encoding="utf-8-sig")))
+                with path.open("r", encoding="utf-8-sig") as source:
+                    revision = _cookie_revision(os.fstat(source.fileno()))
+                    content = scoped_cookie_text(platform, parse_netscape_cookies(source.read(1024 * 1024 + 1)))
+                if evidence is not None and path.name == _platform_cookie_name(platform):
+                    evidence.update(platform=platform, revision=revision)
             except ValueError:
                 # An expired/other-platform session must not break public capture.
                 yield ""
@@ -1171,95 +1183,132 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
                      viewer_only: bool = False, room_id: str | None = None) -> dict:
     """Use normal supported extractors; distinguish unknown from offline."""
     proxy = _effective_proxy(proxy)
-    with _cookie_snapshot(url, cookies_file) as cookie_path:
-        if is_bigo_url(url):
-            info = await _bigo_info(url, proxy, cookie_path)
-            if info.get("alive") and not info.get("hls_src") and not viewer_only:
-                raise BigoError("BIGO live room returned no HLS stream")
-            live = bool(info.get("alive") and (viewer_only or info.get("hls_src")))
-            return {"is_live": live, "viewer_count": viewer_count(info.get("concurrent_view_count")) if live else None, "observed_at": time.time(),
-                    "viewer_source": "bigo-room", "room_id": str(info.get("room_id") or ""),
-                    "stream_title": info.get("stream_title"), "_bigo_resolution": None if viewer_only else _bigo_resolution(url, proxy, cookie_path, info)}
-        if not HARDENED and re.search(r"chaturbate\.com", url, re.I):
-            result = await _check_chaturbate_live(url, proxy=proxy)
-            if result is not None:
-                return {"is_live": result, "viewer_count": None, "observed_at": time.time()}
-        direct = None
-        if viewer_only and platform_key(url) == "tiktok":
-            direct = await probe_tiktok_viewers(url, proxy, cookie_path, room_id=room_id, timeout=12)
-            if direct.get("viewer_status") == "access_refused" or direct.get("viewer_count") is not None or direct.get("live_check_status") == "offline":
-                return direct
-            alternate = await probe_tiktok_user_room(url, proxy, cookie_path, room_id=room_id or direct.get("room_id"))
-            if alternate.get("viewer_status") in ("access_refused", "room_changed"):
-                # A confirmed room change must not trigger another extractor for the old recording.
-                return alternate
-            if alternate.get("viewer_count") is not None or alternate.get("live_check_status") == "offline":
-                if (alternate.get("is_live") and direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None):
-                    alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
-                return alternate
-            if alternate.get("is_live") and (not direct.get("is_live") or (
-                    direct.get("room_id") == alternate.get("room_id") and
-                    alternate.get("verified_room_observed_at") is not None and
-                    direct.get("verified_room_observed_at") is None)):
-                # Preserve independent room evidence without dropping a measured like total.
-                if direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None:
-                    alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
-                direct = alternate
-        cmd = ["yt-dlp", "--dump-single-json", "--skip-download",
-               "--socket-timeout", "8" if viewer_only else "20", "--playlist-items", "1"]
-        if viewer_only:
-            # Obtain metadata even when no video formats can be resolved.
-            cmd += ["--ignore-no-formats-error", "--retries", "0", "--extractor-retries", "0"]
-        cmd += [*_yt_dlp_options(proxy, cookie_path), "--", url]
-        proc = None
-        data = None
-        status, message = "unknown", "Live check could not complete. Automatic checks will continue."
+    evidence = {}
+    with _cookie_snapshot(url, cookies_file, evidence=evidence) as cookie_path:
         try:
-            # Viewer-only calls already own a dedicated bounded slot.
-            async with (nullcontext() if viewer_only else _proc_semaphore):
-                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE, **_subprocess_kwargs())
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15 if viewer_only else 35)
-            try:
-                data = json.loads(stdout) if stdout and proc.returncode == 0 else None
-            except (ValueError, TypeError):
-                data = None
-            status, message = live_probe_status(url, data, proc.returncode, stderr)
-            if viewer_only and platform_key(url) == "tiktok" and proc.returncode != 0:
-                refusal = extractor_viewer_refusal(stderr)
-                if refusal:
-                    # An explicit refusal is terminal even if an earlier probe
-                    # returned usable room identity but no count.
-                    return {"is_live": False, "viewer_count": None, "observed_at": time.time(),
-                            "live_check_status": "unknown", "viewer_status": "access_refused",
-                            "viewer_source": "yt-dlp", "viewer_refusal": refusal, "room_id": room_id}
-        except asyncio.CancelledError:
+            result = await _probe_live_with_cookie(url, proxy, cookie_path, allow_fallback=allow_fallback,
+                                                   viewer_only=viewer_only, room_id=room_id)
+        except BigoLoginRequired:
+            _note_platform_probe(evidence, viewer_only, "login_required")
             raise
-        except Exception as exc:
-            logger.debug("Live probe failed: %s", type(exc).__name__)
-        finally:
-            if proc is not None and proc.returncode is None:
-                _kill_proc(proc.pid, force=True)
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2)
-                except (asyncio.TimeoutError, OSError):
-                    pass
-        if status == "unknown" and allow_fallback and platform_key(url) == "tiktok":
-            fallback = await _probe_tiktok_streamlink(url, proxy, cookie_path)
-            if fallback:
-                return fallback
-        live = status == "live"
-        count = viewer_count(data.get("concurrent_view_count")) if live else None
-        if direct and direct.get("is_live") and (count is None or (direct.get("room_id") and str(data.get("id") or "") != direct["room_id"])):
+        except Exception:
+            _note_platform_probe(evidence, viewer_only, "unverified")
+            raise
+        status = ("access_refused" if result.get("viewer_status") == "access_refused" else
+                  "metadata_received" if result.get("is_live") or result.get("live_check_status") == "offline" else
+                  "unverified")
+        _note_platform_probe(evidence, viewer_only, status, result.get("viewer_refusal"))
+        return result
+
+
+def _note_platform_probe(evidence, viewer_only, status, refusal=None):
+    if not evidence:
+        return
+    try:
+        path = _cookie_path(_platform_cookie_name(evidence["platform"]))
+        if not path or _cookie_revision(path.stat()) != evidence["revision"]:
+            return
+    except (OSError, ValueError):
+        return
+    detail = None
+    if status == "access_refused":
+        try:
+            detail = validate_viewer_refusal(refusal)
+        except ValueError:
+            pass
+    _platform_probe_evidence[(evidence["platform"], "viewer" if viewer_only else "monitor")] = {
+        "revision": evidence["revision"], "status": status, "checked_at": time.time(), "refusal": detail}
+
+
+async def _probe_live_with_cookie(url, proxy, cookie_path, *, allow_fallback, viewer_only, room_id):
+    if is_bigo_url(url):
+        info = await _bigo_info(url, proxy, cookie_path)
+        if info.get("alive") and not info.get("hls_src") and not viewer_only:
+            raise BigoError("BIGO live room returned no HLS stream")
+        live = bool(info.get("alive") and (viewer_only or info.get("hls_src")))
+        return {"is_live": live, "viewer_count": viewer_count(info.get("concurrent_view_count")) if live else None, "observed_at": time.time(),
+                "viewer_source": "bigo-room", "room_id": str(info.get("room_id") or ""),
+                "stream_title": info.get("stream_title"), "_bigo_resolution": None if viewer_only else _bigo_resolution(url, proxy, cookie_path, info)}
+    if not HARDENED and re.search(r"chaturbate\.com", url, re.I):
+        result = await _check_chaturbate_live(url, proxy=proxy)
+        if result is not None:
+            return {"is_live": result, "viewer_count": None, "observed_at": time.time()}
+    direct = None
+    if viewer_only and platform_key(url) == "tiktok":
+        direct = await probe_tiktok_viewers(url, proxy, cookie_path, room_id=room_id, timeout=12)
+        if direct.get("viewer_status") == "access_refused" or direct.get("viewer_count") is not None or direct.get("live_check_status") == "offline":
             return direct
-        return {"is_live": live, "viewer_count": count,
-                "observed_at": time.time(), "live_check_status": status, "live_check_message": message,
-                "capture_engine": "yt-dlp" if live else None, "viewer_source": "yt-dlp",
-                "room_id": str(data.get("id") or "") if live and platform_key(url) == "tiktok" else "",
-                "verified_room_observed_at": direct.get("verified_room_observed_at") if direct and live and direct.get("room_id") == str(data.get("id") or "") else None,
-                "like_total": direct.get("like_total") if direct and live and direct.get("room_id") == str(data.get("id") or "") else None,
-                "like_field": direct.get("like_field") if direct else None,
-                "like_observed_at": direct.get("like_observed_at") if direct else None}
+        alternate = await probe_tiktok_user_room(url, proxy, cookie_path, room_id=room_id or direct.get("room_id"))
+        if alternate.get("viewer_status") in ("access_refused", "room_changed"):
+            # A confirmed room change must not trigger another extractor for the old recording.
+            return alternate
+        if alternate.get("viewer_count") is not None or alternate.get("live_check_status") == "offline":
+            if (alternate.get("is_live") and direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None):
+                alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
+            return alternate
+        if alternate.get("is_live") and (not direct.get("is_live") or (
+                direct.get("room_id") == alternate.get("room_id") and
+                alternate.get("verified_room_observed_at") is not None and
+                direct.get("verified_room_observed_at") is None)):
+            # Preserve independent room evidence without dropping a measured like total.
+            if direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None:
+                alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
+            direct = alternate
+    cmd = ["yt-dlp", "--dump-single-json", "--skip-download",
+           "--socket-timeout", "8" if viewer_only else "20", "--playlist-items", "1"]
+    if viewer_only:
+        # Obtain metadata even when no video formats can be resolved.
+        cmd += ["--ignore-no-formats-error", "--retries", "0", "--extractor-retries", "0"]
+    cmd += [*_yt_dlp_options(proxy, cookie_path), "--", url]
+    proc = None
+    data = None
+    status, message = "unknown", "Live check could not complete. Automatic checks will continue."
+    try:
+        # Viewer-only calls already own a dedicated bounded slot.
+        async with (nullcontext() if viewer_only else _proc_semaphore):
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE, **_subprocess_kwargs())
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15 if viewer_only else 35)
+        try:
+            data = json.loads(stdout) if stdout and proc.returncode == 0 else None
+        except (ValueError, TypeError):
+            data = None
+        status, message = live_probe_status(url, data, proc.returncode, stderr)
+        if viewer_only and platform_key(url) == "tiktok" and proc.returncode != 0:
+            refusal = extractor_viewer_refusal(stderr)
+            if refusal:
+                # An explicit refusal is terminal even if an earlier probe
+                # returned usable room identity but no count.
+                return {"is_live": False, "viewer_count": None, "observed_at": time.time(),
+                        "live_check_status": "unknown", "viewer_status": "access_refused",
+                        "viewer_source": "yt-dlp", "viewer_refusal": refusal, "room_id": room_id}
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("Live probe failed: %s", type(exc).__name__)
+    finally:
+        if proc is not None and proc.returncode is None:
+            _kill_proc(proc.pid, force=True)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            except (asyncio.TimeoutError, OSError):
+                pass
+    if status == "unknown" and allow_fallback and platform_key(url) == "tiktok":
+        fallback = await _probe_tiktok_streamlink(url, proxy, cookie_path)
+        if fallback:
+            return fallback
+    live = status == "live"
+    count = viewer_count(data.get("concurrent_view_count")) if live else None
+    if direct and direct.get("is_live") and (count is None or (direct.get("room_id") and str(data.get("id") or "") != direct["room_id"])):
+        return direct
+    return {"is_live": live, "viewer_count": count,
+            "observed_at": time.time(), "live_check_status": status, "live_check_message": message,
+            "capture_engine": "yt-dlp" if live else None, "viewer_source": "yt-dlp",
+            "room_id": str(data.get("id") or "") if live and platform_key(url) == "tiktok" else "",
+            "verified_room_observed_at": direct.get("verified_room_observed_at") if direct and live and direct.get("room_id") == str(data.get("id") or "") else None,
+            "like_total": direct.get("like_total") if direct and live and direct.get("room_id") == str(data.get("id") or "") else None,
+            "like_field": direct.get("like_field") if direct else None,
+            "like_observed_at": direct.get("like_observed_at") if direct else None}
 
 
 def _remember_capture_engine(ch: dict, info: dict):
@@ -5529,23 +5578,50 @@ def _prune_pairings():
             _platform_pairings.pop(key, None)
 
 
+def _platform_session_status(key, cfg):
+    status = {"platform": key, "label": cfg["label"], "login_url": cfg["login"],
+              "session_stored": False, "session_available": False, "updated_at": None,
+              "local_status": "not_connected", "login_status": "unverified", "checked_at": time.time(),
+              "usable_cookies": 0, "login_cookie_hint": None, "last_checks": {},
+              "default_channels": 0, "override_channels": 0}
+    for ch in channels.values():
+        if platform_key(ch.get("url") or "") != key:
+            continue
+        if ch.get("cookies_file") and ch["cookies_file"] != _platform_cookie_name(key):
+            status["override_channels"] += 1
+        else:
+            status["default_channels"] += 1
+    try:
+        path = _cookie_path(_platform_cookie_name(key))
+        if not path or not path.is_file():
+            return status
+        status.update(session_stored=True, local_status="refresh_needed")
+        with path.open("r", encoding="utf-8-sig") as source:
+            st = os.fstat(source.fileno())
+            status["updated_at"] = st.st_mtime
+            if st.st_size > 1024 * 1024:
+                return status
+            text = source.read(1024 * 1024 + 1)
+        usable = parse_netscape_cookies(scoped_cookie_text(key, parse_netscape_cookies(text)))
+        status.update(session_available=True, local_status="ready", usable_cookies=len(usable))
+        if key == "tiktok":
+            # A recognizable login-cookie name is only a local hint, not
+            # a successful authentication response or a verified identity.
+            status["login_cookie_hint"] = any(c["name"] in ("sessionid", "sessionid_ss", "sid_tt")
+                                              and bool(c["value"]) for c in usable)
+        for purpose in ("monitor", "viewer"):
+            check = _platform_probe_evidence.get((key, purpose))
+            if check and check["revision"] == _cookie_revision(st):
+                status["last_checks"][purpose] = {k: v for k, v in check.items() if k != "revision"}
+    except (ValueError, OSError, UnicodeError):
+        status["local_status"] = "refresh_needed"
+    return status
+
+
 @app.get("/api/platform-accounts")
 async def platform_accounts():
-    result = []
-    for key, cfg in PLATFORMS.items():
-        path = _cookie_path(_platform_cookie_name(key))
-        stored = bool(path and path.is_file())
-        available = False
-        if stored:
-            try:
-                if path.stat().st_size <= 1024 * 1024:
-                    scoped_cookie_text(key, parse_netscape_cookies(path.read_text(encoding="utf-8-sig")))
-                    available = True
-            except (ValueError, OSError, UnicodeError):
-                pass
-        result.append({"platform": key, "label": cfg["label"], "login_url": cfg["login"],
-                       "session_stored": stored, "session_available": available, "updated_at": path.stat().st_mtime if stored else None})
-    return result
+    # Local read only. No test login, upstream request, cookie value or file path.
+    return [_platform_session_status(key, cfg) for key, cfg in PLATFORMS.items()]
 
 
 @app.post("/api/platform-accounts/{platform}/pair")
