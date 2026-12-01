@@ -276,3 +276,54 @@ class TrustedChatTests(ChatApiTests):
                     {"seconds":1,"viewers":1,"user_id":"not accepted"}):
             with self.subTest(obs=obs),self.assertRaises(ValidationError):
                 main.AudienceInput(confirm=True,room_id="123",observations=[obs])
+
+    async def test_authenticated_asgi_pipeline_for_two_rooms(self):
+        # Real app routing and authentication; no network or upstream provider.
+        import asyncio
+        async def call(path, data=None, token=True):
+            payload=json.dumps(data).encode() if data is not None else b""
+            headers=[(b"host",b"localhost"),(b"content-type",b"application/json")]
+            if token:
+                headers.append((b"authorization",b"Bearer fixture-session"))
+            scope={"type":"http","asgi":{"version":"3.0","spec_version":"2.4"},
+                   "http_version":"1.1","method":"POST" if data is not None else "GET",
+                   "scheme":"http","path":path,"raw_path":path.encode(),"query_string":b"",
+                   "headers":headers,"server":("localhost",80),"client":("127.0.0.1",1234),"root_path":""}
+            sent=[];received=False
+            async def receive():
+                nonlocal received
+                if not received:
+                    received=True
+                    return {"type":"http.request","body":payload,"more_body":False}
+                await asyncio.Event().wait()
+            async def send(message): sent.append(message)
+            await asyncio.wait_for(main.app(scope,receive,send),3)
+            code=next(m["status"] for m in sent if m["type"]=="http.response.start")
+            return code,json.loads(b"".join(m.get("body",b"") for m in sent if m["type"]=="http.response.body"))
+        with patch.object(main,"HARDENED",True):
+            for rid,room,count in (("r","123",11),("s","456",21)):
+                base="/api/recordings/"+rid
+                gauges={"confirm":True,"room_id":room,"observations":[
+                    {"seconds":30,"viewers":count,"total_likes":100},
+                    {"seconds":45,"viewers":count+1,"total_likes":120}]}
+                counts={"windows":[{"start":30,"end":45,"room_id":room,"likes":10,
+                                   "gifts":count,"comments":1}]}
+                chat={"confirm":True,"room_id":room,"expected_revision":None,
+                      "comments":[{"seconds":40,"text":"room "+room}]}
+                for suffix,data in (("/audience-observations",gauges),("/engagement",counts),("/chat-replay/events",chat)):
+                    self.assertEqual((await call(base+suffix,data,token=False))[0],401)
+                    self.assertEqual((await call(base+suffix,data))[0],200)
+                code,view=await call(base+"/viewers")
+                self.assertEqual(code,200)
+                self.assertEqual(view["summary"]["peak_viewers"],count+1)
+                self.assertEqual(view["likes"]["observed_likes"],20)
+                self.assertEqual(view["engagement"]["summary"]["gifts"]["total"],count)
+                self.assertEqual(view["engagement"]["summary"]["likes"]["total"],10)
+                self.assertEqual(view["engagement"]["summary"]["comments"]["total"],1)
+                code,replay=await call(base+"/chat-replay")
+                self.assertEqual(code,200)
+                self.assertEqual(replay["comments"],chat["comments"])
+            self.rec["viewer_miss_reasons"]={"access_refused":1}
+            self.assertEqual((await call("/api/recordings/r/audience-observations",{
+                "confirm":True,"room_id":"123","observations":[{"seconds":50,"viewers":30}]}))[0],409)
+            self.assertEqual([p["viewers"] for p in self.rec["viewer_samples"]],[11,12])
