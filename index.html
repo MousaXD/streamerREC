@@ -803,6 +803,14 @@ header nav{gap:4px;min-width:0;margin:0}
       <div id="engagementMoments" class="peak-list"></div>
       <p class="chart-note">Received event counts, not platform-wide totals. Automatic collector intervals contain only metrics with observed events; their average is over those measured intervals, not the entire stream. Missing intervals and unmeasured metrics are not zero. Gift counts refer to completed gift units, not coin value or earnings. Separate from polled room-like totals.</p>
     </section>
+    <section class="player-section" id="chatReplayPanel" hidden>
+      <div class="chart-title"><h3>Chat replay</h3><span id="chatReplayCount">—</span></div>
+      <p class="chart-note">Local import only: use a chat export you are authorized to retain, in JSON array format [{"seconds":12.5,"text":"Hello"}]. Text only, no user IDs. Import does not recover uncollected comments or change measured engagement counts. Data stays in local metadata and its local snapshots, not recording cloud metadata or clips.</p>
+      <div class="backup-actions"><button class="btn btn-ghost" id="chatReplayImport" type="button" onclick="$('chatReplayFile').click()">Import chat JSON</button><input type="file" id="chatReplayFile" accept=".json,application/json" onchange="importChatReplayFile()" hidden><button class="btn btn-ghost" id="chatReplayDelete" type="button" onclick="removeChatReplay()" disabled>Remove local chat</button><button class="btn btn-ghost" id="chatReplayReload" type="button" onclick="loadChatReplay()">Reload</button></div>
+      <p class="chart-note" id="chatReplayNotice" role="status"></p>
+      <div class="backup-actions"><button class="btn btn-ghost" type="button" id="chatReplayPrev" onclick="browseChatReplay(-1)" disabled>Previous 30</button><button class="btn btn-ghost" type="button" id="chatReplayNext" onclick="browseChatReplay(1)" disabled>Next 30</button><button class="btn btn-ghost" type="button" id="chatReplayFollow" onclick="followChatReplay()" disabled>Follow playback</button></div>
+      <div id="chatReplayRows" class="peak-list"></div>
+    </section>
     <section class="player-section" id="transcriptPanel" hidden>
       <div class="chart-title"><h3>Subtitles & transcript</h3><a class="btn btn-ghost" id="transcriptExport" hidden>Export VTT</a></div>
       <div class="backup-actions" style="flex-wrap:wrap;align-items:center"><button type="button" class="btn btn-ghost" id="transcriptImport" onclick="$('transcriptFile').click()">Import SRT / VTT</button><input type="file" id="transcriptFile" accept=".srt,.vtt" onchange="importPlayerTranscript()" hidden><select class="sel" id="transcriptLanguage" aria-label="Spoken language"><option value="auto">Auto language</option><option value="en">English</option><option value="ar">Arabic</option><option value="fr">French</option><option value="es">Spanish</option><option value="hi">Hindi</option><option value="ur">Urdu</option></select><button class="btn btn-ghost" id="transcribeButton" onclick="startPlayerTranscription()" disabled>Transcribe locally</button><button type="button" class="btn btn-ghost" id="transcriptRefresh" onclick="refreshTranscriptStatus()">Refresh status</button></div>
@@ -1276,7 +1284,7 @@ async function delRec(id){
 
 /* Player and audience timeline */
 let highlightRequest=0,clipRequest=null;
-function closePlayer(){resetPlayerTranscript();highlightRequest++;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
+function closePlayer(){resetChatReplay();resetPlayerTranscript();highlightRequest++;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open')}
 async function openPlayer(id){
   closePlayer();playerId=id;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('engagementPanel').hidden=true;$('engagementMetric').value='likes';$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';renderMediaDetails(null,'Loading media details…');$('playerOv').classList.add('open');await refreshPlayer();
 }
@@ -1289,9 +1297,80 @@ async function refreshPlayer(){
     const v=$('playerVideo'),download=$('playerDownload');
     if(data.playable){if(!v.getAttribute('src')&&!playerMediaError)v.src='/api/preview/'+id;$('playerMedia').hidden=playerMediaError;download.hidden=!!data.backup_playback;download.href='/api/download/'+id;}
     else{$('playerMedia').hidden=true;download.hidden=true;if(v.getAttribute('src')){v.removeAttribute('src');v.load()}}
-    updateTranscriptPanel(data,id);renderHighlights(data.highlights||[]);const resume=$('resumePlayback');resume.hidden=!data.playable||!(data.playback_position>2)||playerPlayed;resume.textContent='Resume '+fmtClock(data.playback_position);renderMediaDetails(data);renderViewerData();renderPlayerBackup(data,id);
-  }catch(e){if(current()){playerFetchFailed=true;$('viewerFetchError').textContent=playerData?'Refresh failed — showing the last successfully loaded recording details. Retrying…':'Recording details could not load. Retrying…';$('viewerFetchError').hidden=false;if(!playerData){$('viewerChartBox').textContent='Viewer analytics unavailable';renderMediaDetails(null,'Media details could not load. Retrying…')}updateTranscriptControls()}}
+    updateChatReplayPanel(data);updateTranscriptPanel(data,id);renderHighlights(data.highlights||[]);const resume=$('resumePlayback');resume.hidden=!data.playable||!(data.playback_position>2)||playerPlayed;resume.textContent='Resume '+fmtClock(data.playback_position);renderMediaDetails(data);renderViewerData();renderPlayerBackup(data,id);
+  }catch(e){if(current()){playerFetchFailed=true;$('viewerFetchError').textContent=playerData?'Refresh failed — showing the last successfully loaded recording details. Retrying…':'Recording details could not load. Retrying…';$('viewerFetchError').hidden=false;if(!playerData){$('viewerChartBox').textContent='Viewer analytics unavailable';renderMediaDetails(null,'Media details could not load. Retrying…')}updateTranscriptControls();updateChatReplayControls()}}
   finally{if(playerRequest===token)playerRequest=null}
+}
+let chatRows=[],chatRevision=null,chatLoaded=false,chatLoadToken=null,chatMutation=null,chatOffset=0,chatFollow=true,chatRenderKey='';
+function resetChatReplay(){
+  chatRows=[];chatRevision=null;chatLoaded=false;chatLoadToken=null;chatMutation=null;chatOffset=0;chatFollow=true;chatRenderKey='';
+  $('chatReplayPanel').hidden=true;$('chatReplayRows').replaceChildren();$('chatReplayNotice').textContent='';$('chatReplayFile').value='';$('chatReplayCount').textContent='—';updateChatReplayControls();
+}
+function updateChatReplayControls(){
+  const ready=!!playerId&&chatLoaded&&!chatLoadToken&&!chatMutation&&!playerFetchFailed&&!$('chatReplayPanel').hidden;
+  $('chatReplayImport').disabled=!ready;$('chatReplayFile').disabled=!ready;$('chatReplayDelete').disabled=!ready||!chatRevision;$('chatReplayReload').disabled=!playerId||!!chatLoadToken||!!chatMutation;
+  $('chatReplayPrev').disabled=!chatRows.length||chatOffset<=0;$('chatReplayNext').disabled=!chatRows.length||(chatFollow?chatRows.at(-1).seconds<=($('playerVideo').currentTime||0):chatOffset+30>=chatRows.length);$('chatReplayFollow').disabled=!chatRows.length||chatFollow;
+}
+function updateChatReplayPanel(d){
+  const visible=!!d.engagement&&['completed','archived','error'].includes(d.status)&&d.chat_replay_count!=null;
+  $('chatReplayPanel').hidden=!visible;if(!visible)return;
+  if(!chatLoaded||chatRevision!==d.chat_replay_revision){if(!chatMutation&&!chatLoadToken)loadChatReplay()}
+  updateChatReplayControls();
+}
+async function loadChatReplay(){
+  if(!playerId||chatLoadToken||chatMutation||$('chatReplayPanel').hidden)return;
+  const id=playerId,generation=playerGeneration,token={};chatLoadToken=token;chatLoaded=false;updateChatReplayControls();
+  const current=()=>playerId===id&&playerGeneration===generation&&chatLoadToken===token;
+  $('chatReplayNotice').textContent='Loading local chat replay…';
+  try{
+    const d=await api('/api/recordings/'+encodeURIComponent(id)+'/chat-replay',{signal:AbortSignal.timeout(10000)});if(!current())return;
+    if(!Array.isArray(d.comments)||d.comments.length>10000||d.comments.some((r,i)=>!r||typeof r.text!=='string'||!Number.isFinite(r.seconds)||r.seconds<0||(i&&r.seconds<d.comments[i-1].seconds))||(d.revision!==null&&!/^[0-9a-f]{32}$/.test(d.revision)))throw Error('Invalid chat replay');
+    chatRows=d.comments;chatRevision=d.revision;chatLoaded=true;chatOffset=0;chatFollow=true;chatRenderKey='';
+    if(playerData){playerData.chat_replay_count=chatRows.length;playerData.chat_replay_revision=chatRevision}
+    $('chatReplayCount').textContent=chatRows.length+' imported comments';renderChatReplay();
+  }catch(e){if(current()){$('chatReplayNotice').textContent='Chat replay unavailable. Select Reload.';chatRows=[];chatRevision=null;chatRenderKey='';$('chatReplayRows').replaceChildren();$('chatReplayCount').textContent='—'}}
+  finally{if(chatLoadToken===token){chatLoadToken=null;updateChatReplayControls()}}
+}
+function renderChatReplay(){
+  if(!chatLoaded||$('chatReplayPanel').hidden)return;
+  let end=Math.min(chatOffset+30,chatRows.length);
+  if(chatFollow){
+    const t=$('playerVideo').currentTime||0;let lo=0,hi=chatRows.length;
+    while(lo<hi){const mid=(lo+hi)>>1;if(chatRows[mid].seconds<=t)lo=mid+1;else hi=mid}
+    end=lo;chatOffset=Math.max(0,end-30);
+  }
+  const key=chatRevision+'|'+chatOffset+'|'+end+'|'+chatFollow+'|'+!!playerData?.playable+'|'+playerMediaError;
+  if(key===chatRenderKey){updateChatReplayControls();return}chatRenderKey=key;
+  const box=$('chatReplayRows');box.replaceChildren();
+  $('chatReplayNotice').textContent=!chatRows.length?'No chat text saved. Import an authorized chat export.':end===chatOffset?'No imported comments at this playback position.':(chatOffset+1)+'–'+end+' of '+chatRows.length+(chatFollow?' · Following playback':' · Browsing');
+  for(const c of chatRows.slice(chatOffset,end)){
+    const b=document.createElement('button');b.type='button';b.className='peak-row';b.disabled=!playerData?.playable||playerMediaError;
+    const t=document.createElement('b');t.textContent=fmtClock(c.seconds);const message=document.createElement('span');message.style.whiteSpace='pre-wrap';message.style.overflowWrap='anywhere';message.textContent=c.text;b.append(t,message);b.onclick=()=>seekObservation(c.seconds);box.append(b);
+  }
+  updateChatReplayControls();
+}
+function browseChatReplay(direction){if(!chatLoaded)return;const wasFollowing=chatFollow;chatFollow=false;const advance=direction>0&&wasFollowing?Math.max(0,Math.min(30,chatRows.filter(c=>c.seconds<=($('playerVideo').currentTime||0)).length)):direction*30;chatOffset=Math.max(0,Math.min(Math.max(0,chatRows.length-1),chatOffset+advance));renderChatReplay()}
+function followChatReplay(){chatFollow=true;renderChatReplay()}
+async function importChatReplayFile(){
+  const file=$('chatReplayFile').files[0];$('chatReplayFile').value='';if(!file||$('chatReplayImport').disabled)return;
+  if(file.size>1024*1024)return toast('Chat file exceeds 1 MiB',true);
+  if(!confirm('Import this authorized chat export into local recording metadata? Existing imported comments will be replaced. Local state snapshots may retain earlier copies.'))return;
+  const id=playerId,generation=playerGeneration,revision=chatRevision,token={};chatMutation=token;updateChatReplayControls();
+  const current=()=>playerId===id&&playerGeneration===generation&&chatMutation===token;
+  try{
+    const comments=JSON.parse(await file.text());if(!current())return;
+    if(!Array.isArray(comments)||!comments.length||comments.length>10000)throw Error('Invalid chat file');
+    await api('/api/recordings/'+encodeURIComponent(id)+'/chat-replay',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true,expected_revision:revision,comments})});if(current())toast('Local chat imported');
+  }catch(e){if(current())toast('Import failed. Check the file, duration and current revision.',true)}
+  finally{if(current()){chatMutation=null;await loadChatReplay()}}
+}
+async function removeChatReplay(){
+  if($('chatReplayDelete').disabled||!confirm('Remove the imported chat from the active local recording index? Existing local snapshots may still contain it.'))return;
+  const id=playerId,generation=playerGeneration,revision=chatRevision,token={};chatMutation=token;updateChatReplayControls();
+  const current=()=>playerId===id&&playerGeneration===generation&&chatMutation===token;
+  try{await api('/api/recordings/'+encodeURIComponent(id)+'/chat-replay?confirm=true&expected_revision='+encodeURIComponent(revision),{method:'DELETE'});if(current())toast('Local chat removed')}
+  catch(e){if(current())toast('Removal failed. Reload and try again.',true)}
+  finally{if(current()){chatMutation=null;await loadChatReplay()}}
 }
 let transcriptRequest=0,transcriptGlobalRequest=0,transcriptNextOffset=null,transcriptOffset=0,transcriptEngine=null,transcriptRendered=null,transcriptEngineRequest=null,transcriptMutation=null;
 function resetPlayerTranscript(){
@@ -1520,7 +1599,7 @@ function savePlaybackPosition(force=false){
 }
 $('playerVideo').addEventListener('playing',()=>{if(playerId&&playerData?.playable){playerPlayed=true;$('resumePlayback').hidden=true}});
 $('playerVideo').addEventListener('pause',()=>savePlaybackPosition(true));
-$('playerVideo').addEventListener('timeupdate',()=>{updateChartCursor();savePlaybackPosition()});
+$('playerVideo').addEventListener('timeupdate',()=>{updateChartCursor();renderChatReplay();savePlaybackPosition()});
 window.addEventListener('pagehide',()=>savePlaybackPosition(true));
 $('playerVideo').addEventListener('error',()=>{if(playerId&&$('playerVideo').getAttribute('src')){playerMediaError=true;pendingSeek=null;$('jumpPeak').disabled=true;updateChartCursor();$('playerError').hidden=false;$('playerError').textContent=playerData?.backup_playback?'Backup playback failed. The destination may be unavailable or too slow, or the format unsupported. Restore a local copy and try again.':'This recording format or codec is not supported by your browser. Download the original; the viewer timestamps are still available.'}});
 

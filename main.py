@@ -9,6 +9,7 @@ from recovery import recover_record
 from library_annotations import normalize_labels
 from highlight_suggestions import suggestions as suggest_highlights
 from transcript_tools import MAX_TRANSCRIPT_BYTES, parse_subtitles, validate_cues, render_vtt
+from chat_replay import MAX_CHAT_BYTES, validate_chat
 from engagement import MAX_WINDOWS as MAX_ENGAGEMENT_WINDOWS, validate_windows, summarize as summarize_engagement, clip_windows
 import euler_events
 import local_signer_events
@@ -3216,6 +3217,8 @@ def _public_recording(rec: dict) -> dict:
     r.pop("like_samples", None)
     r["engagement_intervals"] = len(r.pop("engagement_windows", []))
     r["transcript_count"] = len(r.pop("transcript",[]))
+    r["chat_replay_count"] = len(r.pop("chat_replay", []))
+    r.pop("chat_replay_revision", None)
     r["local_available"] = bool(_library_media_path(rec))
     r["backup_status"] = _backup_record_status(rec)
     r["backup_playback"] = _mounted_backup_available(rec)
@@ -4614,7 +4617,9 @@ async def recording_viewers(rec_id: str):
             "highlights": suggest_highlights(rec) if not finalizing and rec.get("status") in FINISHED else [],
             "can_clip": playable and duration is not None and rec_id not in _backup_busy,
             "transcript_count":len(rec.get("transcript",[])), "transcript_status":rec.get("transcript_status"),
-            "transcript_source":rec.get("transcript_source")}
+            "transcript_source":rec.get("transcript_source"),
+            "chat_replay_count":len(rec.get("chat_replay", [])),
+            "chat_replay_revision":rec.get("chat_replay_revision")}
 
 
 @app.get("/api/recordings/{rec_id}/log")
@@ -4956,6 +4961,87 @@ def _store_transcript(rec,cues,source):
             if v is None:rec.pop(k,None)
             else:rec[k]=v
         raise RuntimeError("Could not persist transcript")
+
+
+def _chat_record(rec_id):
+    rec = _transcript_record(rec_id)
+    if platform_key(rec.get("url") or "") != "tiktok":
+        raise HTTPException(404, "TikTok recording not found")
+    return rec
+
+
+def _check_chat_mutation(rec_id, rec, expected_revision):
+    _require_new_work_allowed()
+    if (recordings.get(rec_id) is not rec or rec_id in _backup_busy
+            or _recording_finalizing(rec_id, rec)):
+        raise HTTPException(409, "Recording changed or is busy")
+    if expected_revision != rec.get("chat_replay_revision"):
+        raise HTTPException(409, "Chat replay changed; refresh before editing")
+
+
+def _persist_chat_replay(rec, rows):
+    previous = {k: rec[k] for k in ("chat_replay", "chat_replay_revision") if k in rec}
+    if rows:
+        rec.update(chat_replay=rows, chat_replay_revision=uuid.uuid4().hex)
+    else:
+        rec.pop("chat_replay", None)
+        rec.pop("chat_replay_revision", None)
+    if not _save_state_sync(durable=True):
+        for k in ("chat_replay", "chat_replay_revision"):
+            rec.pop(k, None)
+        rec.update(previous)
+        raise HTTPException(507, "Could not persist local chat replay")
+
+
+@app.get("/api/recordings/{rec_id}/chat-replay")
+async def get_chat_replay(rec_id: str, request: Request):
+    _require_maintenance_auth(request)
+    rec = _chat_record(rec_id)
+    return JSONResponse({"comments": rec.get("chat_replay", []),
+                         "revision": rec.get("chat_replay_revision"),
+                         "source": "imported_local"}, headers={"Cache-Control": "private, no-store"})
+
+
+@app.put("/api/recordings/{rec_id}/chat-replay")
+async def import_chat_replay(rec_id: str, request: Request):
+    _require_maintenance_auth(request)
+    _require_new_work_allowed()
+    rec = _chat_record(rec_id)
+    if request.headers.get("content-type", "").split(";")[0].lower() != "application/json":
+        raise HTTPException(415, "JSON required")
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_CHAT_BYTES:
+            raise HTTPException(413, "Chat replay exceeds 1 MiB")
+    # Recheck the authenticated session and recording after the awaited body read.
+    _require_maintenance_auth(request)
+    try:
+        data = json.loads(body)
+        if (not isinstance(data, dict) or set(data) != {"confirm", "expected_revision", "comments"}
+                or data["confirm"] is not True
+                or (data["expected_revision"] is not None and
+                    (not isinstance(data["expected_revision"], str)
+                     or not re.fullmatch(r"[0-9a-f]{32}", data["expected_revision"])))):
+            raise ValueError("Explicit authorization and revision required")
+        _check_chat_mutation(rec_id, rec, data["expected_revision"])
+        rows = validate_chat(data["comments"], media_duration(rec.get("duration_seconds")))
+    except (ValueError, UnicodeError, RecursionError, TypeError):
+        # Do not echo untrusted chat content in errors or logs.
+        raise HTTPException(400, "Invalid chat replay; provide authorized, ordered comments within the known media duration") from None
+    _persist_chat_replay(rec, rows)
+    return {"count": len(rows), "revision": rec["chat_replay_revision"]}
+
+
+@app.delete("/api/recordings/{rec_id}/chat-replay")
+async def delete_chat_replay(rec_id: str, request: Request, expected_revision: str, confirm: bool = False):
+    _require_maintenance_auth(request)
+    rec = _chat_record(rec_id)
+    if not confirm or not re.fullmatch(r"[0-9a-f]{32}", expected_revision):
+        raise HTTPException(400, "Explicit removal confirmation required")
+    _check_chat_mutation(rec_id, rec, expected_revision)
+    _persist_chat_replay(rec, [])
+    return {"count": 0, "revision": None}
 
 
 @app.get("/api/transcription/status")

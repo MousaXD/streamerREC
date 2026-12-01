@@ -58,6 +58,16 @@ try {
       checks.brokerStale=signerDiagnosticsLabel({readiness:'stale',scheduler:{limit:1,occupied:0,eligible_waiting:0}}).includes('stale')&&signerDiagnosticsLabel({readiness:'stale',scheduler:{limit:1,occupied:0,eligible_waiting:0}}).includes('occupied: 0/1');
       const capture=card({id:'capture',display_name:'Fixture',rec_status:'recording',rec_bytes:100,rec_engine:'bigo',rec_last_media_at:Date.now()/1000-90});checks.captureHealth=capture.includes('BIGO capture')&&capture.includes('No recent growth observed')&&capture.includes('Not checked');
       const stopping=card({id:'capture',display_name:'Fixture',rec_status:'recording',rec_bytes:100,rec_stopping:true});checks.stopping=stopping.includes('STOPPING')&&stopping.includes('waiting for capture to finish');
+      resetChatReplay();$('chatReplayPanel').hidden=false;chatLoaded=true;chatRevision='a'.repeat(32);chatRows=Array.from({length:40},(_,i)=>({seconds:i+1,text:i===0?'<img src=x onerror=alert(1)>':'Comment '+i}));
+      playerData.playable=true;chatFollow=true;renderChatReplay();
+      checks.chatBeforeFirst=$('chatReplayRows').children.length===0&&!$('chatReplayNext').disabled;
+      browseChatReplay(1);checks.chatLiteralAndPage=$('chatReplayRows').children.length===30&&$('chatReplayRows').textContent.includes('<img src=x onerror=alert(1)>')&&!$('chatReplayRows').querySelector('img');
+      browseChatReplay(1);checks.chatSecondPage=$('chatReplayRows').children.length===10&&$('chatReplayPrev').disabled===false;
+      followChatReplay();checks.chatFollowsPlayback=$('chatReplayRows').children.length===0;
+      Object.defineProperty($('playerVideo'),'currentTime',{configurable:true,value:35.5});renderChatReplay();
+      checks.chatFollowsMiddle=$('chatReplayRows').children.length===30&&$('chatReplayRows').firstElementChild.textContent.includes('Comment 5')&&$('chatReplayRows').lastElementChild.textContent.includes('Comment 34')&&!$('chatReplayRows').textContent.includes('Comment 35');
+      delete $('playerVideo').currentTime;
+      resetChatReplay();checks.chatReset=$('chatReplayPanel').hidden&&$('chatReplayRows').children.length===0&&chatRows.length===0;
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}
