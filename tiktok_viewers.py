@@ -14,7 +14,7 @@ import time
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urlsplit
 
-from live_features import viewer_count
+from live_features import viewer_count, VIEWER_REFUSAL_CODES
 
 _ROOM_INFO = 'https://webcast.tiktok.com/webcast/room/info'
 _SOURCE = 'tiktok-room-info'
@@ -30,6 +30,13 @@ class _Unavailable(Exception):
 
 class _AccessRefused(_Unavailable):
     """An explicit HTTP access/rate-limit refusal; don't probe other paths."""
+    def __init__(self, origin="unknown", status=None):
+        super().__init__("Viewer access refused")
+        self.origin = origin
+        self.status = status
+
+    def diagnostic(self, stage):
+        return {"origin": self.origin, "stage": stage, "status": self.status}
 
 
 def _handle(url: str) -> str | None:
@@ -226,8 +233,9 @@ async def probe_tiktok_user_room(url,proxy='',cookie_path='',*,room_id=None,time
         async with asyncio.timeout(timeout):
             raw=await _get(endpoint,proxy,cookie_path,'https://www.tiktok.com/@'+handle+'/live')
             return parse_user_room(json.loads(raw),handle,expected)
-    except _AccessRefused:
-        return {**_result('access_refused',room_id=expected),'viewer_source':_USER_ROOM_SOURCE}
+    except _AccessRefused as exc:
+        return {**_result('access_refused',room_id=expected),'viewer_source':_USER_ROOM_SOURCE,
+                'viewer_refusal':exc.diagnostic('user_room')}
     except (TimeoutError,OSError,ValueError,RecursionError,_Unavailable):
         return {**_result('unavailable',room_id=expected),'viewer_source':_USER_ROOM_SOURCE}
 
@@ -260,8 +268,18 @@ async def _get(url: str, proxy: str, cookie_path: str, referer: str) -> bytes:
             # Silent curl writes only bounded status codes, including CONNECT
             # failures from the proxy. Never log response bodies or headers.
             statuses = (await proc.stderr.read(8)).split()
-            if any(status in (b'401', b'403', b'407', b'429', b'451') for status in statuses):
-                raise _AccessRefused()
+            refused = [int(status) for status in statuses
+                       if status in tuple(str(c).encode() for c in VIEWER_REFUSAL_CODES)]
+            if refused:
+                # curl reports the final HTTP status first and the CONNECT
+                # status second. Never interpret malformed output as hop evidence.
+                if len(statuses) == 2 and all(re.fullmatch(rb"[0-9]{3}", x) for x in statuses):
+                    http, tunnel = map(int, statuses)
+                    if tunnel in VIEWER_REFUSAL_CODES:
+                        raise _AccessRefused("proxy_connect", tunnel)
+                    if http in VIEWER_REFUSAL_CODES:
+                        raise _AccessRefused("upstream_http" if http != 407 else "unknown", http)
+                raise _AccessRefused("unknown", refused[0])
             raise _Unavailable()
         return bytes(body)
     finally:
@@ -289,10 +307,11 @@ async def probe_tiktok_viewers(url: str, proxy: str = '', cookie_path: str = '',
         return _result('error')
     profile = f'https://www.tiktok.com/@{handle}'
     live_page = profile + '/live'
+    stage = 'room_info'
     try:
         async with asyncio.timeout(timeout):
             if not known_room:
-                for page in (profile, live_page):
+                for stage, page in (('profile', profile), ('live_page', live_page)):
                     try:
                         known_room = room_id_from_page(await _get(page, proxy, cookie_path, live_page), handle)
                     except _AccessRefused:
@@ -303,12 +322,13 @@ async def probe_tiktok_viewers(url: str, proxy: str = '', cookie_path: str = '',
                         break
             if not known_room:
                 return _result('unavailable')
+            stage = 'room_info'
             endpoint = _ROOM_INFO + '?' + urlencode({'aid': '1988', 'room_id': known_room})
             body = await _get(endpoint, proxy, cookie_path, live_page)
             return parse_room_viewers(json.loads(body), known_room)
     except TimeoutError:
         return _result('timeout', room_id=known_room)
-    except _AccessRefused:
-        return _result('access_refused', room_id=known_room)
+    except _AccessRefused as exc:
+        return {**_result('access_refused', room_id=known_room), 'viewer_refusal': exc.diagnostic(stage)}
     except (OSError, ValueError, RecursionError, _Unavailable):
         return _result('error', room_id=known_room)

@@ -47,6 +47,7 @@ from recording_library import broadcast_key, build_library, media_duration, MEDI
 from media_metadata import probe_media, validate_media_metadata
 from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
 from tiktok_viewers import probe_tiktok_viewers, probe_tiktok_user_room
+from live_features import validate_viewer_refusal, extractor_viewer_refusal
 from live_features import (PLATFORMS, SAMPLE_INTERVAL, SAMPLE_MAX_AGE, platform_key, channel_url,
     viewer_count, add_viewer_sample, viewer_summary, clip_samples, scoped_cookie_text, parse_netscape_cookies, live_probe_status,
     add_like_sample, like_analytics)
@@ -1224,6 +1225,14 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
             except (ValueError, TypeError):
                 data = None
             status, message = live_probe_status(url, data, proc.returncode, stderr)
+            if viewer_only and platform_key(url) == "tiktok" and proc.returncode != 0:
+                refusal = extractor_viewer_refusal(stderr)
+                if refusal:
+                    # An explicit refusal is terminal even if an earlier probe
+                    # returned usable room identity but no count.
+                    return {"is_live": False, "viewer_count": None, "observed_at": time.time(),
+                            "live_check_status": "unknown", "viewer_status": "access_refused",
+                            "viewer_source": "yt-dlp", "viewer_refusal": refusal, "room_id": room_id}
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1273,6 +1282,15 @@ def _set_channel_viewers(ch: dict, count, observed_at: float, *, source: str | N
         ch["viewer_source"] = source
     else:
         ch.pop("viewer_source", None)
+
+
+def _public_viewer_refusal(rec):
+    if not _viewer_access_refused(rec):
+        return None
+    try:
+        return validate_viewer_refusal(rec.get("viewer_refusal"))
+    except ValueError:
+        return None
 
 
 def _viewer_access_refused(rec):
@@ -1341,6 +1359,10 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
         return
     observed_at = info["observed_at"]
     if info.get("viewer_status") == "access_refused":
+        try:
+            rec["viewer_refusal"] = validate_viewer_refusal(info.get("viewer_refusal"))
+        except ValueError:
+            pass
         record_miss("access_refused", observed_at)
         return
     if not media_fresh():
@@ -2922,6 +2944,7 @@ async def list_channels():
             r = recordings[rec_id]
             c["viewer_access_refused"] = _viewer_access_refused(r)
             if c["viewer_access_refused"]:
+                c["viewer_refusal"] = _public_viewer_refusal(r)
                 c["viewer_count"] = None
             c["rec_status"]  = r["status"]
             c["rec_engine"] = r.get("capture_engine")
@@ -3212,6 +3235,7 @@ def _public_recording(rec: dict) -> dict:
     r = dict(rec)
     for key in ("log", "pid", "_viewer_probe_at", "_verified_room_observation", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review", "capture_stage_review"):
         r.pop(key, None)
+    r["viewer_refusal"] = _public_viewer_refusal(rec)
     r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
     r.pop("like_samples", None)
@@ -3493,6 +3517,9 @@ def _backup_metadata(rec):
             "status", "quality", "format", "is_favorite", "is_clip", "clip_duration_seconds", "source_recording_id",
             "viewer_samples", "viewer_attempts", "viewer_misses", "viewer_miss_reasons", "viewer_target_interval_seconds", "like_samples", "tags", "collections", "transcript", "transcript_source", "engagement_windows", "engagement_source")
     out = {k: rec[k] for k in keys if k in rec}
+    refusal = _public_viewer_refusal(rec)
+    if refusal is not None:
+        out["viewer_refusal"] = refusal
     if rec.get("media_metadata"):
         out["media_metadata"] = validate_media_metadata(rec["media_metadata"])
     ch = channels.get(rec.get("channel_id"), {})
@@ -4608,6 +4635,7 @@ async def recording_viewers(rec_id: str):
             "elapsed_seconds": elapsed, "media_duration_seconds": duration, "media_metadata": rec.get("media_metadata"),
             "viewer_attempts": rec.get("viewer_attempts"), "viewer_misses": rec.get("viewer_misses"),
             "viewer_miss_reasons": rec.get("viewer_miss_reasons", {}),
+            "viewer_refusal": _public_viewer_refusal(rec),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
             "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id), "signer_enabled":settings.get("signer_enabled") is True, "signer_configured":bool(local_signer_events.read_key()) if HARDENED else False, "signer_status":_signer_recording_status(rec), "signer_blocked":_signer_block, "signer_last_accepted_at":_signer_last_accepted.get(rec_id), "signer_diagnostics":_signer_diagnostics(bool(local_signer_events.read_key()) if HARDENED else False)} if platform_key(rec.get("url") or "")=="tiktok" else None,
             "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,

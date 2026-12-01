@@ -209,3 +209,29 @@ class ViewerReliabilityTests(unittest.IsolatedAsyncioTestCase):
             result=await main.probe_live(URL,viewer_only=True,allow_fallback=False,room_id='123')
         self.assertFalse(result['is_live'])
         self.assertIsNone(result.get('like_total'))
+
+    async def test_extractor_refusal_terminates_even_after_verified_room(self):
+        direct=self.observation(None,verified_room_observed_at=time.time())
+        proc=AsyncMock();proc.returncode=1
+        proc.communicate.return_value=(b'',b'ERROR: HTTP Error 429 token=PRIVATE_FIXTURE')
+        with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=direct)),patch.object(main,'probe_tiktok_user_room',AsyncMock(return_value=direct)),patch.object(main.asyncio,'create_subprocess_exec',AsyncMock(return_value=proc)),patch.object(main,'_probe_tiktok_streamlink',AsyncMock()) as fallback:
+            result=await main.probe_live(URL,viewer_only=True,allow_fallback=True,room_id='123')
+        self.assertEqual(result['viewer_status'],'access_refused')
+        self.assertEqual(result['viewer_refusal'],{'origin':'unknown','stage':'extractor','status':429})
+        self.assertNotIn('PRIVATE_FIXTURE',str(result))
+        fallback.assert_not_awaited()
+
+    async def test_refusal_diagnostics_preserved_without_resuming_collection(self):
+        detail={'origin':'proxy_connect','stage':'profile','status':403}
+        response=self.observation(None,viewer_status='access_refused',viewer_refusal=detail)
+        with patch.object(main,'probe_live',AsyncMock(return_value=response)) as probe:
+            await main._sample_recording_viewers('c','r')
+            await main._sample_recording_viewers('c','r')
+        probe.assert_awaited_once()
+        self.assertEqual((await main.recording_viewers('r'))['viewer_refusal'],detail)
+        self.assertEqual((await main.list_channels())[0]['viewer_refusal'],detail)
+        self.assertEqual(main._backup_metadata(self.rec)['viewer_refusal'],detail)
+        self.assertFalse(main._engagement_room_fresh(self.rec))
+        self.rec['viewer_refusal']={**detail,'url':'PRIVATE_FIXTURE'}
+        self.assertIsNone(main._public_recording(self.rec)['viewer_refusal'])
+        self.assertNotIn('viewer_refusal',main._backup_metadata(self.rec))

@@ -6,6 +6,7 @@ from network_policy import approved_url
 from library_annotations import normalize_labels
 from transcript_tools import validate_cues
 from engagement import validate_windows
+from live_features import validate_viewer_refusal
 from recording_library import media_duration
 from media_metadata import validate_media_metadata
 
@@ -62,6 +63,10 @@ def recover_record(payload, root):
         reasons=raw['viewer_miss_reasons']
         if not isinstance(reasons,dict) or any(not isinstance(k,str) or len(k)>128 or type(v) is not int or not number(v) for k,v in reasons.items()):raise ValueError('Invalid miss history')
         record['viewer_miss_reasons']=reasons
+    if 'viewer_refusal' in raw:
+        if not (record.get('viewer_miss_reasons') or {}).get('access_refused'):
+            raise ValueError('Viewer refusal diagnostic requires refusal history')
+        record['viewer_refusal']=validate_viewer_refusal(raw['viewer_refusal'])
     for key in ('tags','collections'):
         if key in raw:
             if normalize_labels(raw[key])!=raw[key]: raise ValueError('Non-canonical labels')

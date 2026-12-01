@@ -44,11 +44,13 @@ try {
       checks.fullEngagement=!!longPath&&(longPath.getAttribute('d').match(/M/g)||[]).length===1100&&$('engagementCoverage').textContent.includes('All intervals plotted');
       checks.fullMediaSpan=Number($('viewerChart').dataset.duration)===20000;
       playerData.media_duration_seconds=3435;
-      playerData.viewer_miss_reasons={access_refused:1};playerData.viewer_attempts=9;playerData.viewer_misses=1;renderViewerData();
+      playerData.viewer_miss_reasons={access_refused:1};
+      playerData.viewer_refusal={origin:'proxy_connect',stage:'profile',status:403};playerData.viewer_attempts=9;playerData.viewer_misses=1;renderViewerData();
       checks.refusal=!$('viewerRefusal').hidden&&$('viewerRefusal').textContent.includes('sampling stopped for this recording')&&$('chartSample').textContent==='Sampling stopped'&&$('statPeak').textContent==='166'&&!!$('viewerChart')&&$('viewerCoverage').textContent.includes('8 measured observations')&&!$('viewerCoverage').textContent.includes('target observations');
       const refusedCard=card({id:'fixture-channel',display_name:'Fixture',is_live:true,rec_status:'recording',viewer_access_refused:true,viewer_age_seconds:1,viewer_count:123,viewer_peak:166});
       checks.refusedChannel=refusedCard.includes('Viewer sampling stopped: access refused')&&refusedCard.includes('Observed peak 166')&&visibleViewerCount({viewer_access_refused:true,viewer_age_seconds:1,viewer_count:123})===null;
       playerData.samples=[];playerData.summary={};renderViewerData();
+      checks.refusalOrigin=$('viewerRefusal').textContent.includes('egress proxy refused CONNECT')&&$('viewerRefusal').textContent.includes('HTTP 403');
       checks.refusalWithoutSamples=$('viewerChartBox').textContent.includes('before access was refused')&&$('statPeak').textContent==='—'&&$('statSamples').textContent==='0'&&!$('viewerChart');
       delete playerData.viewer_miss_reasons;renderViewerData();checks.ordinaryMissing=$('viewerRefusal').hidden&&!$('viewerRefusal').textContent&&$('viewerChartBox').textContent.includes('No concurrent viewer data collected');
       playerData.engagement={signer_enabled:true,signer_configured:true,signer_status:'broker_refused',windows:[],summary:{}};renderEngagementData();checks.brokerRefused=$('engagementStatus').textContent.includes('local broker refused')&&$('engagementStatus').textContent.includes('upstream reason unknown');

@@ -202,6 +202,34 @@ def parse_netscape_cookies(text: str) -> list[dict]:
     return cookies
 
 
+VIEWER_REFUSAL_CODES = (401, 403, 407, 429, 451)
+VIEWER_REFUSAL_STAGES = ("profile", "live_page", "room_info", "user_room", "extractor")
+
+
+def validate_viewer_refusal(value):
+    """Only fixed categories and numeric status, never URLs or response content."""
+    if (not isinstance(value, dict) or set(value) != {"origin", "stage", "status"}
+            or value["origin"] not in ("proxy_connect", "upstream_http", "unknown")
+            or value["stage"] not in VIEWER_REFUSAL_STAGES
+            or not (value["status"] is None or
+                    type(value["status"]) is int and value["status"] in VIEWER_REFUSAL_CODES)):
+        raise ValueError("Invalid viewer refusal diagnostic")
+    if value["origin"] != "unknown" and value["status"] is None:
+        raise ValueError("Invalid viewer refusal diagnostic")
+    return dict(value)
+
+
+def extractor_viewer_refusal(stderr):
+    """Conservative fixed-status detection, without retaining extractor output."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    match = re.search(r"\bHTTP Error (401|403|407|429|451)\b", stderr or "", re.I)
+    if match:
+        # An extractor's error line does not prove which hop produced the status.
+        return {"origin": "unknown", "stage": "extractor", "status": int(match[1])}
+    return None
+
+
 def live_probe_status(url: str, data, returncode: int, stderr: bytes | str = '') -> tuple[str, str | None]:
     """Do not infer offline from failed extraction or missing metadata.
 

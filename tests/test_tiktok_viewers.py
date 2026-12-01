@@ -192,8 +192,26 @@ class CountProbeTests(unittest.IsolatedAsyncioTestCase):
                         await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '', URL)
                     self.assertNotIsInstance(exc.exception,tv._AccessRefused)
                 else:
-                    with self.assertRaises(tv._AccessRefused):
+                    with self.assertRaises(tv._AccessRefused) as exc:
                         await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '', URL)
+                    origin,expected={b'403 200':('upstream_http',403),b'429 000':('upstream_http',429),b'000 407':('proxy_connect',407)}[status]
+                    self.assertEqual(exc.exception.diagnostic('room_info'),{'origin':origin,'stage':'room_info','status':expected})
+
+    async def test_refusal_phase_is_bounded_and_stops_requests(self):
+        refusal=tv._AccessRefused('proxy_connect',403)
+        for replies,stage,attempts in [
+            ([refusal],'profile',1),
+            ([b'<html/>',refusal],'live_page',2),
+            ([profile(),refusal],'room_info',2),
+        ]:
+            with patch.object(tv,'_get',AsyncMock(side_effect=replies)) as get:
+                result=await tv.probe_tiktok_viewers(URL)
+                self.assertEqual(result['viewer_refusal'],{'origin':'proxy_connect','stage':stage,'status':403})
+                self.assertEqual(get.await_count,attempts)
+        with patch.object(tv,'_get',AsyncMock(side_effect=refusal)) as get:
+            result=await tv.probe_tiktok_user_room(URL,room_id=ROOM)
+            self.assertEqual(result['viewer_refusal']['stage'],'user_room')
+            get.assert_awaited_once()
 
 
 if __name__ == '__main__':

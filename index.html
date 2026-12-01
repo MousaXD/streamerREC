@@ -905,6 +905,14 @@ const swOn=id=>$(id)?.classList.toggle('on',true);
 function platEmoji(p){p=(p||'').toLowerCase();return p.includes('twitch')?'🟣':p.includes('youtube')?'🔴':p.includes('tiktok')?'⚫':p.includes('kick')?'🟢':p.includes('bilibili')?'🔵':'📺'}
 function viewerAge(ch){return Number.isFinite(ch.viewer_age_seconds)?Math.max(0,ch.viewer_age_seconds+Math.floor((performance.now()-channelReceivedAt)/1000)):null}
 function viewerAccessRefused(data){return data?.viewer_access_refused===true||(Number.isFinite(data?.viewer_miss_reasons?.access_refused)&&data.viewer_miss_reasons.access_refused>0)}
+function viewerRefusalDetail(data){
+  const d=data?.viewer_refusal;if(!d)return 'Viewer access was refused (the source of the refusal was not recorded).';
+  const stages={profile:'profile discovery',live_page:'live-page discovery',room_info:'room information',user_room:'user-room information',extractor:'metadata extractor'};
+  const stage=stages[d.stage],code=[401,403,407,429,451].includes(d.status)?'HTTP '+d.status:null;
+  if(!stage)return 'Viewer access was refused (details unavailable).';
+  const origin=d.origin==='proxy_connect'?'The egress proxy refused CONNECT':d.origin==='upstream_http'?'The upstream HTTP request was refused':'Viewer access was refused (origin unconfirmed)';
+  return origin+' during '+stage+(code?' ('+code+')':'')+'.';
+}
 function visibleViewerCount(ch){const age=viewerAge(ch);return !viewerAccessRefused(ch)&&age!==null&&age<=60?ch.viewer_count:null}
 function card(ch){
   const isRec=ch.rec_status==='recording'||ch.rec_status==='starting';
@@ -1560,7 +1568,7 @@ function renderViewerData(){
   $('statPeak').textContent=fmtViews(summary.peak_viewers);$('statAvg').textContent=fmtViews(summary.average_viewers);$('statSamples').textContent=(summary.samples||0).toLocaleString();
   const interval=d.interval_seconds||30,elapsed=analyticsSpan(d,samples.at(-1)?.seconds),expected=Math.max(1,Math.ceil(elapsed/interval));
   $('chartSample').textContent=refused?'Sampling stopped':d.status==='finalizing'?'Finalizing media…':`Target: every ${interval}s`;
-  const refusal=$('viewerRefusal'),notice=refused?'The provider refused viewer access. Viewer sampling stopped for this recording. Previously measured observations remain available; unmeasured periods are unknown.':'';
+  const refusal=$('viewerRefusal'),notice=refused?viewerRefusalDetail(d)+' Viewer sampling stopped for this recording. Previously measured observations remain available; unmeasured periods are unknown.':'';
   if(refusal.textContent!==notice)refusal.textContent=notice;refusal.hidden=!refused;
   const attempts=d.viewer_attempts,misses=d.viewer_misses;
   const coverage=refused?`${samples.length} measured observations`:elapsed>=interval?`${samples.length} of ~${expected} target observations`:`${samples.length} observations`;
