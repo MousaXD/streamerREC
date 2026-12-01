@@ -676,7 +676,7 @@ def _save_state_sync(*, durable=False):
     saved_recordings = {}
     for rid, rec in list(recordings.items()):
         if rec.get("status") in ("completed", "error", "archived", "recording", "starting"):
-            saved_recordings[rid] = {k: v for k, v in rec.items() if k not in ("pid", "_viewer_probe_at")}
+            saved_recordings[rid] = {k: v for k, v in rec.items() if k not in ("pid", "_viewer_probe_at", "_verified_room_observation")}
     try:
         saved_settings = dict(settings)
         if _signer_block is not None:
@@ -767,6 +767,7 @@ def _load_state():
             rec.pop("stopping", None)
             rec.pop("speed", None)
             rec.pop("_viewer_probe_at", None)
+            rec.pop("_verified_room_observation", None)
             if rec.get("transcript_status") == "running":
                 rec["transcript_status"] = "interrupted"
             interrupted = rec.get("status") in ("recording", "starting")
@@ -1191,11 +1192,16 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
                 # A confirmed room change must not trigger another extractor for the old recording.
                 return alternate
             if alternate.get("viewer_count") is not None or alternate.get("live_check_status") == "offline":
-                if direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None:
+                if (alternate.get("is_live") and direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None):
                     alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
                 return alternate
-            if not direct.get("is_live") and alternate.get("is_live"):
-                # Retain verified room evidence when no concurrent count is available.
+            if alternate.get("is_live") and (not direct.get("is_live") or (
+                    direct.get("room_id") == alternate.get("room_id") and
+                    alternate.get("verified_room_observed_at") is not None and
+                    direct.get("verified_room_observed_at") is None)):
+                # Preserve independent room evidence without dropping a measured like total.
+                if direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None:
+                    alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
                 direct = alternate
         cmd = ["yt-dlp", "--dump-single-json", "--skip-download",
                "--socket-timeout", "8" if viewer_only else "20", "--playlist-items", "1"]
@@ -1240,6 +1246,7 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
                 "observed_at": time.time(), "live_check_status": status, "live_check_message": message,
                 "capture_engine": "yt-dlp" if live else None, "viewer_source": "yt-dlp",
                 "room_id": str(data.get("id") or "") if live and platform_key(url) == "tiktok" else "",
+                "verified_room_observed_at": direct.get("verified_room_observed_at") if direct and live and direct.get("room_id") == str(data.get("id") or "") else None,
                 "like_total": direct.get("like_total") if direct and live and direct.get("room_id") == str(data.get("id") or "") else None,
                 "like_field": direct.get("like_field") if direct else None,
                 "like_observed_at": direct.get("like_observed_at") if direct else None}
@@ -1344,6 +1351,13 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
         record_miss("room_changed" if room else "room_unverified", observed_at)
         return
     if info.get("is_live") and platform_key(url) == "tiktok" and room:
+        # A verified live room is not an audience sample; keep evidence separate.
+        verified_at = info.get("verified_room_observed_at")
+        now = time.time()
+        if (re.fullmatch(r"[1-9][0-9]{0,29}", room) and type(verified_at) in (int, float)
+                and rec["media_started_at"] <= verified_at <= now and now - verified_at <= 90):
+            rec["viewer_room_id"] = room
+            rec["_verified_room_observation"] = (room, verified_at)
         if add_like_sample(rec, info.get("like_total"), info.get("like_observed_at"), room, field=info.get("like_field") or "like_count"):
             rec["viewer_room_id"] = room
     if count is None:
@@ -3195,7 +3209,7 @@ def _recording_display_name(rec):
 
 def _public_recording(rec: dict) -> dict:
     r = dict(rec)
-    for key in ("log", "pid", "_viewer_probe_at", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review", "capture_stage_review"):
+    for key in ("log", "pid", "_viewer_probe_at", "_verified_room_observation", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review", "capture_stage_review"):
         r.pop(key, None)
     r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
@@ -4193,6 +4207,11 @@ def _engagement_room_fresh(rec):
             not rec.get("media_started_at")):
         return False
     now=time.time()
+    evidence=rec.get("_verified_room_observation")
+    if (isinstance(evidence, tuple) and len(evidence)==2 and evidence[0]==room
+            and type(evidence[1]) in (int,float)
+            and rec["media_started_at"] <= evidence[1] <= now and now-evidence[1]<=90):
+        return True
     points=rec.get("viewer_samples",[])
     if points and points[-1].get("room_id")==room:
         observed=points[-1].get("observed_at",0)

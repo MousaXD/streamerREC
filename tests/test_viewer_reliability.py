@@ -183,3 +183,29 @@ class ViewerReliabilityTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=unknown)),patch.object(main,'probe_tiktok_user_room',AsyncMock(return_value=alternate)),patch.object(main.asyncio,'create_subprocess_exec',AsyncMock(side_effect=OSError)):
             result=await main.probe_live(URL,viewer_only=True,allow_fallback=False,room_id='123')
         self.assertEqual(result,alternate)
+
+    async def test_verified_live_room_does_not_fabricate_counts(self):
+        stamp=time.time()
+        with patch.object(main,'probe_live',AsyncMock(return_value=self.observation(None,verified_room_observed_at=stamp))):
+            await main._sample_recording_viewers('c','r')
+        self.assertEqual(self.rec['viewer_samples'],[])
+        self.assertEqual(self.rec['viewer_miss_reasons'],{'count_unavailable':1})
+        self.assertEqual(self.rec['viewer_room_id'],'123')
+        self.assertTrue(main._engagement_room_fresh(self.rec))
+        self.assertNotIn('_verified_room_observation',main._public_recording(self.rec))
+        for reason in ('access_refused','room_changed'):
+            self.rec['viewer_miss_reasons']={reason:1}
+            self.assertFalse(main._engagement_room_fresh(self.rec))
+        self.rec['viewer_miss_reasons']={}
+        for evidence in (('123',stamp-120),('456',stamp),('123',stamp+120),['123',stamp]):
+            self.rec['_verified_room_observation']=evidence
+            self.assertFalse(main._engagement_room_fresh(self.rec))
+
+    async def test_alternate_offline_does_not_carry_live_likes(self):
+        direct=self.observation(None,like_total=75,like_field='like_count',like_observed_at=1)
+        alternate=self.observation(None,live_check_status='offline')
+        alternate['is_live']=False
+        with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=direct)),patch.object(main,'probe_tiktok_user_room',AsyncMock(return_value=alternate)):
+            result=await main.probe_live(URL,viewer_only=True,allow_fallback=False,room_id='123')
+        self.assertFalse(result['is_live'])
+        self.assertIsNone(result.get('like_total'))

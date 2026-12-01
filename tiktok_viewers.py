@@ -147,6 +147,16 @@ def parse_room_viewers(payload, room_id: str) -> dict:
         return _result('offline', room_id=room_id, check='offline')
     if status not in (2, '2'):
         return _result('error', room_id=room_id)
+    # A successful live status with an explicitly matching response identity
+    # is room evidence even when this response omits both counters.
+    verified = (any(k in data for k in ('id', 'id_str', 'roomId', 'room_id'))
+                and all(not isinstance(data.get(k), dict) or _matching_identity(data[k], room_id)
+                        for k in ('stats', 'liveRoomStats')))
+    def live_result(status, **kwargs):
+        result = _result(status, room_id=room_id, live=True, check='live', **kwargs)
+        if verified:
+            result['verified_room_observed_at'] = result['observed_at']
+        return result
     # Room-level cumulative likes, never profile likes or individual gift values.
     likes = viewer_count(data.get('like_count'))
     like_field = 'like_count' if likes is not None else None
@@ -163,8 +173,8 @@ def parse_room_viewers(payload, room_id: str) -> dict:
                        ('liveRoomStats.userCount', nested.get('userCount') if _matching_identity(nested, room_id) else None)):
         count = viewer_count(raw)
         if count is not None:
-            return _result('ok', room_id=room_id, count=count, field=field, likes=likes, like_field=like_field, live=True, check='live')
-    return _result('missing', room_id=room_id, likes=likes, like_field=like_field, live=True, check='live')
+            return live_result('ok', count=count, field=field, likes=likes, like_field=like_field)
+    return live_result('missing', likes=likes, like_field=like_field)
 
 
 def parse_user_room(payload, handle, expected_room=None):
@@ -199,8 +209,11 @@ def parse_user_room(payload, handle, expected_room=None):
     stats=live.get('liveRoomStats')
     count=viewer_count(stats.get('userCount')) if _matching_identity(stats,room) else None
     # Never use enterCount, profile stats, streamId or inferred likes.
-    return result('ok' if count is not None else 'missing',room_id=room,count=count,
+    observation = result('ok' if count is not None else 'missing',room_id=room,count=count,
                   field='liveRoom.liveRoomStats.userCount' if count is not None else None,live=True,check='live')
+    if not isinstance(stats, dict) or _matching_identity(stats,room):
+        observation['verified_room_observed_at'] = observation['observed_at']
+    return observation
 
 
 async def probe_tiktok_user_room(url,proxy='',cookie_path='',*,room_id=None,timeout=9):

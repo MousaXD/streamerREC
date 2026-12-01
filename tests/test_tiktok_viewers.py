@@ -50,6 +50,14 @@ class RoomParsingTests(unittest.TestCase):
                 self.assertEqual(out['viewer_status'], 'missing')
                 self.assertTrue(out['is_live'])
 
+    def test_room_evidence_requires_explicit_matching_live_identity(self):
+        result=tv.parse_room_viewers(room(),ROOM)
+        self.assertEqual(result['verified_room_observed_at'],result['observed_at'])
+        self.assertIsNone(result['viewer_count'])
+        for payload in ({'status_code':0,'data':{'status':2}},room(id_str='123'),
+                        room(status=4),room(stats={'room_id':'123'})):
+            self.assertNotIn('verified_room_observed_at',tv.parse_room_viewers(payload,ROOM))
+
     def test_wrong_room_error_status_and_ended_room_never_emit_count(self):
         invalid = [None, {}, {'status_code': 1, 'data': room(user_count=80)['data']},
                    room(id_str='99', user_count=80), room(id=99, user_count=80),
@@ -205,6 +213,16 @@ class UserRoomFallbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(out['like_total'])
         for data in (self.fixture(None),self.fixture(handle='other'),self.fixture(room_id='123'),self.fixture(True)):
             self.assertIsNone(tv.parse_user_room(data,'fixture',ROOM)['viewer_count'])
+
+    def test_countless_user_room_still_confirms_identity(self):
+        result=tv.parse_user_room(self.fixture(None),'fixture',ROOM)
+        self.assertEqual(result['verified_room_observed_at'],result['observed_at'])
+        self.assertIsNone(result['viewer_count'])
+        for data in (self.fixture(None,handle='other'),self.fixture(None,room_id='123')):
+            self.assertNotIn('verified_room_observed_at',tv.parse_user_room(data,'fixture',ROOM))
+        data=self.fixture(None)
+        data['data']['liveRoom']['liveRoomStats']['roomId']='123'
+        self.assertNotIn('verified_room_observed_at',tv.parse_user_room(data,'fixture',ROOM))
 
     async def test_probe_fetches_fixed_endpoint(self):
         with patch.object(tv,'_get',AsyncMock(return_value=json.dumps(self.fixture()).encode())) as get:
