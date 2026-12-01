@@ -1,0 +1,40 @@
+# LIVE analytics access investigation — 2026-12-01
+
+## Verified facts
+
+- The production recorder is on candidate-b946e1f. The local signer key pair matches, readiness responds, and the recorder's isolated signer client passes its local tests. Readiness is not evidence of upstream access.
+- Recent recording metadata has an upstream HTTP 403 at the user-room stage. The reason for the provider's decision is not known. The recording's room is not independently verified, so admission is not granted. Never infer authorization from a working video capture.
+- Three historical recordings contain 9,242 received likes and 1,507 comment events from the local signer. This does not prove current access. Gift coverage is unmeasured.
+- The deployed legacy container's image is unavailable for local inspection/recreation. Preserve the container and do not re-enroll, replace, restart or change identities to overcome an access refusal.
+- GitHub's compare API returned identical (0 ahead, 0 behind) for the imported fork revision e7866d477bc169b63354e20fd22a6db24e64bb22 versus MousaXD/tiktok-signer main. Comparing that revision with nglmercer/tiktok-signer main returned behind by two commits, ahead by zero. Upstream main at inspection was 07daa175793a0563431f3dd770e323c01562ffc3. There is no newer upstream main commit to merge. This does not attest the deployed binary or every upstream branch.
+- Local recorder commit 8989551e5cc19efe66c0eb742dd9476ffbff9107 preserves exact-room evidence and latches explicit room changes. 480 tests discovered, 447 passed, 33 skipped. Candidate image sha256:c9f5774cbd7e3f276049b7172db16c9a8ab5d036c2d9949ca73769abb051f0f1 was built and passed an isolated startup/shutdown smoke. It is not deployed and does not resolve the refusal.
+
+## Supported access paths to evaluate
+
+1. **Creator-authorized export (official, post-stream).** TikTok Shop LIVE Manager documents downloading eligible session comments and analytics. Where the creator has access and can share an authorized export, the existing local chat replay import can accept normalized timestamped comments. Analytics import beyond comments requires a separate schema and validation. Availability varies by account and region; no export was obtained.
+2. **Creator-authorized event feed.** TikFinity documents a Windows desktop local Event API with chat, gift, share, follow, like and roomUser events. Confirm that the particular creator and collection use are permitted by TikTok and the provider, that the source exposes reliable room identity and timestamps, and that the creator can authorize access. This is not a bundled Linux self-hosted signer or a proven source for arbitrary third-party streams. The existing local event ingestion supports counts and chat; viewer gauges need a separate validated contract.
+3. **Managed provider, conditional.** Euler Stream documents LIVE WebSocket events and its own QR/OAuth consent flow. A provider credential and permission for the relevant streams are necessary; the current Euler key is not configured. Euler's published features are not proof of upstream authorization or successful access to the affected rooms. The existing recorder's admission and source isolation gates must remain intact. Do not send saved TikTok cookies or account credentials to another service without informed consent.
+4. **Official developer integration.** The published TikTok scopes list partner daily statistics and partner event reporting. No general real-time viewer-chat/gift subscription scope for arbitrary streams was identified. Request clarification from TikTok for a supported use case before designing a production integration.
+
+## Acceptance criteria for any new permitted source
+
+- Establish documented permission for the particular streams and collection method before any live tests. Do not use an alternate source to evade the recorded refusal.
+- Verify independent exact-room identity, active media timestamps, refusal handling, and isolation of two separate recordings.
+- Validate concurrent-viewer gauges separately from additive received likes, cumulative likes, comment counts, literal comments and completed gift units. Do not use popularity or lifetime views as current viewers. Unknown is not zero.
+- Check real sample event semantics, duplicate/history handling, time alignment, privacy-minimized local storage, and missing coverage. Keep chat text local, never export credentials or raw private events.
+- Use offline fixtures first, then a separately authorized live test only when all existing admission conditions hold. Do not deploy over an active recording without approval. Do not declare success until actual data arrives.
+
+## Public documentation inspected
+
+- https://github.com/nglmercer/tiktok-signer/commit/07daa175793a0563431f3dd770e323c01562ffc3
+- https://github.com/MousaXD/tiktok-signer/commit/e7866d477bc169b63354e20fd22a6db24e64bb22
+- https://developers.tiktok.com/docs/en/tiktok-api-scopes
+- https://t.tiktok.com/legal/page/global/tik-tok-developer-terms-of-service/en
+- https://tikfinity.com/
+- https://staging.tikfinity.com/tiktok/chatbot
+- https://www.eulerstream.com/docs/oauth
+- https://www.eulerstream.com/docs/api/tiktok-web-socket-api
+- https://seller-us.tiktok.com/university/essay?default_language=en&knowledge_id=7633608400013099
+- https://seller-sg.tiktok.com/university/essay?knowledge_id=7996132844603137
+
+This is a research checkpoint, not a deployment authorization or a claim that an alternative currently works. No provider calls, account changes, subscriptions, production restarts or admissions were performed.
