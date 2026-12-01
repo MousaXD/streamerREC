@@ -3243,6 +3243,7 @@ def _public_recording(rec: dict) -> dict:
     r["transcript_count"] = len(r.pop("transcript",[]))
     r["chat_replay_count"] = len(r.pop("chat_replay", []))
     r.pop("chat_replay_revision", None)
+    r.pop("chat_replay_source", None)
     r["local_available"] = bool(_library_media_path(rec))
     r["backup_status"] = _backup_record_status(rec)
     r["backup_playback"] = _mounted_backup_available(rec)
@@ -4647,7 +4648,8 @@ async def recording_viewers(rec_id: str):
             "transcript_count":len(rec.get("transcript",[])), "transcript_status":rec.get("transcript_status"),
             "transcript_source":rec.get("transcript_source"),
             "chat_replay_count":len(rec.get("chat_replay", [])),
-            "chat_replay_revision":rec.get("chat_replay_revision")}
+            "chat_replay_revision":rec.get("chat_replay_revision"),
+            "chat_replay_source":_chat_replay_source(rec)}
 
 
 @app.get("/api/recordings/{rec_id}/log")
@@ -5007,15 +5009,23 @@ def _check_chat_mutation(rec_id, rec, expected_revision):
         raise HTTPException(409, "Chat replay changed; refresh before editing")
 
 
-def _persist_chat_replay(rec, rows):
-    previous = {k: rec[k] for k in ("chat_replay", "chat_replay_revision") if k in rec}
+def _chat_replay_source(rec):
+    if not rec.get("chat_replay"):
+        return None
+    return "trusted_local_collector" if rec.get("chat_replay_source") == "trusted_local_collector" else "imported_local"
+
+
+def _persist_chat_replay(rec, rows, source="imported_local"):
+    fields = ("chat_replay", "chat_replay_revision", "chat_replay_source")
+    previous = {k: rec[k] for k in fields if k in rec}
     if rows:
-        rec.update(chat_replay=rows, chat_replay_revision=uuid.uuid4().hex)
+        rec.update(chat_replay=rows, chat_replay_revision=uuid.uuid4().hex, chat_replay_source=source)
     else:
         rec.pop("chat_replay", None)
         rec.pop("chat_replay_revision", None)
+        rec.pop("chat_replay_source", None)
     if not _save_state_sync(durable=True):
-        for k in ("chat_replay", "chat_replay_revision"):
+        for k in fields:
             rec.pop(k, None)
         rec.update(previous)
         raise HTTPException(507, "Could not persist local chat replay")
@@ -5024,10 +5034,14 @@ def _persist_chat_replay(rec, rows):
 @app.get("/api/recordings/{rec_id}/chat-replay")
 async def get_chat_replay(rec_id: str, request: Request):
     _require_maintenance_auth(request)
-    rec = _chat_record(rec_id)
+    rec = recordings.get(rec_id)
+    if not rec or rec.get("status") != "recording":
+        rec = _chat_record(rec_id)
+    if platform_key(rec.get("url") or "") != "tiktok":
+        raise HTTPException(404, "TikTok recording not found")
     return JSONResponse({"comments": rec.get("chat_replay", []),
                          "revision": rec.get("chat_replay_revision"),
-                         "source": "imported_local"}, headers={"Cache-Control": "private, no-store"})
+                         "source": _chat_replay_source(rec)}, headers={"Cache-Control": "private, no-store"})
 
 
 @app.put("/api/recordings/{rec_id}/chat-replay")
@@ -5059,6 +5073,70 @@ async def import_chat_replay(rec_id: str, request: Request):
         raise HTTPException(400, "Invalid chat replay; provide authorized, ordered comments within the known media duration") from None
     _persist_chat_replay(rec, rows)
     return {"count": len(rows), "revision": rec["chat_replay_revision"]}
+
+
+def _trusted_chat_target(rec_id):
+    """An opt-in collector may supply data only for independently verified rooms."""
+    _require_new_work_allowed()
+    if settings.get("engagement_input") is not True:
+        raise HTTPException(403, "Local engagement input is disabled")
+    if (_state_load_failed or _signer_block is not None or
+            settings.get("signer_enabled") or settings.get("euler_enabled")):
+        raise HTTPException(409, "Local collector is not eligible")
+    rec = recordings.get(rec_id)
+    if not rec or platform_key(rec.get("url") or "") != "tiktok":
+        raise HTTPException(404, "TikTok recording not found")
+    if (rec.get("status") != "recording" or rec.get("stopping") or
+            not _engagement_room_fresh(rec) or
+            not any(c.get("recording_id") == rec_id and c.get("url") == rec.get("url") for c in channels.values()) or
+            rec.get("engagement_source") in ("euler_stream", "local_signer") or
+            _chat_replay_source(rec) == "imported_local"):
+        raise HTTPException(409, "Recording is not eligible for local chat events")
+    now = time.time()
+    last_media = rec.get("last_media_at")
+    if not last_media or not 0 <= now-last_media <= 60 or last_media <= rec["media_started_at"]:
+        raise HTTPException(409, "Recording media is stalled")
+    return rec, min(now, last_media)-rec["media_started_at"]
+
+
+@app.post("/api/recordings/{rec_id}/chat-replay/events")
+async def append_chat_events(rec_id: str, request: Request):
+    _require_maintenance_auth(request)
+    rec, _ = _trusted_chat_target(rec_id)
+    if request.headers.get("content-type", "").split(";")[0].lower() != "application/json":
+        raise HTTPException(415, "JSON required")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body)+len(chunk) > 128*1024:
+            raise HTTPException(413, "Chat event batch exceeds 128 KiB")
+        body.extend(chunk)
+    _require_maintenance_auth(request)
+    current, elapsed = _trusted_chat_target(rec_id)
+    if current is not rec:
+        raise HTTPException(409, "Recording changed")
+    try:
+        data = json.loads(body)
+        if (not isinstance(data, dict) or set(data) != {"confirm", "expected_revision", "room_id", "comments"}
+                or data["confirm"] is not True or not isinstance(data["room_id"], str)
+                or (data["expected_revision"] is not None and
+                    (not isinstance(data["expected_revision"], str)
+                     or not re.fullmatch(r"[0-9a-f]{32}", data["expected_revision"])))
+                or not isinstance(data["comments"], list) or not 0 < len(data["comments"]) <= 100):
+            raise ValueError("Invalid chat batch")
+        if data["room_id"] != rec["viewer_room_id"]:
+            raise HTTPException(409, "Chat room changed")
+        _check_chat_mutation(rec_id, rec, data["expected_revision"])
+        batch = validate_chat(data["comments"], elapsed)
+        if batch[0]["seconds"] < elapsed-120:
+            raise HTTPException(409, "Chat batch is stale")
+        # CAS protects retries after an ambiguous result. Do not infer event
+        # identity from identical text/timestamps; the collector deduplicates.
+        old = rec.get("chat_replay", [])
+        rows = validate_chat(old + batch, elapsed)
+    except (ValueError, UnicodeError, RecursionError, TypeError):
+        raise HTTPException(400, "Invalid or oversized local chat batch") from None
+    _persist_chat_replay(rec, rows, "trusted_local_collector")
+    return {"accepted": len(batch), "count": len(rows), "revision": rec["chat_replay_revision"]}
 
 
 @app.delete("/api/recordings/{rec_id}/chat-replay")

@@ -101,3 +101,99 @@ class ChatApiTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(main.HTTPException) as error:
             await self.put(rows=[{"seconds":0,"text":"x"*MAX_CHAT_BYTES}])
         self.assertEqual(error.exception.status_code,413)
+
+
+class TrustedChatTests(ChatApiTests):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        now = time.time()
+        self.rec.update(status="recording", media_started_at=now-60, last_media_at=now,
+                        viewer_room_id="123", _verified_room_observation=("123", now))
+        self.other = dict(self.rec, id="s", url="https://www.tiktok.com/@other/live",
+                          viewer_room_id="456", _verified_room_observation=("456", now))
+        main.recordings["s"] = self.other
+        main.channels.update(c={"recording_id":"r", "url":self.rec["url"]},
+                             d={"recording_id":"s", "url":self.other["url"]})
+        main.settings["engagement_input"] = True
+        for name, value in (("_state_load_failed", False), ("_signer_block", None)):
+            p = patch.object(main, name, value); p.start(); self.addCleanup(p.stop)
+
+    async def append(self, rid="r", room="123", revision=None, rows=None, confirm=True, authenticated=True):
+        return await main.append_chat_events(rid, request({
+            "confirm":confirm, "room_id":room, "expected_revision":revision,
+            "comments":rows if rows is not None else [{"seconds":45,"text":"fixture comment"}]
+        }, authenticated))
+
+    async def test_import_read_delete_persistence_and_privacy(self):
+        # Import remains finished-only; live collector events use the append endpoint.
+        with self.assertRaises(main.HTTPException) as err:
+            await self.put()
+        self.assertEqual(err.exception.status_code,404)
+
+    async def test_auth_confirmation_maintenance_and_atomic_failure(self):
+        # Exercise the live append interface independently of finished imports.
+        for call,code in [(lambda:self.append(authenticated=False),401),
+                          (lambda:self.append(confirm=False),400),
+                          (lambda:self.append(room="456"),409)]:
+            with self.assertRaises(main.HTTPException) as err: await call()
+            self.assertEqual(err.exception.status_code,code)
+        main._maintenance_state["enabled"]=True
+        with self.assertRaises(main.HTTPException):await self.append()
+        main._maintenance_state["enabled"]=False
+        with patch.object(main,"_save_state_sync",return_value=False):
+            with self.assertRaises(main.HTTPException) as err:await self.append()
+            self.assertEqual(err.exception.status_code,507)
+        self.assertNotIn("chat_replay", self.rec)
+        self.assertNotIn("chat_replay_source", self.rec)
+
+    async def test_parallel_rooms_replay_cas_and_counts(self):
+        import asyncio
+        a,b=await asyncio.gather(self.append(), self.append("s","456",rows=[{"seconds":44,"text":"other room"}]))
+        self.assertEqual((a["count"],b["count"]),(1,1))
+        # The already supported counts route can accept both independently
+        # verified rooms as well. No signer concurrency or refusal change.
+        for rid, room, gifts in (("r","123",2),("s","456",5)):
+            window=main.EngagementWindow(start=30,end=45,room_id=room,gifts=gifts,likes=10)
+            self.assertEqual(await main.ingest_engagement(rid,main.EngagementInput(windows=[window])),
+                             {"accepted":1,"duplicates":0})
+        self.assertEqual((await main.recording_viewers("r"))["engagement"]["summary"]["gifts"]["total"],2)
+        self.assertEqual((await main.recording_viewers("s"))["engagement"]["summary"]["gifts"]["total"],5)
+        self.assertNotEqual(a["revision"],b["revision"])
+        with self.assertRaises(main.HTTPException) as err: await self.append()
+        self.assertEqual(err.exception.status_code,409)
+        await self.append(revision=a["revision"],rows=[{"seconds":46,"text":"second comment"}])
+        saved=state_store.load(main.STATE_FILE)["recordings"]
+        self.assertEqual(len(saved["r"]["chat_replay"]),2)
+        self.assertEqual(saved["s"]["chat_replay"],[{"seconds":44,"text":"other room"}])
+        self.assertNotIn("chat_replay_source",main._backup_metadata(self.rec))
+        self.assertNotIn("chat_replay",main._backup_metadata(self.rec))
+        response=json.loads((await main.get_chat_replay("r",request())).body)
+        self.assertEqual(response["source"],"trusted_local_collector")
+        self.assertEqual(len(response["comments"]),2)
+        self.assertNotIn("chat_replay",await main.recording_viewers("r"))
+        self.assertIsNone((await main.recording_viewers("r"))["engagement"]["summary"]["comments"]["total"])
+        self.rec.update(status="completed",duration_seconds=60)
+        self.assertEqual(json.loads((await main.get_chat_replay("r",request())).body)["source"],"trusted_local_collector")
+
+    async def test_no_ingest_after_refusal_or_conflicting_source(self):
+        for name,value in (("viewer_miss_reasons",{"access_refused":1}),
+                           ("viewer_miss_reasons",{"room_changed":1}),
+                           ("signer_refusal","broker_refused"),
+                           ("engagement_source","local_signer"),
+                           ("last_media_at",time.time()-61)):
+            old=self.rec.get(name)
+            self.rec[name]=value
+            with self.assertRaises(main.HTTPException) as err:await self.append()
+            self.assertEqual(err.exception.status_code,409)
+            if old is None:self.rec.pop(name)
+            else:self.rec[name]=old
+        for name,value in (("signer_enabled",True),("euler_enabled",True),("engagement_input",False)):
+            old=main.settings.get(name)
+            main.settings[name]=value
+            with self.assertRaises(main.HTTPException) as err:await self.append()
+            self.assertIn(err.exception.status_code,(403,409))
+            if old is None:main.settings.pop(name)
+            else:main.settings[name]=old
+        with patch.object(main,"_signer_block","fixture"):
+            with self.assertRaises(main.HTTPException):await self.append()
+        self.assertNotIn("chat_replay",self.rec)

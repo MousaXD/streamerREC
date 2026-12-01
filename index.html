@@ -805,7 +805,7 @@ header nav{gap:4px;min-width:0;margin:0}
     </section>
     <section class="player-section" id="chatReplayPanel" hidden>
       <div class="chart-title"><h3>Chat replay</h3><span id="chatReplayCount">—</span></div>
-      <p class="chart-note">Local import only: use a chat export you are authorized to retain, in JSON array format [{"seconds":12.5,"text":"Hello"}]. Text only, no user IDs. Import does not recover uncollected comments or change measured engagement counts. Data stays in local metadata and its local snapshots, not recording cloud metadata or clips.</p>
+      <p class="chart-note">Local chat from an explicitly authorized collector or import: use a chat export you are authorized to retain, in JSON array format [{"seconds":12.5,"text":"Hello"}]. Text only, no user IDs. Import does not recover uncollected comments or change measured engagement counts. Data stays in local metadata and its local snapshots, not recording cloud metadata or clips.</p>
       <div class="backup-actions"><button class="btn btn-ghost" id="chatReplayImport" type="button" onclick="$('chatReplayFile').click()">Import chat JSON</button><input type="file" id="chatReplayFile" accept=".json,application/json" onchange="importChatReplayFile()" hidden><button class="btn btn-ghost" id="chatReplayDelete" type="button" onclick="removeChatReplay()" disabled>Remove local chat</button><button class="btn btn-ghost" id="chatReplayReload" type="button" onclick="loadChatReplay()">Reload</button></div>
       <p class="chart-note" id="chatReplayNotice" role="status"></p>
       <div class="backup-actions"><button class="btn btn-ghost" type="button" id="chatReplayPrev" onclick="browseChatReplay(-1)" disabled>Previous 30</button><button class="btn btn-ghost" type="button" id="chatReplayNext" onclick="browseChatReplay(1)" disabled>Next 30</button><button class="btn btn-ghost" type="button" id="chatReplayFollow" onclick="followChatReplay()" disabled>Follow playback</button></div>
@@ -1335,7 +1335,7 @@ async function loadChatReplay(){
     if(!Array.isArray(d.comments)||d.comments.length>10000||d.comments.some((r,i)=>!r||typeof r.text!=='string'||!Number.isFinite(r.seconds)||r.seconds<0||(i&&r.seconds<d.comments[i-1].seconds))||(d.revision!==null&&!/^[0-9a-f]{32}$/.test(d.revision)))throw Error('Invalid chat replay');
     chatRows=d.comments;chatRevision=d.revision;chatLoaded=true;chatOffset=0;chatFollow=true;chatRenderKey='';
     if(playerData){playerData.chat_replay_count=chatRows.length;playerData.chat_replay_revision=chatRevision}
-    $('chatReplayCount').textContent=chatRows.length+' imported comments';renderChatReplay();
+    $('chatReplayCount').textContent=chatRows.length+(d.source==='trusted_local_collector'?' collected comments':' imported comments');renderChatReplay();
   }catch(e){if(current()){$('chatReplayNotice').textContent='Chat replay unavailable. Select Reload.';chatRows=[];chatRevision=null;chatRenderKey='';$('chatReplayRows').replaceChildren();$('chatReplayCount').textContent='—'}}
   finally{if(chatLoadToken===token){chatLoadToken=null;updateChatReplayControls()}}
 }
@@ -1350,9 +1350,9 @@ function renderChatReplay(){
   const key=chatRevision+'|'+chatOffset+'|'+end+'|'+chatFollow+'|'+!!playerData?.playable+'|'+playerMediaError;
   if(key===chatRenderKey){updateChatReplayControls();return}chatRenderKey=key;
   const box=$('chatReplayRows');box.replaceChildren();
-  $('chatReplayNotice').textContent=!chatRows.length?'No chat text saved. Import an authorized chat export.':end===chatOffset?'No imported comments at this playback position.':(chatOffset+1)+'–'+end+' of '+chatRows.length+(chatFollow?' · Following playback':' · Browsing');
+  $('chatReplayNotice').textContent=!chatRows.length?'No chat text saved. Import an authorized chat export.':end===chatOffset?'No saved comments at this playback position.':(chatOffset+1)+'–'+end+' of '+chatRows.length+(chatFollow?' · Following playback':' · Browsing');
   for(const c of chatRows.slice(chatOffset,end)){
-    const b=document.createElement('button');b.type='button';b.className='peak-row';b.disabled=!playerData?.playable||playerMediaError;
+    const b=document.createElement('button');b.type='button';b.className='peak-row';b.disabled=!playerData?.playable||playerMediaError||(Number.isFinite(playerData?.media_duration_seconds)&&c.seconds>playerData.media_duration_seconds);
     const t=document.createElement('b');t.textContent=fmtClock(c.seconds);const message=document.createElement('span');message.style.whiteSpace='pre-wrap';message.style.overflowWrap='anywhere';message.textContent=c.text;b.append(t,message);b.onclick=()=>seekObservation(c.seconds);box.append(b);
   }
   updateChatReplayControls();
@@ -1362,7 +1362,7 @@ function followChatReplay(){chatFollow=true;renderChatReplay()}
 async function importChatReplayFile(){
   const file=$('chatReplayFile').files[0];$('chatReplayFile').value='';if(!file||$('chatReplayImport').disabled)return;
   if(file.size>1024*1024)return toast('Chat file exceeds 1 MiB',true);
-  if(!confirm('Import this authorized chat export into local recording metadata? Existing imported comments will be replaced. Local state snapshots may retain earlier copies.'))return;
+  if(!confirm('Import this authorized chat export into local recording metadata? Existing saved comments will be replaced. Local state snapshots may retain earlier copies.'))return;
   const id=playerId,generation=playerGeneration,revision=chatRevision,token={};chatMutation=token;updateChatReplayControls();
   const current=()=>playerId===id&&playerGeneration===generation&&chatMutation===token;
   try{
@@ -1373,7 +1373,7 @@ async function importChatReplayFile(){
   finally{if(current()){chatMutation=null;await loadChatReplay()}}
 }
 async function removeChatReplay(){
-  if($('chatReplayDelete').disabled||!confirm('Remove the imported chat from the active local recording index? Existing local snapshots may still contain it.'))return;
+  if($('chatReplayDelete').disabled||!confirm('Remove the saved chat from the active local recording index? Existing local snapshots may still contain it.'))return;
   const id=playerId,generation=playerGeneration,revision=chatRevision,token={};chatMutation=token;updateChatReplayControls();
   const current=()=>playerId===id&&playerGeneration===generation&&chatMutation===token;
   try{await api('/api/recordings/'+encodeURIComponent(id)+'/chat-replay?confirm=true&expected_revision='+encodeURIComponent(revision),{method:'DELETE'});if(current())toast('Local chat removed')}
