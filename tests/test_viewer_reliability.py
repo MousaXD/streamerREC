@@ -165,3 +165,21 @@ class ViewerReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['viewer_count'],42)
         self.assertEqual(result['like_total'],75)
         spawn.assert_not_awaited()
+
+
+    async def test_alternate_room_change_stops_old_room_probe(self):
+        changed=self.observation(None,viewer_status='room_changed')
+        changed.update(is_live=False,room_id='456')
+        with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=self.observation(None))),patch.object(main,'probe_tiktok_user_room',AsyncMock(return_value=changed)),patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn:
+            result=await main.probe_live(URL,viewer_only=True,allow_fallback=False,room_id='123')
+        self.assertEqual(result,changed)
+        spawn.assert_not_awaited()
+
+    async def test_verified_alternate_room_survives_extractor_failure(self):
+        unknown=self.observation(None)
+        unknown.update(is_live=False,room_id='')
+        alternate=self.observation(None)
+        alternate['viewer_source']='tiktok-user-room'
+        with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=unknown)),patch.object(main,'probe_tiktok_user_room',AsyncMock(return_value=alternate)),patch.object(main.asyncio,'create_subprocess_exec',AsyncMock(side_effect=OSError)):
+            result=await main.probe_live(URL,viewer_only=True,allow_fallback=False,room_id='123')
+        self.assertEqual(result,alternate)

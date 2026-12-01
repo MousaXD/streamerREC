@@ -34,6 +34,16 @@ try {
       playerData.engagement={input_enabled:true,windows:[{start:15,end:30,gifts:3,likes:null}],summary:{gifts:{total:3,per_minute:12,peak_per_minute:12,covered_seconds:15}}};
       $('engagementMetric').value='gifts';renderEngagementData();checks.engagement=$('engagementTotal').textContent==='3'&&$('engagementRate').textContent==='12'&&$('engagementChart').querySelectorAll('rect').length===1;
       $('engagementMetric').value='likes';renderEngagementData();checks.missingEngagement=$('engagementTotal').textContent==='—'&&$('engagementChart').textContent.includes('No received event data');
+      playerData.engagement.summary.likes={total:50,covered_seconds:15};
+      playerData.engagement.summary.comments={total:3,covered_seconds:15};
+      renderViewerData();checks.metricOverview=$('engagementOverview').textContent.includes('Comments')&&$('engagementOverview').textContent.includes('Received gifts')&&$('receivedLikesNotice').textContent.includes('50 likes');
+      $('engagementOverview').querySelectorAll('button')[1].click();checks.metricSelection=$('engagementMetric').value==='comments'&&$('engagementTotal').textContent==='3';
+      playerData.engagement.windows=Array.from({length:1100},(_,i)=>({start:i*15,end:(i+1)*15,comments:1}));
+      playerData.engagement.summary.comments={total:1100,covered_seconds:16500};playerData.media_duration_seconds=20000;
+      renderViewerData();const longPath=$('engagementChart').querySelector('path');
+      checks.fullEngagement=!!longPath&&(longPath.getAttribute('d').match(/M/g)||[]).length===1100&&$('engagementCoverage').textContent.includes('All intervals plotted');
+      checks.fullMediaSpan=Number($('viewerChart').dataset.duration)===20000;
+      playerData.media_duration_seconds=3435;
       playerData.viewer_miss_reasons={access_refused:1};playerData.viewer_attempts=9;playerData.viewer_misses=1;renderViewerData();
       checks.refusal=!$('viewerRefusal').hidden&&$('viewerRefusal').textContent.includes('sampling stopped for this recording')&&$('chartSample').textContent==='Sampling stopped'&&$('statPeak').textContent==='166'&&!!$('viewerChart')&&$('viewerCoverage').textContent.includes('8 measured observations')&&!$('viewerCoverage').textContent.includes('target observations');
       const refusedCard=card({id:'fixture-channel',display_name:'Fixture',is_live:true,rec_status:'recording',viewer_access_refused:true,viewer_age_seconds:1,viewer_count:123,viewer_peak:166});

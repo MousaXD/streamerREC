@@ -792,10 +792,11 @@ header nav{gap:4px;min-width:0;margin:0}
       <div class="stats-grid"><div class="stat-box"><b id="likesPeak">—</b><span id="likesPeakLabel">Peak likes/min</span></div><div class="stat-box"><b id="likesAverage">—</b><span id="likesAverageLabel">Average likes/min</span></div><div class="stat-box"><b id="likesObserved">—</b><span>Likes in measured intervals</span></div></div>
       <div class="chart-wrap"><div id="likesChart" class="viewer-empty"></div><div id="likesCoverage" class="chart-note"></div><div id="likesSelected" class="chart-note" aria-live="polite"></div></div>
       <div id="likesMoments" class="peak-list"></div>
-      <p class="chart-note">Rates are averages between actual cumulative room-like readings, not exact second-by-second events. The first reading is a baseline; long gaps, counter resets and counter-source changes are excluded. Click a rate interval to seek to its start.</p>
+      <p class="chart-note" id="receivedLikesNotice" hidden></p><p class="chart-note">Rates are averages between actual cumulative room-like readings, not exact second-by-second events. The first reading is a baseline; long gaps, counter resets and counter-source changes are excluded. Click a rate interval to seek to its start.</p>
     </section>
     <section class="player-section" id="engagementPanel" hidden>
       <div class="chart-title"><h3>Live-event engagement</h3><select class="sel" id="engagementMetric" aria-label="Engagement metric" onchange="renderEngagementData()"><option value="likes">Received likes</option><option value="gifts">Received gifts</option><option value="comments">Comments</option><option value="shares">Shares</option><option value="follows">Follows</option></select></div>
+      <div class="stats-grid" id="engagementOverview" aria-label="Received event totals"></div><p class="chart-note" id="engagementOverviewNote"></p>
       <p class="chart-note" id="engagementStatus"></p><p class="chart-note" id="engagementSignerDiagnostics" hidden></p>
       <div class="stats-grid"><div class="stat-box"><b id="engagementTotal">—</b><span>Count in measured intervals</span></div><div class="stat-box"><b id="engagementRate">—</b><span>Average / min</span></div><div class="stat-box"><b id="engagementPeak">—</b><span>Peak / min</span></div></div>
       <div class="chart-wrap"><div id="engagementChart" class="viewer-empty"></div><div id="engagementCoverage" class="chart-note"></div></div>
@@ -1399,8 +1400,18 @@ async function createSelectedClip(){
   catch(e){if(clipRequest===token){$('clipNotice').textContent=e.message;toast(e.message,true)}}
   finally{if(clipRequest===token){clipRequest=null;$('clipCreate').disabled=!playerData?.can_clip}}
 }
+function analyticsSpan(d,...ends){
+  return Math.max(0,...[d?.elapsed_seconds,d?.media_duration_seconds,...ends].filter(n=>Number.isFinite(n)&&n>=0));
+}
 function renderLikesData(){
   const d=playerData,likes=d?.likes,panel=$('likesPanel');panel.hidden=!likes;if(!likes)return;
+  const received=d.engagement?.summary?.likes,notice=$('receivedLikesNotice');
+  notice.hidden=!Number.isFinite(received?.total);
+  notice.replaceChildren();
+  if(!notice.hidden){
+    notice.append(document.createTextNode(fmtViews(received.total)+' likes were separately received as live events. These are not cumulative room totals. '));
+    const link=document.createElement('button');link.type='button';link.className='btn btn-ghost';link.textContent='Show received likes timeline';link.onclick=()=>{$('engagementMetric').value='likes';renderEngagementData();$('engagementPanel').scrollIntoView({block:'nearest'})};notice.append(link);
+  }
   const windows=likes.windows||[],unit=$('likesUnit').value==='per_second'?'per_second':'per_minute',label=unit==='per_second'?'likes/sec':'likes/min';
   const rate=n=>Number.isFinite(n)?n.toLocaleString(undefined,{maximumFractionDigits:2}):'—';
   $('likesPeakLabel').textContent='Peak '+label;$('likesAverageLabel').textContent='Average '+label;
@@ -1408,7 +1419,7 @@ function renderLikesData(){
   const refused=viewerAccessRefused(d);
   $('likesCoverage').textContent=`${likes.observations} total readings · ${fmtClock(likes.covered_seconds)} measured intervals`+(likes.latest_total!=null?` · Last reported room total: ${fmtViews(likes.latest_total)} likes`:'')+(refused?' · Room-count sampling stopped after access refusal.':'');
   if(!windows.length){$('likesChart').className='viewer-empty';$('likesChart').textContent=refused?'No measured like rates before room-count sampling stopped. Two valid readings are needed.':'No like rates collected yet. Two valid readings are needed; older recordings cannot be backfilled.';$('likesMoments').textContent='';return}
-  const box=$('likesChart');box.className='';const width=Math.max(280,Math.round(box.clientWidth||800)),height=170,left=58,right=12,top=12,bottom=30,plotW=width-left-right,plotH=height-top-bottom,end=Math.max(1,d.elapsed_seconds||0,windows.at(-1).end),max=Math.max(1,...windows.map(w=>w[unit]));
+  const box=$('likesChart');box.className='';const width=Math.max(280,Math.round(box.clientWidth||800)),height=170,left=58,right=12,top=12,bottom=30,plotW=width-left-right,plotH=height-top-bottom,end=Math.max(1,analyticsSpan(d,windows.at(-1).end)),max=Math.max(1,...windows.map(w=>w[unit]));
   const x=t=>left+plotW*t/end,y=n=>top+plotH*(1-n/max);
   const grid=[0,max/2,max].map(n=>`<line x1="${left}" x2="${width-right}" y1="${y(n)}" y2="${y(n)}" stroke="var(--line2)"/><text x="${left-6}" y="${y(n)+4}" text-anchor="end" font-size="11" fill="var(--dim)">${rate(n)}</text>`).join('')+[0,.5,1].map(f=>`<text x="${x(end*f)}" y="${height-8}" text-anchor="${f===0?'start':f===1?'end':'middle'}" font-size="11" fill="var(--dim)">${fmtClock(end*f)}</text>`).join('');
   box.innerHTML=`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Measured ${label} by recording interval">${grid}${windows.map((w,i)=>`<rect data-window="${i}" x="${x(w.start)}" y="${y(w[unit])}" width="${Math.max(.3,x(w.end)-x(w.start))}" height="${Math.max(1,top+plotH-y(w[unit]))}"><title>${fmtClock(w.start)}–${fmtClock(w.end)}: ${rate(w[unit])} ${label}</title></rect>`).join('')}</svg>`;
@@ -1431,6 +1442,14 @@ function renderEngagementData(){
   const d=playerData,e=d?.engagement,box=$('engagementChart'),panel=$('engagementPanel');panel.hidden=!e;if(!e)return;
   const metric=$('engagementMetric').value,stats=e.summary?.[metric]||{},rows=(e.windows||[]).filter(w=>Number.isFinite(w[metric]));
   const fmt=n=>Number.isFinite(n)?n.toLocaleString(undefined,{maximumFractionDigits:2}):'—';
+  const overview=$('engagementOverview');overview.replaceChildren();
+  for(const [key,label] of [['likes','Received likes'],['comments','Comments'],['gifts','Received gifts'],['shares','Shares'],['follows','Follows']]){
+    const m=e.summary?.[key],b=document.createElement('button');b.type='button';b.className='stat-box';b.setAttribute('aria-pressed',String(key===metric));b.style.cursor='pointer';
+    const value=document.createElement('b');value.textContent=fmt(m?.total);const caption=document.createElement('span');caption.textContent=label;
+    const coverage=document.createElement('span');coverage.textContent=Number.isFinite(m?.total)?fmtClock(m.covered_seconds||0)+' measured':'Not observed';
+    b.append(value,caption,coverage);b.onclick=()=>{$('engagementMetric').value=key;renderEngagementData()};overview.append(b);
+  }
+  $('engagementOverviewNote').textContent='Select any metric to see its full timeline. Comments are counts, not chat text. Missing values are unknown, not zero.';
   $('engagementTotal').textContent=fmt(stats.total);$('engagementRate').textContent=fmt(stats.per_minute);$('engagementPeak').textContent=fmt(stats.peak_per_minute);
   const brokerStatus=signerStatusLabel(e.signer_status);
   const blocked=e.signer_blocked?('Local TikTok Signer blocked: '+signerStatusLabel(e.signer_blocked)+'. Host review required; changing settings will not reset the block.'):null;
@@ -1439,29 +1458,35 @@ function renderEngagementData(){
   diag.hidden=!showSigner;
   const lastAccepted=signerObservedAt(e.signer_last_accepted_at);
   diag.textContent=showSigner?signerDiagnosticsLabel(e.signer_diagnostics)+' · Last newly accepted event (runtime observation, not a saved interval): '+(lastAccepted||'Unavailable'):'';
-  $('engagementCoverage').textContent=rows.length+' measured intervals · '+fmtClock(stats.covered_seconds||0)+' covered'+(rows.length>1000?' · Showing latest 1,000 intervals in chart':'');
+  const fullSpan=analyticsSpan(d,rows.at(-1)?.end);
+  $('engagementCoverage').textContent=rows.length+' measured intervals · '+fmtClock(stats.covered_seconds||0)+' covered'+(fullSpan?' of '+fmtClock(fullSpan)+' timeline':'')+(rows.length>1000?' · All intervals plotted':'');
   const peaks=$('engagementMoments');peaks.replaceChildren();box.replaceChildren();
   if(!rows.length){box.className='viewer-empty';box.textContent='No received event data for this metric. No zero values have been assumed.';return}
   box.className='';
-  const visible=rows.slice(-1000),width=Math.max(280,Math.round(box.clientWidth||800)),height=170,left=58,right=12,top=12,bottom=30;
-  const span=Math.max(1,d.elapsed_seconds||0,visible.at(-1).end),max=Math.max(1,...visible.map(w=>w[metric]*60/(w.end-w.start)));
+  const visible=rows,width=Math.max(280,Math.round(box.clientWidth||800)),height=170,left=58,right=12,top=12,bottom=30;
+  const span=Math.max(1,fullSpan),max=Math.max(1,...visible.map(w=>w[metric]*60/(w.end-w.start)));
   const x=t=>left+(width-left-right)*t/span,y=n=>top+(height-top-bottom)*(1-n/max);
   const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 '+width+' '+height);svg.setAttribute('role','img');svg.setAttribute('aria-label',metric+' per minute in received intervals');box.append(svg);
   for(const n of [0,max/2,max]){const line=document.createElementNS(ns,'line');for(const [k,v] of Object.entries({x1:left,x2:width-right,y1:y(n),y2:y(n),stroke:'var(--line2)'}))line.setAttribute(k,v);svg.append(line);const text=document.createElementNS(ns,'text');text.setAttribute('x',left-6);text.setAttribute('y',y(n)+4);text.setAttribute('text-anchor','end');text.setAttribute('font-size','11');text.setAttribute('fill','var(--dim)');text.textContent=fmt(n);svg.append(text)}
-  for(const w of visible){const rate=w[metric]*60/(w.end-w.start),bar=document.createElementNS(ns,'rect');for(const [k,v] of Object.entries({x:x(w.start),y:Math.min(y(rate),height-bottom-1),width:Math.max(.3,x(w.end)-x(w.start)),height:Math.max(1,height-bottom-y(rate)),fill:'var(--acc)'}))bar.setAttribute(k,v);const label=document.createElementNS(ns,'title');label.textContent=fmtClock(w.start)+' – '+fmtClock(w.end)+' · '+fmt(rate)+'/min';bar.append(label);bar.addEventListener('click',()=>seekObservation(w.start));svg.append(bar)}
+  if(visible.length>1000){
+    const path=document.createElementNS(ns,'path');path.setAttribute('fill','var(--acc)');
+    path.setAttribute('d',visible.map(w=>{const rate=w[metric]*60/(w.end-w.start),a=x(w.start),b=x(w.end),base=height-bottom,t=Math.min(y(rate),base-1);return 'M'+a.toFixed(3)+' '+base+'V'+t.toFixed(3)+'H'+b.toFixed(3)+'V'+base+'Z'}).join(' '));svg.append(path);
+    svg.addEventListener('click',event=>{const rect=svg.getBoundingClientRect(),t=((event.clientX-rect.left)/rect.width*width-left)/(width-left-right)*span;const w=visible.find(w=>w.start<=t&&t<w.end);if(w)seekObservation(w.start)});
+  }else for(const w of visible){const rate=w[metric]*60/(w.end-w.start),bar=document.createElementNS(ns,'rect');for(const [k,v] of Object.entries({x:x(w.start),y:Math.min(y(rate),height-bottom-1),width:Math.max(.3,x(w.end)-x(w.start)),height:Math.max(1,height-bottom-y(rate)),fill:'var(--acc)'}))bar.setAttribute(k,v);const label=document.createElementNS(ns,'title');label.textContent=fmtClock(w.start)+' – '+fmtClock(w.end)+' · '+fmt(rate)+'/min';bar.append(label);bar.addEventListener('click',()=>seekObservation(w.start));svg.append(bar)}
   for(const f of [0,.5,1]){const label=document.createElementNS(ns,'text');label.setAttribute('x',x(span*f));label.setAttribute('y',height-8);label.setAttribute('font-size','11');label.setAttribute('fill','var(--dim)');label.setAttribute('text-anchor',f===0?'start':f===1?'end':'middle');label.textContent=fmtClock(span*f);svg.append(label)}
   for(const w of [...rows].sort((a,b)=>b[metric]/(b.end-b.start)-a[metric]/(a.end-a.start)).slice(0,5)){const b=document.createElement('button');b.className='peak-row';const label=document.createElement('span');label.textContent=fmtClock(w.start)+' – '+fmtClock(w.end)+' · '+fmt(w[metric])+' '+metric;const value=document.createElement('b');value.textContent=fmt(w[metric]*60/(w.end-w.start))+'/min';b.append(label,value);b.onclick=()=>seekObservation(w.start);peaks.append(b)}
 }
 function renderViewerData(){
   const d=playerData;if(!d)return;renderLikesData();renderEngagementData();const summary=d.summary||{},samples=d.samples||[],video=$('playerVideo'),refused=viewerAccessRefused(d);
   $('statPeak').textContent=fmtViews(summary.peak_viewers);$('statAvg').textContent=fmtViews(summary.average_viewers);$('statSamples').textContent=(summary.samples||0).toLocaleString();
-  const interval=d.interval_seconds||30,elapsed=Math.max(0,d.elapsed_seconds||0,samples.at(-1)?.seconds||0),expected=Math.max(1,Math.ceil(elapsed/interval));
+  const interval=d.interval_seconds||30,elapsed=analyticsSpan(d,samples.at(-1)?.seconds),expected=Math.max(1,Math.ceil(elapsed/interval));
   $('chartSample').textContent=refused?'Sampling stopped':d.status==='finalizing'?'Finalizing media…':`Target: every ${interval}s`;
   const refusal=$('viewerRefusal'),notice=refused?'The provider refused viewer access. Viewer sampling stopped for this recording. Previously measured observations remain available; unmeasured periods are unknown.':'';
   if(refusal.textContent!==notice)refusal.textContent=notice;refusal.hidden=!refused;
   const attempts=d.viewer_attempts,misses=d.viewer_misses;
   const coverage=refused?`${samples.length} measured observations`:elapsed>=interval?`${samples.length} of ~${expected} target observations`:`${samples.length} observations`;
-  $('viewerCoverage').textContent=coverage+(attempts!=null?` · ${misses||0} unavailable of ${attempts} completed checks`:' · historical attempt data unavailable')+(elapsed>=interval&&samples.length/expected<.5?' · Sparse data — peak and average may not represent this recording.':'');
+  const observedRange=samples.length?' · First '+fmtClock(samples[0].seconds)+' / last '+fmtClock(samples.at(-1).seconds)+' of '+fmtClock(elapsed):elapsed?' · Full timeline '+fmtClock(elapsed):'';
+  $('viewerCoverage').textContent=coverage+observedRange+(attempts!=null?` · ${misses||0} unavailable of ${attempts} completed checks`:' · historical attempt data unavailable')+(elapsed>=interval&&samples.length/expected<.5?' · Sparse data — peak and average may not represent this recording.':'');
   $('jumpPeak').disabled=!(d.playable&&!playerMediaError&&summary.peak_seconds!=null&&(!Number.isFinite(d.media_duration_seconds)||summary.peak_seconds<=d.media_duration_seconds));
   if(!samples.length){$('viewerChartBox').className='viewer-empty';$('viewerChartBox').textContent=refused?'No viewer observations were collected before access was refused.':'No concurrent viewer data collected. Older recordings cannot be backfilled; live platforms may not report counts.';$('peakList').textContent='No measured peaks.';return}
   const width=Math.max(280,Math.round($('viewerChartBox').clientWidth||800)),height=200,left=width<450?42:56,right=12,top=18,bottom=35,plotW=width-left-right,plotH=height-top-bottom;

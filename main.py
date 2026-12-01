@@ -1187,12 +1187,16 @@ async def probe_live(url: str, proxy: str = "", cookies_file: str = "", *, allow
             if direct.get("viewer_status") == "access_refused" or direct.get("viewer_count") is not None or direct.get("live_check_status") == "offline":
                 return direct
             alternate = await probe_tiktok_user_room(url, proxy, cookie_path, room_id=room_id or direct.get("room_id"))
-            if alternate.get("viewer_status") == "access_refused":
+            if alternate.get("viewer_status") in ("access_refused", "room_changed"):
+                # A confirmed room change must not trigger another extractor for the old recording.
                 return alternate
             if alternate.get("viewer_count") is not None or alternate.get("live_check_status") == "offline":
                 if direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None:
                     alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
                 return alternate
+            if not direct.get("is_live") and alternate.get("is_live"):
+                # Retain verified room evidence when no concurrent count is available.
+                direct = alternate
         cmd = ["yt-dlp", "--dump-single-json", "--skip-download",
                "--socket-timeout", "8" if viewer_only else "20", "--playlist-items", "1"]
         if viewer_only:
