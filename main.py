@@ -1243,6 +1243,12 @@ async def _probe_live_with_cookie(url, proxy, cookie_path, *, allow_fallback, vi
             # A confirmed room change must not trigger another extractor for the old recording.
             return alternate
         if alternate.get("viewer_count") is not None or alternate.get("live_check_status") == "offline":
+            # Preserve only the original exact-room observation, never refresh its timestamp.
+            if (alternate.get("is_live") and direct.get("is_live") and direct.get("room_id")
+                    and direct["room_id"] == alternate.get("room_id")
+                    and alternate.get("verified_room_observed_at") is None
+                    and direct.get("verified_room_observed_at") is not None):
+                alternate["verified_room_observed_at"] = direct["verified_room_observed_at"]
             if (alternate.get("is_live") and direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None):
                 alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
             return alternate
@@ -1413,6 +1419,10 @@ async def _sample_recording_viewers(ch_id: str, rec_id: str):
         except ValueError:
             pass
         record_miss("access_refused", observed_at)
+        return
+    if info.get("viewer_status") == "room_changed":
+        # An explicit mismatch is terminal for engagement even without a stored room ID.
+        record_miss("room_changed", observed_at)
         return
     if not media_fresh():
         record_miss("media_stalled", observed_at)
