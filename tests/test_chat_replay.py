@@ -197,3 +197,82 @@ class TrustedChatTests(ChatApiTests):
         with patch.object(main,"_signer_block","fixture"):
             with self.assertRaises(main.HTTPException):await self.append()
         self.assertNotIn("chat_replay",self.rec)
+
+    async def audience(self, rid="r", room="123", rows=None, confirm=True, authenticated=True):
+        req=main.AudienceInput(confirm=confirm,room_id=room,observations=rows if rows is not None else [
+            {"seconds":30,"viewers":0,"total_likes":100},
+            {"seconds":45,"viewers":12,"total_likes":125}])
+        return await main.ingest_audience(rid,request(req.model_dump(),authenticated=authenticated))
+
+    async def test_audience_gauges_keep_sources_rooms_and_units_separate(self):
+        self.assertEqual(await self.audience(),{"accepted":4,"duplicates":0})
+        self.assertEqual(await self.audience(),{"accepted":0,"duplicates":4})
+        self.assertEqual(await self.audience("s","456",rows=[{"seconds":44,"viewers":90}]),
+                         {"accepted":1,"duplicates":0})
+        self.assertEqual([p["viewers"] for p in self.rec["viewer_samples"]],[0,12])
+        self.assertEqual([p["viewers"] for p in self.other["viewer_samples"]],[90])
+        view=await main.recording_viewers("r")
+        self.assertEqual(view["summary"]["peak_viewers"],12)
+        self.assertEqual(view["likes"]["observed_likes"],25)
+        self.assertIsNone(view["engagement"]["summary"]["likes"]["total"])
+        self.assertEqual(view["samples"][0]["source"],"trusted_local_collector")
+        saved=state_store.load(main.STATE_FILE)["recordings"]
+        self.assertEqual(saved["r"]["viewer_samples"],self.rec["viewer_samples"])
+        self.assertEqual(saved["r"]["like_samples"],self.rec["like_samples"])
+        self.assertEqual(main._backup_metadata(self.rec)["viewer_samples"],self.rec["viewer_samples"])
+        self.rec.pop("_verified_room_observation")
+        self.assertFalse(main._engagement_room_fresh(self.rec),
+                         "Collector gauges must never independently authorize admission")
+        with self.assertRaises(main.HTTPException):await self.audience()
+
+    async def test_audience_atomic_validation_and_auth(self):
+        for kwargs,code in [
+            ({"authenticated":False},401),({"confirm":False},400),({"room":"456"},409),
+            ({"rows":[{"seconds":40,"viewers":1},{"seconds":39,"viewers":2}]},400),
+            ({"rows":[{"seconds":30,"viewers":1},{"seconds":900,"viewers":2}]},409),
+            ({"rows":[{"seconds":30.03,"viewers":1}]},400),
+            ({"rows":[{"seconds":30}]},400)]:
+            with self.subTest(kwargs=kwargs),self.assertRaises(main.HTTPException) as err:
+                await self.audience(**kwargs)
+            self.assertEqual(err.exception.status_code,code)
+            self.assertNotIn("viewer_samples",self.rec)
+            self.assertNotIn("like_samples",self.rec)
+        with patch.object(main,"_save_state_sync",return_value=False):
+            with self.assertRaises(main.HTTPException) as err:await self.audience()
+            self.assertEqual(err.exception.status_code,507)
+        self.assertNotIn("viewer_samples",self.rec)
+        with self.assertRaises(main.HTTPException) as err:
+            await main.ingest_audience("r",request({"extra":"x"*65536}))
+        self.assertEqual(err.exception.status_code,413)
+        with self.assertRaises(main.HTTPException) as err:
+            await main.ingest_audience("r",request({"confirm":True,"room_id":"123","observations":[{"seconds":1,"viewers":"PRIVATE_FIXTURE"}]}))
+        self.assertEqual(err.exception.status_code,400)
+        self.assertNotIn("PRIVATE_FIXTURE",err.exception.detail)
+        await self.audience()
+        for rows in [[{"seconds":30,"viewers":999}],[{"seconds":40,"viewers":2}]]:
+            with self.assertRaises(main.HTTPException) as err:await self.audience(rows=rows)
+            self.assertEqual(err.exception.status_code,409)
+        self.assertEqual(len(self.rec["viewer_samples"]),2)
+
+    async def test_audience_and_count_paths_share_refusal_and_maintenance_gates(self):
+        win=main.EngagementInput(windows=[main.EngagementWindow(start=30,end=45,room_id="123",likes=1)])
+        for flag,value in (("_signer_block","broker_refused"),("_state_load_failed",True),
+                           ("_maintenance_state",{"enabled":True,"generation":1})):
+            with patch.object(main,flag,value):
+                self.assertEqual((await main.engagement_targets())["targets"],[])
+                for call in (lambda:self.audience(),lambda:self.append(),lambda:main.ingest_engagement("r",win)):
+                    with self.assertRaises(main.HTTPException) as err:await call()
+                    self.assertEqual(err.exception.status_code,409)
+        self.rec["viewer_miss_reasons"]={"access_refused":1}
+        self.assertNotIn("r",[d["recording_id"] for d in (await main.engagement_targets())["targets"]])
+        for call in (lambda:self.audience(),lambda:self.append(),lambda:main.ingest_engagement("r",win)):
+            with self.assertRaises(main.HTTPException):await call()
+        self.assertNotIn("viewer_samples",self.rec)
+
+    async def test_audience_strict_schema(self):
+        from pydantic import ValidationError
+        for obs in ({"seconds":True,"viewers":1},{"seconds":1,"viewers":True},
+                    {"seconds":1,"total_likes":-1},{"seconds":float("inf"),"viewers":1},
+                    {"seconds":1,"viewers":1,"user_id":"not accepted"}):
+            with self.subTest(obs=obs),self.assertRaises(ValidationError):
+                main.AudienceInput(confirm=True,room_id="123",observations=[obs])

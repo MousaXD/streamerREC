@@ -81,3 +81,47 @@ Validation: isolated tests cover strict parsing, local persistence,
 authorization, CAS replacement, failed-save rollback, maintenance protection,
 backup exclusion, and the unchanged engagement counts. Synthetic browser tests
 cover literal text, paging, playback following and clearing between recordings.
+
+## Optional trusted local audience snapshots
+
+The same separately authorized collector can supply concurrent viewer snapshots
+and cumulative room-like totals through
+`POST /api/recordings/{id}/audience-observations`. This is a local,
+authenticated input contract, not a new TikTok provider or signer connection.
+It uses the same admission checks as the local count and chat routes:
+explicit opt-in, no competing automatic event source, fresh independent
+matching room evidence, active media, no maintenance drain, room change,
+access refusal or durable signer block. The incoming observations can never
+refresh independent room evidence or authorize subsequent collection.
+
+Illustrative synthetic body:
+
+```json
+{
+  "confirm": true,
+  "room_id": "123",
+  "observations": [
+    {"seconds": 30, "viewers": 0, "total_likes": 100},
+    {"seconds": 45, "viewers": 12, "total_likes": 125}
+  ]
+}
+```
+
+Each request accepts 1–60 strictly ordered observations within the current
+media position and no more than 120 seconds behind it, at 0.1-second
+precision, with a 64 KiB request limit. Null/omitted metrics are unknown;
+zero is a real measured value. The collector must validate the provider's
+semantics and may not substitute total views or popularity for concurrent
+viewers. Gauges are not engagement deltas: received likes and cumulative
+likes remain separate, and rates do not bridge sources. Exact repeated
+observations from the same source are idempotent within the accepted time
+window. Conflicting or out-of-order observations reject the entire batch.
+A response counts individual accepted/duplicate metric observations, not
+rows. A failed durable save restores both previous sample arrays. Source
+labels distinguish local observations from independent metadata probes.
+No credentials or provider event payloads are accepted.
+
+Both the target list and all three local input routes enforce the shared
+collector gate. No production settings are changed by installation.
+No working live provider is bundled; permission and actual event delivery
+must be established before using the interface.

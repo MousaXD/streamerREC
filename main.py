@@ -4302,15 +4302,18 @@ def _engagement_room_fresh(rec):
             and type(evidence[1]) in (int,float)
             and rec["media_started_at"] <= evidence[1] <= now and now-evidence[1]<=90):
         return True
+    # Locally submitted snapshots are analytics, not independent admission evidence.
     points=rec.get("viewer_samples",[])
-    if points and points[-1].get("room_id")==room:
-        observed=points[-1].get("observed_at",0)
+    point=next((p for p in reversed(points) if p.get("source")!="trusted_local_collector"),None)
+    if point and point.get("room_id")==room:
+        observed=point.get("observed_at",0)
         if rec["media_started_at"] <= observed <= now and now-observed<=90:
             return True
     likes=rec.get("like_samples",[])
-    return bool(likes and likes[-1].get("room_id")==room and
-                likes[-1]["seconds"] >= 0 and
-                0<=now-(rec["media_started_at"]+likes[-1]["seconds"])<=90)
+    like=next((p for p in reversed(likes) if p.get("field")!="trusted_local_collector.total_likes"),None)
+    return bool(like and like.get("room_id")==room and
+                like["seconds"] >= 0 and
+                0<=now-(rec["media_started_at"]+like["seconds"])<=90)
 
 
 _euler_states = {}
@@ -4615,38 +4618,53 @@ async def euler_status():
     return {"configured":bool(euler_events.read_key()),"enabled":bool(settings.get("euler_enabled")),"states":dict(_euler_states)}
 
 
+def _local_collector_allowed():
+    return (settings.get("engagement_input") is True and not _maintenance_enabled()
+            and not _state_load_failed and _signer_block is None
+            and not settings.get("signer_enabled") and not settings.get("euler_enabled"))
+
+
+def _local_collector_target(rec_id):
+    _require_new_work_allowed()
+    if settings.get("engagement_input") is not True:
+        raise HTTPException(403,"Local engagement input is disabled")
+    if not _local_collector_allowed():
+        raise HTTPException(409,"Local collector is not eligible")
+    rec=recordings.get(rec_id)
+    if not rec or platform_key(rec.get("url") or "")!="tiktok":
+        raise HTTPException(404,"TikTok recording not found")
+    if (rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec)
+            or rec.get("engagement_source") in ("euler_stream","local_signer")
+            or not any(c.get("recording_id")==rec_id and c.get("url")==rec.get("url") for c in channels.values())):
+        raise HTTPException(409,"Recording must be active with an independently verified room and eligible local source")
+    now=time.time()
+    last_media=rec.get("last_media_at")
+    if not last_media or not 0<=now-last_media<=60 or last_media<=rec["media_started_at"]:
+        raise HTTPException(409,"Recording media is stalled")
+    return rec,min(now,last_media)-rec["media_started_at"]
+
+
 @app.get("/api/engagement/targets")
 async def engagement_targets():
     """Only authenticated, opted-in local collectors may discover active rooms."""
     if not settings.get("engagement_input"):
         raise HTTPException(403,"Local engagement input is disabled")
-    return {"targets":[{"recording_id":rid,"room_id":r["viewer_room_id"],"media_started_at":r["media_started_at"],
-                        "last_end":r["engagement_windows"][-1]["end"] if r.get("engagement_windows") else 0}
-            for rid,r in recordings.items()
-            if r.get("status")=="recording" and not r.get("stopping")
-            and platform_key(r.get("url") or "")=="tiktok" and _engagement_room_fresh(r)
-            and r.get("last_media_at") and 0<=time.time()-r["last_media_at"]<=60
-            and any(c.get("recording_id")==rid and c.get("url")==r.get("url") for c in channels.values())]}
+    if not _local_collector_allowed():
+        return {"targets":[]}
+    targets=[]
+    for rid in recordings:
+        try:
+            r,_=_local_collector_target(rid)
+        except HTTPException:
+            continue
+        targets.append({"recording_id":rid,"room_id":r["viewer_room_id"],"media_started_at":r["media_started_at"],
+                        "last_end":r["engagement_windows"][-1]["end"] if r.get("engagement_windows") else 0})
+    return {"targets":targets}
 
 
 @app.post("/api/recordings/{rec_id}/engagement")
 async def ingest_engagement(rec_id: str, req: EngagementInput):
-    if not settings.get("engagement_input"):
-        raise HTTPException(403,"Local engagement input is disabled")
-    rec=recordings.get(rec_id)
-    if not rec or platform_key(rec.get("url") or "")!="tiktok":
-        raise HTTPException(404,"TikTok recording not found")
-    if rec.get("status")!="recording" or rec.get("stopping") or not _engagement_room_fresh(rec):
-        raise HTTPException(409,"Recording must be active with a verified room identity")
-    if not any(c.get("recording_id")==rec_id and c.get("url")==rec.get("url") for c in channels.values()):
-        raise HTTPException(409,"Recording is no longer assigned to that creator")
-    if rec.get("engagement_source") in ("euler_stream","local_signer") or (settings.get("euler_enabled") and euler_events.read_key()) or settings.get("signer_enabled"):
-        raise HTTPException(409,"Automatic engagement collection is enabled; use only one event source")
-    now=time.time()
-    last_media=rec.get("last_media_at")
-    if not last_media or not 0<=now-last_media<=60:
-        raise HTTPException(409,"Recording media is stalled")
-    elapsed=min(now,last_media)-rec["media_started_at"]
+    rec,elapsed=_local_collector_target(rec_id)
     old=rec.get("engagement_windows",[])
     try:
         rows=validate_windows([v.model_dump() for v in req.windows],duration=elapsed,expected_room=rec["viewer_room_id"])
@@ -4667,6 +4685,94 @@ async def ingest_engagement(rec_id: str, req: EngagementInput):
     if not _persist_engagement_windows(rec, pending, "trusted_local_collector"):
         raise HTTPException(507,"Could not persist engagement; retry the identical batch")
     return {"accepted":len(pending),"duplicates":len(rows)-len(pending)}
+
+
+class AudienceObservation(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    seconds: float = Field(ge=0, allow_inf_nan=False)
+    viewers: int | None = Field(default=None,ge=0,le=10**12)
+    total_likes: int | None = Field(default=None,ge=0,le=10**12)
+
+
+class AudienceInput(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    confirm: bool
+    room_id: str = Field(pattern=r"^[1-9][0-9]{0,29}$")
+    observations: list[AudienceObservation] = Field(min_length=1,max_length=60)
+
+
+@app.post("/api/recordings/{rec_id}/audience-observations")
+async def ingest_audience(rec_id: str, request: Request):
+    """Accept separately authorized gauges; never use them to authorize a room."""
+    _require_maintenance_auth(request)
+    rec,_=_local_collector_target(rec_id)
+    if request.headers.get("content-type","").split(";")[0].lower()!="application/json":
+        raise HTTPException(415,"JSON required")
+    body=bytearray()
+    async for chunk in request.stream():
+        if len(body)+len(chunk)>64*1024:
+            raise HTTPException(413,"Audience batch exceeds 64 KiB")
+        body.extend(chunk)
+    _require_maintenance_auth(request)
+    current,elapsed=_local_collector_target(rec_id)
+    if current is not rec:
+        raise HTTPException(409,"Recording changed")
+    try:
+        req=AudienceInput.model_validate_json(bytes(body))
+    except (ValueError,TypeError,RecursionError):
+        raise HTTPException(400,"Invalid audience observations") from None
+    if req.confirm is not True:
+        raise HTTPException(400,"Explicit authorization required")
+    if req.room_id!=rec["viewer_room_id"]:
+        raise HTTPException(409,"Audience room changed")
+    staged=dict(rec)
+    keys=("viewer_samples","like_samples")
+    for k in keys:
+        staged[k]=list(rec.get(k,[]))
+    accepted=duplicates=0
+    previous_seconds=-1
+    for item in req.observations:
+        seconds=round(item.seconds,1)
+        if (abs(seconds-item.seconds)>1e-6 or seconds<=previous_seconds
+                or (item.viewers is None and item.total_likes is None)):
+            raise HTTPException(400,"Audience observations must be ordered, measured, and use 0.1 second precision")
+        if seconds>elapsed or seconds<elapsed-120:
+            raise HTTPException(409,"Audience observation is outside the active media window")
+        previous_seconds=seconds
+        observed_at=rec["media_started_at"]+seconds
+        # Only exact idempotent duplicates from this source are accepted.
+        for key,value,metric,tag,tag_value in (
+                ("viewer_samples",item.viewers,"viewers","source","trusted_local_collector"),
+                ("like_samples",item.total_likes,"total","field","trusted_local_collector.total_likes")):
+            if value is None:
+                continue
+            points=staged[key]
+            match=next((p for p in reversed(points) if abs(p["seconds"]-seconds)<1e-6),None)
+            if match is not None:
+                if match.get(metric)!=value or match.get("room_id")!=req.room_id or match.get(tag)!=tag_value:
+                    raise HTTPException(409,"Conflicting audience observation")
+                duplicates+=1
+                continue
+            if points and seconds<=points[-1]["seconds"]:
+                raise HTTPException(409,"Audience observation is out of order")
+            if key=="viewer_samples":
+                ok=add_viewer_sample(staged,value,observed_at,source=tag_value,room_id=req.room_id)
+            else:
+                ok=add_like_sample(staged,value,observed_at,req.room_id,field=tag_value)
+            if not ok:
+                raise HTTPException(409,"Audience recording limit reached")
+            accepted+=1
+    if accepted:
+        original={k:rec[k] for k in keys if k in rec}
+        rec.update({k:staged[k] for k in keys})
+        if not _save_state_sync(durable=True):
+            for k in keys:
+                if k in original:
+                    rec[k]=original[k]
+                else:
+                    rec.pop(k,None)
+            raise HTTPException(507,"Could not persist audience observations")
+    return {"accepted":accepted,"duplicates":duplicates}
 
 
 @app.get("/api/recordings/{rec_id}/viewers")
@@ -5136,26 +5242,10 @@ async def import_chat_replay(rec_id: str, request: Request):
 
 def _trusted_chat_target(rec_id):
     """An opt-in collector may supply data only for independently verified rooms."""
-    _require_new_work_allowed()
-    if settings.get("engagement_input") is not True:
-        raise HTTPException(403, "Local engagement input is disabled")
-    if (_state_load_failed or _signer_block is not None or
-            settings.get("signer_enabled") or settings.get("euler_enabled")):
-        raise HTTPException(409, "Local collector is not eligible")
-    rec = recordings.get(rec_id)
-    if not rec or platform_key(rec.get("url") or "") != "tiktok":
-        raise HTTPException(404, "TikTok recording not found")
-    if (rec.get("status") != "recording" or rec.get("stopping") or
-            not _engagement_room_fresh(rec) or
-            not any(c.get("recording_id") == rec_id and c.get("url") == rec.get("url") for c in channels.values()) or
-            rec.get("engagement_source") in ("euler_stream", "local_signer") or
-            _chat_replay_source(rec) == "imported_local"):
-        raise HTTPException(409, "Recording is not eligible for local chat events")
-    now = time.time()
-    last_media = rec.get("last_media_at")
-    if not last_media or not 0 <= now-last_media <= 60 or last_media <= rec["media_started_at"]:
-        raise HTTPException(409, "Recording media is stalled")
-    return rec, min(now, last_media)-rec["media_started_at"]
+    rec,elapsed=_local_collector_target(rec_id)
+    if _chat_replay_source(rec)=="imported_local":
+        raise HTTPException(409,"Recording is not eligible for local chat events")
+    return rec,elapsed
 
 
 @app.post("/api/recordings/{rec_id}/chat-replay/events")

@@ -38,3 +38,43 @@
 - https://seller-sg.tiktok.com/university/essay?knowledge_id=7996132844603137
 
 This is a research checkpoint, not a deployment authorization or a claim that an alternative currently works. No provider calls, account changes, subscriptions, production restarts or admissions were performed.
+
+## Follow-up regression investigation
+
+Stored production history distinguishes the onset from the recent frontend
+release. UTC timestamps: November 30, 2026, three recordings starting
+17:12, 17:20 and 18:34 collected real local-signer engagement. The last of
+these completed at 19:21. The first recorded access refusal was in a
+different recording starting 21:40, with two accepted viewer samples before
+refusal. Another channel returned two valid viewer samples on December 1 at
+13:31 UTC (17:31 Dubai). The next completed/active test recordings beginning
+15:12 UTC all concerned the same channel and recorded access refusals.
+Thus the evidence does not establish a server-wide or permanent block.
+The exact upstream reason is still unknown. No new live tests or retries
+were initiated.
+
+A source comparison against the original recorder signer integration
+(d18984c) showed that the direct user-room endpoint and query parameters
+did not change; the code began distinguishing and latching HTTP refusals
+instead of collapsing them into generic unavailability. Parsing and
+identity validation also changed, but do not manufacture an upstream
+HTTP response. Do not roll back refusal handling as a compatibility fix.
+The early successful recordings had substantial unmeasured intervals;
+one signer slot is not a promise of simultaneous coverage for all streams.
+
+Current maintained Node and Python TikTok LIVE connectors document
+concurrent viewers, comments, gifts and likes, but their default signing
+service depends on Euler Stream. The Node connector release notes document
+authenticated connection fixes; these do not prove that our isolated
+self-hosted Rust broker implements the same authentication contract, nor
+that a provider is authorized for the affected streams. References:
+https://ttlc.docs.isaackogan.com/
+https://ttlc.docs.isaackogan.com/configuration/authentication/
+https://github.com/zerodytrash/TikTok-Live-Connector/releases
+https://www.eulerstream.com/docs/libraries
+https://developers.tiktok.com/docs/en/webhooks-events
+
+The recorder now supports independently authorized local viewer and
+cumulative-like snapshots as well as event counts and literal chat.
+This closes an input-contract gap, not the upstream access problem.
+See docs/local-chat-replay.md for the normalized interface.
