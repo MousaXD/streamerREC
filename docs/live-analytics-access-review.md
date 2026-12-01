@@ -78,3 +78,51 @@ The recorder now supports independently authorized local viewer and
 cumulative-like snapshots as well as event counts and literal chat.
 This closes an input-contract gap, not the upstream access problem.
 See docs/local-chat-replay.md for the normalized interface.
+
+## Public-stream-only use case (confirmed December 1, 2026)
+
+The operator confirmed that the target streams belong to other public
+TikTok broadcasters, not the operator's own creator account. Do not
+design around creator dashboards or assume creator OAuth consent.
+
+Euler's current published Community plan is $0, with 1,500 requests/day,
+100 distinct LIVE rooms/day and 25 concurrent LIVE WebSockets. The
+published WebSocket API supports creator usernames and requires an
+Euler API key or exchanged JWT. These are advertised service limits,
+not evidence of TikTok permission, sustained delivery, or actual
+availability for the affected channels. The existing adapter is optional,
+disabled, limited to two active connections and aggregate counts; no
+Euler key is configured. It cannot be enabled to bypass a recorded
+room refusal. The free plan would not require purchasing a subscription,
+but the operator prefers self-hosting and has not selected this service.
+
+Euler's terms sections 7.1–7.4 permit certain application integrations
+and restrict redistribution and competing services. They do not
+establish TikTok's permission for this particular archival use case.
+Before selecting this route, confirm with the provider that personal
+archival of public LIVE event data (including literal chat), local
+storage, and the intended streams are supported and permitted. No key,
+signup, payment, provider request or account consent has been performed.
+
+The current WebSocket API reference lists schemaVersion with a v1
+default; our adapter explicitly requests v2 and verifies the observed
+schema, and currently only accepts aggregate events. Do not infer exact
+gauge or chat fields from the API reference's connection parameters.
+A reviewed provider sample/schema and permitted live delivery are
+needed before extending or claiming compatibility.
+
+Sources checked December 1:
+- https://www.eulerstream.com/pricing
+- https://www.eulerstream.com/terms
+- https://www.eulerstream.com/docs/api/tiktok-web-socket-api
+- https://pypi.org/project/TikTokLive/
+- https://www.npmjs.com/package/tiktok-live-connector
+- https://t.tiktok.com/legal/page/global/tik-tok-developer-terms-of-service/en
+
+The latest recorder candidate bdacd5f has all four local analytics
+input classes (viewer gauges, cumulative like totals, additive event
+counts, literal chat) and shared admission; 487 tests discovered, 454
+passed, 33 skipped. Its image was built and verified, including hardened
+startup and graceful shutdown. This is not a working public LIVE
+provider. The self-hosted signer source remains aggregate-only and
+cannot be upgraded from upstream main by merging a newer commit.
