@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from bisect import bisect_left
 from urllib.parse import urlsplit
 
 PLATFORMS = {
@@ -127,6 +128,59 @@ def viewer_summary(samples: list) -> dict:
             'top_moments': top}
 
 
+def compare_room_user_totals(samples: list, gauges: list) -> dict:
+    """Compare independent native viewer observations to nearby wire gauges.
+
+    A matched pair is evidence for review, not automatic semantic validation
+    or permission to admit a room. Match only direct TikTok metadata, never
+    externally submitted or inferred observations. Use each gauge at most once.
+    """
+    by_room = {}
+    for g in gauges:
+        if (g.get('source') != 'local_signer.room_user_total'
+                or not isinstance(g.get('room_id'), str)
+                or type(g.get('seconds')) not in (int, float)
+                or not math.isfinite(g['seconds']) or g['seconds'] < 0
+                or type(g.get('room_user_total')) is not int
+                or not 0 <= g['room_user_total'] <= 10**9):
+            continue
+        by_room.setdefault(g['room_id'], []).append((g['seconds'], g['room_user_total']))
+    for points in by_room.values():
+        points.sort()
+    times = {room: [p[0] for p in points] for room, points in by_room.items()}
+    used = set()
+    differences = []
+    offsets = []
+    for p in samples:
+        room = p.get('room_id')
+        if (p.get('source') not in ('tiktok-user-room', 'tiktok-room-info')
+                or not isinstance(room, str) or room not in by_room
+                or type(p.get('seconds')) not in (int, float)
+                or not math.isfinite(p['seconds']) or p['seconds'] < 0
+                or type(p.get('viewers')) is not int
+                or viewer_count(p['viewers']) is None):
+            continue
+        seconds = p['seconds']
+        index = bisect_left(times[room], seconds - 5)
+        candidates = []
+        while index < len(times[room]) and times[room][index] <= seconds + 5:
+            if (room, index) not in used:
+                candidates.append((abs(times[room][index] - seconds), index))
+            index += 1
+        if not candidates:
+            continue
+        offset, index = min(candidates)
+        used.add((room, index))
+        offsets.append(offset)
+        differences.append(abs(by_room[room][index][1] - p['viewers']))
+    count = len(differences)
+    return {'semantics': 'unverified', 'max_pair_offset_seconds': 5,
+            'matched_pairs': count, 'exact_matches': differences.count(0),
+            'mean_absolute_difference': round(sum(differences) / count, 3) if count else None,
+            'max_absolute_difference': max(differences, default=None),
+            'mean_pair_offset_seconds': round(sum(offsets) / count, 3) if count else None}
+
+
 def clip_samples(samples: list, start: float, end: float) -> list:
     return [{**s, 'seconds': round(s['seconds'] - start, 1)} for s in samples if start <= s['seconds'] <= end]
 
@@ -223,10 +277,10 @@ def extractor_viewer_refusal(stderr):
     """Conservative fixed-status detection, without retaining extractor output."""
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", errors="replace")
-    match = re.search(r"\bHTTP Error (401|403|407|429|451)\b", stderr or "", re.I)
+    match = re.search(r"\b(?:HTTP(?: Error| status(?: code)?|/\d(?:\.\d)?)[ :]+(401|403|407|429|451)|(401|403|407|429|451) (?:Client Error|Forbidden|Unauthorized|Too Many Requests|Proxy Authentication Required))\b", stderr or "", re.I)
     if match:
         # An extractor's error line does not prove which hop produced the status.
-        return {"origin": "unknown", "stage": "extractor", "status": int(match[1])}
+        return {"origin": "unknown", "stage": "extractor", "status": int(match[1] or match[2])}
     return None
 
 
@@ -247,10 +301,12 @@ def live_probe_status(url: str, data, returncode: int, stderr: bytes | str = '')
         stderr = stderr.decode('utf-8', errors='replace')
     message = (stderr or '').lower()
     if platform_key(url) == 'tiktok':
-        if 'not currently live' in message or 'not live' in message:
-            return 'unknown', 'TikTok did not provide usable live-room information. The stream may be live or offline. Automatic checks will continue.'
+        if extractor_viewer_refusal(message):
+            return 'unknown', 'TikTok declined the automated live check. Open the official live page to verify availability.'
         if any(x in message for x in ('captcha', 'challenge', 'verification', 'access denied', 'http error 403', 'http error 429', 'login', 'sign in')):
             return 'unknown', 'TikTok declined the automated live check. Open the official live page to verify availability.'
+        if 'not currently live' in message or 'not live' in message:
+            return 'unknown', 'TikTok did not provide usable live-room information. The stream may be live or offline. Automatic checks will continue.'
     elif 'not currently live' in message or 'not live' in message or 'livestream has ended' in message:
         return 'offline', None
     return 'unknown', 'The recording engine could not verify live status. Automatic checks will continue.'

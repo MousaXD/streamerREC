@@ -41,6 +41,34 @@ class SignerWireContractTests(unittest.IsolatedAsyncioTestCase):
              'likes': None, 'shares': None, 'follows': None},
         ])
 
+    async def test_rust_v2_preserves_details_alongside_deduplicated_counts(self):
+        raw = (Path(FIXTURE_ROOT) / 'engagement-v2.ndjson').read_bytes()
+        self.assertLess(len(raw), 4096)
+        self.assertTrue(raw.endswith(b'\n'))
+        acc = signer.SignerAccumulator('123', T - 32, T - 3, details=True, journal=True)
+        acc.frame(raw, T + 1)
+        acc.frame(raw, T + 1)
+        saved = []
+        save = lambda windows, details: saved.append((windows, details))
+        self.assertEqual(acc.drain(74, 0, save_details=save), [])
+        self.assertEqual(saved, [])
+        acc.drain(75, 0, save_details=save)
+        self.assertEqual(len(saved), 1)
+        windows, details = saved[0]
+        self.assertEqual(windows, [
+            {'start': 30, 'end': 45, 'room_id': '123', 'comments': 1, 'gifts': 8,
+             'likes': 7, 'shares': None, 'follows': None},
+        ])
+        self.assertCountEqual(
+            [{key: value for key, value in detail.items() if key != 'journal_event'} for detail in details],
+            [{'seconds': 32, 'text': 'fixture comment'}, {'seconds': 32, 'total': 12345},
+             {'seconds': 32}, {'seconds': 32}, {'seconds': 32, 'room_user_total': 0}],
+        )
+        events = [detail['journal_event'] for detail in details]
+        self.assertEqual(len({event['event_key'] for event in events}), 5)
+        self.assertCountEqual([(event['metric'], event['count']) for event in events],
+                              [('comments', 1), ('likes', 7), ('gifts', 1), ('gifts', 7), ('room_user_total', 0)])
+
     async def test_authenticated_curl_consumes_actual_rust_serialization(self):
         requests = []
         saved = []

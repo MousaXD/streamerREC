@@ -16,6 +16,143 @@ def event(metric,count,msg,stamp=T+32,room='123',group=None):
     return {'room_id':room,'msg_id':str(msg),'timestamp':stamp,'metric':metric,'count':count,'group_id':group}
 
 class SignerAccumulatorTests(unittest.TestCase):
+    def test_standalone_gift_is_v2_only_and_deduplicated_by_message(self):
+        single=dict(event('gifts',1,1),gift_kind='standalone')
+        with self.assertRaises(ValueError):
+            ls.SignerAccumulator('123',T,T+1).frame(json.dumps([single]),T+33)
+        a=ls.SignerAccumulator('123',T,T+1,details=True)
+        for bad in (dict(single,count=2),dict(single,group_id='55'),
+                    dict(single,gift_kind='unknown'),dict(single,metric='likes')):
+            with self.assertRaises(ValueError):
+                a.frame(json.dumps([single,bad]),T+33)
+            self.assertEqual(a.pending,{})
+        a.frame(json.dumps([single,single,dict(single,msg_id='2'),
+                            event('gifts',7,3,group='99'),
+                            event('gifts',7,4,group='99')]),T+33)
+        self.assertEqual(a.drain(75,0)[0]['gifts'],9)
+
+    def test_journal_includes_only_deduplicated_mature_events(self):
+        a=ls.SignerAccumulator('123',T,T+1,details=True,journal=True)
+        rows=[event('likes',7,1),dict(event('gifts',1,2),gift_kind='standalone'),
+              event('gifts',4,3,group='99'),event('gifts',4,4,group='99'),
+              event('room_user_total',0,5),event('likes',8,6,T+10)]
+        a.frame(json.dumps(rows+rows),T+33)
+        self.assertEqual(a.drain(74,0,save_details=lambda *_:self.fail('premature')),[])
+        self.assertEqual(a.drain(75,0,save_details=lambda *_:False),[])
+        saved=[]
+        a.drain(75,0,save_details=lambda rows,details:saved.extend(details))
+        journal=[d['journal_event'] for d in saved]
+        self.assertEqual(sorted((r['metric'],r['count']) for r in journal),
+                         [('gifts',1),('gifts',4),('likes',7),('room_user_total',0)])
+        self.assertEqual(len({r['event_key'] for r in journal}),4)
+        self.assertTrue(all(len(r['event_key'])==64 for r in journal))
+        self.assertEqual(a.pending_details,{})
+        self.assertEqual(a.pending_gauges,{})
+
+    def test_wire_gauge_only_is_not_an_additive_count_and_retries_atomically(self):
+        rows=[event('room_user_total',0,1),event('room_user_total',80,2,T+38)]
+        with self.assertRaises(ValueError):
+            ls.SignerAccumulator('123',T,T+1).frame(json.dumps(rows),T+39)
+        a=ls.SignerAccumulator('123',T,T+1,details=True)
+        self.assertTrue(a.frame(json.dumps(rows+rows),T+39))
+        self.assertEqual(a.buckets,{})
+        self.assertEqual(a.drain(74,0,save_details=lambda *_: self.fail('premature save')),[])
+        self.assertEqual(a.drain(75,0,save_details=lambda *_:False),[])
+        self.assertEqual(len(a.pending_gauges),2)
+        saved=[]
+        self.assertEqual(a.drain(75,0,save_details=lambda rows,details:saved.append((rows,details))),[])
+        self.assertEqual(saved,[([], [{'seconds':32,'room_user_total':0},
+                                      {'seconds':38,'room_user_total':80}])])
+        self.assertEqual(a.pending_gauges,{})
+        self.assertFalse(a.frame(json.dumps(rows),T+39))
+
+    def test_wire_gauge_validation_and_mixed_commit(self):
+        a=ls.SignerAccumulator('123',T,T+1,details=True)
+        gauge=event('room_user_total',42,2)
+        chat=event('comments',1,1)
+        for bad in (dict(gauge,count=True),dict(gauge,count=-1),dict(gauge,room_id='456'),
+                    dict(gauge,group_id='12'),dict(gauge,comment_text='wrong'),
+                    dict(gauge,msg_id='1'),dict(gauge,count=43)):
+            with self.assertRaises(ValueError):
+                a.frame(json.dumps([chat,gauge,bad]),T+33)
+            self.assertEqual(a.pending,{})
+            self.assertEqual(a.pending_gauges,{})
+        a.frame(json.dumps([chat,gauge]),T+33)
+        saved=[]
+        a.drain(75,0,save_details=lambda rows,details:saved.append((rows,details)))
+        self.assertEqual(saved[0][0][0]['comments'],1)
+        self.assertEqual(saved[0][1],[{'seconds':32,'room_user_total':42}])
+        self.assertEqual(a.pending_gauges,{})
+
+    def test_wire_gauge_storage_is_separate_bounded_and_not_admission(self):
+        rec={'viewer_room_id':'123','media_started_at':T,
+             'viewer_samples':[{'seconds':32,'room_id':'123','viewers':7,'observed_at':T+32}]}
+        details=[{'seconds':32,'room_user_total':0},{'seconds':33,'room_user_total':100},
+                 {'seconds':38,'room_user_total':9}]
+        original=dict(rec)
+        with patch.object(main,'_save_state_sync',return_value=False):
+            self.assertFalse(main._persist_signer_details(rec,[],details,75))
+        self.assertEqual(rec,original)
+        with patch.object(main,'_save_state_sync',return_value=True):
+            self.assertTrue(main._persist_signer_details(rec,[],details,75))
+        self.assertEqual(rec['viewer_samples'],original['viewer_samples'])
+        self.assertNotIn('engagement_windows',rec)
+        self.assertNotIn('engagement_source',rec)
+        self.assertEqual([p['room_user_total'] for p in rec['signer_room_user_samples']],[0,9])
+        rec.pop('viewer_samples')
+        with patch.object(main.time,'time',return_value=T+40):
+            self.assertFalse(main._engagement_room_fresh(rec))
+
+    def test_rich_details_are_opt_in_and_committed_with_windows(self):
+        events=[dict(event('comments',1,1),comment_text='fixture text'),
+                dict(event('likes',7,2),total_likes=12345)]
+        with self.assertRaises(ValueError):
+            ls.SignerAccumulator('123',T,T+1).frame(json.dumps(events),T+33)
+        seen={}
+        a=ls.SignerAccumulator('123',T,T+1,seen,details=True)
+        a.frame(json.dumps(events+events),T+33)
+        self.assertEqual(a.drain(75,0,save_details=lambda *_:False),[])
+        self.assertEqual(seen,{})
+        self.assertEqual(len(a.pending_details),2)
+        saved=[]
+        a.drain(75,0,save_details=lambda rows,details:saved.append((rows,details)))
+        self.assertEqual(saved[0][0][0]['comments'],1)
+        self.assertEqual(saved[0][0][0]['likes'],7)
+        self.assertEqual(saved[0][1],[{'seconds':32,'text':'fixture text'},{'seconds':32,'total':12345}])
+        self.assertEqual(a.pending_details,{})
+
+    def test_rich_invalid_or_conflicting_batch_is_atomic(self):
+        a=ls.SignerAccumulator('123',T,T+1,details=True)
+        first=dict(event('comments',1,1),comment_text='fixture')
+        for bad in (dict(first,comment_text='different'),
+                    dict(event('likes',1,2),total_likes=True),
+                    dict(event('comments',1,3),comment_text='\x00'),
+                    dict(event('comments',1,4,room='456'),comment_text='wrong room')):
+            with self.assertRaises(ValueError):
+                a.frame(json.dumps([first,bad]),T+33)
+            self.assertEqual(a.pending,{})
+            self.assertEqual(a.pending_details,{})
+
+    def test_rich_recorder_storage_is_atomic_and_preserves_imported_chat(self):
+        rec={'viewer_room_id':'123','media_started_at':T,
+             'like_samples':[{'seconds':50,'room_id':'123','total':20000,'field':'like_count'}]}
+        row={'start':30,'end':45,'room_id':'123','likes':7,'comments':1,'gifts':None,'shares':None,'follows':None}
+        details=[{'seconds':32,'text':'fixture text'},{'seconds':32,'total':12345}]
+        original=dict(rec)
+        with patch.object(main,'_save_state_sync',return_value=False):
+            self.assertFalse(main._persist_signer_details(rec,[row],details,75))
+        self.assertEqual(rec,original)
+        with patch.object(main,'_save_state_sync',return_value=True):
+            self.assertTrue(main._persist_signer_details(rec,[row],details,75))
+        self.assertEqual(rec['chat_replay'],[{'seconds':32,'text':'fixture text'}])
+        self.assertEqual(main._chat_replay_source(rec),'local_signer')
+        self.assertEqual([p['field'] for p in rec['like_samples']],['local_signer.total_likes','like_count'])
+        rec['chat_replay_source']='imported_local'
+        old=rec['chat_replay']
+        with patch.object(main,'_save_state_sync',return_value=True):
+            self.assertTrue(main._persist_signer_details(rec,[dict(row,start=45,end=60)],[{'seconds':49,'text':'new'}],75))
+        self.assertEqual(rec['chat_replay'],old)
+
     def test_synthetic_units_and_duplicate_gifts(self):
         a=ls.SignerAccumulator('123',T,T+1)
         events=[event('likes',120,1),event('comments',1,2),event('gifts',5,3,group='100'),
@@ -84,6 +221,98 @@ class SignerAccumulatorTests(unittest.TestCase):
                 self.assertEqual(set(seen),{('msg','1')})
 
 class SignerTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_event_journal_atomic_persistence_pagination_and_delete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'state.json'
+            rec={'id':'r','status':'recording','viewer_room_id':'123','media_started_at':T,
+                 'backup':{'fixture':'keep'}}
+            recs={'r':rec,'s':{'id':'s','status':'completed'}}
+            a=ls.SignerAccumulator('123',T,T+1,details=True,journal=True)
+            a.frame(json.dumps([event('likes',5,1),event('room_user_total',42,2)]),T+33)
+            with patch.object(main,'STATE_FILE',path),patch.object(main,'recordings',recs), \
+                    patch.object(main,'channels',{}),patch.object(main,'settings',{}), \
+                    patch.object(main,'_require_maintenance_auth'):
+                a.drain(75,0,save_details=lambda rows,details:main._persist_signer_details(rec,rows,details,75))
+                self.assertEqual(rec['signer_event_journal_count'],2)
+                first=json.loads((await main.recording_analytics_page('r',None,kind='events',limit=1)).body)
+                second=json.loads((await main.recording_analytics_page('r',None,kind='events',
+                    offset=1,limit=1,snapshot=first['snapshot'])).body)
+                self.assertEqual({first['rows'][0]['metric'],second['rows'][0]['metric']},{'likes','room_user_total'})
+                self.assertNotIn('event_key',first['rows'][0])
+                self.assertEqual(json.loads((await main.recording_analytics_page('s',None,kind='events')).body)['total'],0)
+                before=json.loads(json.dumps(rec))
+                duplicate=a._journal_row('likes',5,'1',None,47)
+                with self.assertLogs('streamrec',level='WARNING'):
+                    self.assertFalse(main._persist_signer_details(rec,[],[{'seconds':47,'journal_event':duplicate}],90))
+                self.assertEqual(rec,before)
+                self.assertEqual(main.state_store.load(path)['recordings']['r'],before)
+                third=a._journal_row('comments',1,'3',None,47)
+                with patch.object(main.state_store,'MAX_SIGNER_EVENTS',2):
+                    self.assertTrue(main._persist_signer_details(rec,[],[{'seconds':47,'journal_event':third}],90))
+                self.assertEqual(rec['signer_event_journal_dropped'],1)
+                with self.assertRaises(main.HTTPException) as err:
+                    await main.recording_analytics_page('r',None,kind='events',snapshot=first['snapshot'])
+                self.assertEqual(err.exception.status_code,409)
+                self.assertEqual(rec['backup'],{'fixture':'keep'})
+                del recs['r']
+                self.assertTrue(main._save_state_sync(durable=True))
+                with main.state_store.connect(path) as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM signer_events').fetchone()[0],0)
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM signer_event_journals').fetchone()[0],0)
+
+    async def test_room_user_comparison_uses_only_same_room_native_observations(self):
+        def gauge(t,n,room='123'):
+            return {'seconds':t,'room_user_total':n,'room_id':room,
+                    'source':'local_signer.room_user_total'}
+        def viewer(t,n,room='123',source='tiktok-user-room'):
+            return {'seconds':t,'viewers':n,'room_id':room,'source':source}
+        rec={'signer_room_user_samples':[gauge(32,42),gauge(42,100),gauge(70,3,'456')],
+             'viewer_samples':[viewer(30,42),viewer(33,1),viewer(40,96),
+                               viewer(70,3),viewer(70,3,'456','trusted_local_collector')]}
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'_require_maintenance_auth') as auth:
+            result=json.loads((await main.room_user_validation('r',None)).body)
+            self.assertEqual(result['matched_pairs'],2)
+            self.assertEqual(result['exact_matches'],1)
+            self.assertEqual(result['mean_absolute_difference'],2)
+            self.assertEqual(result['max_absolute_difference'],4)
+            self.assertEqual(result['semantics'],'unverified')
+            auth.assert_called_once_with(None)
+        self.assertEqual(len(rec['viewer_samples']),5)
+
+    async def test_wire_gauge_pages_are_separate_and_snapshot_bound(self):
+        row={'seconds':32,'room_user_total':42,'room_id':'123','source':'local_signer.room_user_total'}
+        records={'r':{'signer_room_user_samples':[row]},'s':{'signer_room_user_samples':[row]}}
+        with patch.object(main,'recordings',records),patch.object(main,'_require_maintenance_auth'):
+            page=json.loads((await main.recording_analytics_page('r',None,kind='room-user-total')).body)
+            self.assertEqual(page['rows'],[row])
+            self.assertEqual(page['measurement_semantics'],'unverified_room_user_wire_total')
+            viewers=json.loads((await main.recording_analytics_page('r',None,kind='viewers')).body)
+            self.assertEqual(viewers['rows'],[])
+            with self.assertRaises(main.HTTPException) as err:
+                await main.recording_analytics_page('s',None,kind='room-user-total',snapshot=page['snapshot'])
+            self.assertEqual(err.exception.status_code,409)
+
+    async def test_local_analytics_pages_are_authenticated_and_room_isolated(self):
+        records={'r':{'engagement_windows':[{'start':15},{'start':30}], 'engagement_source':'local_signer'},
+                 's':{'engagement_windows':[{'start':90}]}}
+        with patch.object(main,'recordings',records),patch.object(main,'_require_maintenance_auth') as auth:
+            page=json.loads((await main.recording_analytics_page('r',None,limit=1)).body)
+            self.assertEqual(page['rows'],[{'start':15}])
+            self.assertEqual(page['next_offset'],1)
+            self.assertEqual(page['source'],'local_signer')
+            next_page=json.loads((await main.recording_analytics_page('r',None,offset=1,snapshot=page['snapshot'])).body)
+            self.assertEqual(next_page['rows'],[{'start':30}])
+            other=json.loads((await main.recording_analytics_page('s',None)).body)
+            self.assertEqual(other['rows'],[{'start':90}])
+            records['r']['engagement_windows'].append({'start':45})
+            with self.assertRaises(main.HTTPException) as err:
+                await main.recording_analytics_page('r',None,offset=1,snapshot=page['snapshot'])
+            self.assertEqual(err.exception.status_code,409)
+            auth.side_effect=main.HTTPException(401,'Authentication required')
+            with self.assertRaises(main.HTTPException) as err:
+                await main.recording_analytics_page('r',None)
+            self.assertEqual(err.exception.status_code,401)
+
     async def collect_frames(self,frames,headers=None,returncode=0):
         clock=[T+1]
         saved=[]

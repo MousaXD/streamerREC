@@ -15,10 +15,10 @@ try {
   assert(!/@import\b|url\(\s*["']?(?:https?:)?\/\//i.test(html),'External CSS dependency');
   const mock=`<script>
   const fixtureChannels=[
-    {id:'fixture1',display_name:'Aurora',platform:'Bigo',monitoring:true,is_live:true,rec_status:'recording',rec_bytes:1234},
+    {id:'fixture1',display_name:'Aurora',platform:'Bigo',monitoring:true,is_live:true,live_check_status:'live',rec_status:'recording',rec_bytes:1234},
     {id:'fixture2',display_name:'Borealis',platform:'TikTok',is_live:true,live_check_status:'unknown',rec_status:'starting'},
-    {id:'fixture3',display_name:'Cedar',platform:'YouTube',monitoring:false,is_live:false},
-    {id:'fixture4',display_name:'A very long synthetic creator name for checking card wrapping and the visible controls',platform:'Twitch',monitoring:true,is_live:true}
+    {id:'fixture3',display_name:'Cedar',platform:'YouTube',monitoring:false,is_live:false,live_check_status:'offline'},
+    {id:'fixture4',display_name:'A very long synthetic creator name for checking card wrapping and the visible controls',platform:'Twitch',monitoring:true,is_live:true,live_check_status:'live'}
   ];
   let fixtureSettings={pi_mode:false,monitor_interval:60,record_on_add:false,retention_days:0,minimum_free_gib:5,default_quality:'best',default_format:'mp4',auto_convert_mp4:false,delete_original:false,max_duration:0,auto_stop_stalled:false,auto_retry:true,max_retries:5,retry_delay:15,engagement_input:false,euler_enabled:false,signer_enabled:false,cookies_file:'',proxy:'FIXTURE_PRIVATE_VALUE',extra_args:'FIXTURE_PRIVATE_VALUE',webhook_url:'FIXTURE_PRIVATE_VALUE'};
   let failChannels=false,failSettings=false,casVersion=1;
@@ -81,6 +81,10 @@ try {
       await fetchOperations();await fetchMaintenance();
       await until(()=>!$('storageReview').hidden&&!$('maintenancePanel').hidden,'authenticated operations');
       check(summary()==='4,3,2,2','summary count semantics: '+summary());
+      check(card(fixtureChannels[3]).includes('>LIVE</span>'),'verified live badge');
+      check(card(fixtureChannels[2]).includes('>OFFLINE</span>'),'verified offline badge');
+      check(card({...fixtureChannels[1],rec_status:null}).includes('>UNVERIFIED</span>'),'unknown status badge');
+      check(card({...fixtureChannels[3],live_check_status:undefined}).includes('>UNVERIFIED</span>'),'missing evidence badge');
       check($('dashboardListCount').textContent.includes('4 of 4'),'initial channel count');
       check($('grid').compareDocumentPosition($('dashboardOperations'))&Node.DOCUMENT_POSITION_FOLLOWING,'operations must follow cards');
       $('q').value='Aurora';$('q').dispatchEvent(new Event('input'));

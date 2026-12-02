@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -40,7 +41,8 @@ class StreamlinkFallbackTests(unittest.IsolatedAsyncioTestCase):
             with patch('main.asyncio.create_subprocess_exec',AsyncMock(return_value=proc)) as execute,patch.object(main,'HARDENED',True),patch.object(main,'EGRESS_PROXY','http://egress:3128'):
                 r=await main._probe_tiktok_streamlink(URL,'http://untrusted.example','/tmp/private/cookies.txt')
                 self.assertEqual(bool(r),expected)
-                self.assertIn('--no-plugin-sideloading',execute.call_args.args)
+                self.assertIn('probe',execute.call_args.args)
+                self.assertTrue(execute.call_args.args[1].endswith('tiktok_capture.py'))
                 self.assertIn('http://egress:3128',execute.call_args.args)
                 self.assertIn('/tmp/private/cookies.txt',execute.call_args.args)
                 if r:
@@ -78,3 +80,44 @@ raise SystemExit(subprocess.call(['ffmpeg','-hide_banner','-loglevel','error','-
                 self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['testrec']['filepath'],rec['filepath'])
                 self.assertEqual(list(recordings_dir.rglob('*.flv')),[])
                 self.assertIsNone(ch['recording_id'])
+
+    async def test_remux_preserves_h264_configuration_changes(self):
+        def ffmpeg(*args):
+            return subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', *args],
+                                  check=True, capture_output=True, timeout=20)
+
+        def frames(path):
+            result = ffmpeg('-i', str(path), '-an', '-fps_mode', 'passthrough',
+                            '-enc_time_base', '1:1000', '-f', 'framemd5', '-')
+            self.assertEqual(result.stderr, b'')
+            return [line.rsplit(b',', 1)[-1].strip() for line in result.stdout.splitlines()
+                    if line and not line.startswith(b'#')]
+
+        with tempfile.TemporaryDirectory() as d:
+            workspace = Path(d)
+            source = workspace / 'mixed.flv'
+            with source.open('xb') as output:
+                output.write(b'FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00')
+                for offset, width in ((0, 64), (1000, 96)):
+                    segment = workspace / f'{width}.flv'
+                    ffmpeg('-f', 'lavfi', '-i', f'testsrc2=s={width}x64:r=5', '-t', '1',
+                           '-c:v', 'libx264', '-threads', '1', '-bf', '0', str(segment))
+                    data = segment.read_bytes()
+                    pos = int.from_bytes(data[5:9], 'big') + 4
+                    while pos < len(data):
+                        header = data[pos:pos + 11]
+                        size = int.from_bytes(header[1:4], 'big')
+                        payload = data[pos + 11:pos + 11 + size]
+                        pos += size + 15
+                        if header[0] == 9 and payload[1] in (0, 1):
+                            stamp = int.from_bytes(header[4:7], 'big') + offset
+                            output.write(header[:4] + stamp.to_bytes(3, 'big') + header[7:])
+                            output.write(payload + (size + 11).to_bytes(4, 'big'))
+            expected = frames(source)
+            self.assertEqual(len(expected), 10)
+            identity, _ = main._capture_file_info(source)
+            with patch.object(main, '_space_available', return_value=True):
+                output, _ = await main._remux_owned_capture(
+                    source, identity, workspace, '.mp4', '1',
+                    faststart=True, preserve_avc_config=True)
+            self.assertEqual(frames(output), expected)

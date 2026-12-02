@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -103,7 +104,7 @@ class CountProbeTests(unittest.IsolatedAsyncioTestCase):
             out = await tv.probe_tiktok_viewers(URL, 'http://proxy:3128', '/tmp/snapshot.txt', room_id=ROOM)
         self.assertEqual(out['viewer_count'], 42)
         get.assert_awaited_once_with(tv._ROOM_INFO + '?aid=1988&room_id=' + ROOM,
-                                    'http://proxy:3128', '/tmp/snapshot.txt', URL)
+                                    'http://proxy:3128', '/tmp/snapshot.txt', URL, stage='room_info')
 
     async def test_discovery_fallback_and_no_guess_for_missing_room(self):
         with patch.object(tv, '_get', AsyncMock(side_effect=[b'<html/>', profile(), json.dumps(room(user_count=2)).encode()])) as get:
@@ -127,11 +128,13 @@ class CountProbeTests(unittest.IsolatedAsyncioTestCase):
             get.assert_not_awaited()
 
     async def test_timeout_error_malformed_response_and_cancellation(self):
-        async def stalled(*args):
+        async def stalled(*args, **kwargs):
             await asyncio.sleep(60)
         with patch.object(tv, '_get', stalled):
             out = await tv.probe_tiktok_viewers(URL, room_id=ROOM, timeout=0.01)
+            user_room = await tv.probe_tiktok_user_room(URL, room_id=ROOM, timeout=0.01)
         self.assertEqual(out['viewer_status'], 'timeout')
+        self.assertEqual(user_room['viewer_status'], 'timeout')
         self.assertIsNone(out['viewer_count'])
         with patch.object(tv, '_get', AsyncMock(return_value=b'<challenge/>')):
             out = await tv.probe_tiktok_viewers(URL, room_id=ROOM)
@@ -143,10 +146,11 @@ class CountProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_curl_is_config_free_bounded_and_proxy_enforced(self):
         proc = AsyncMock()
         proc.stdout.read.side_effect = [b'{}', b'']
+        proc.stderr.read.return_value = b'200 200 0.001000 0.002000 0.003000'
         proc.wait.return_value = 0
         proc.returncode = 0
         with patch.object(tv.asyncio, 'create_subprocess_exec', AsyncMock(return_value=proc)) as start:
-            self.assertEqual(await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '/tmp/scoped.txt', URL), b'{}')
+            self.assertEqual(await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '/tmp/scoped.txt', URL, stage='room_info'), b'{}')
         args = start.await_args.args
         self.assertEqual(args[:2], ('curl', '-q'))
         self.assertNotIn('--location', args)
@@ -162,7 +166,7 @@ class CountProbeTests(unittest.IsolatedAsyncioTestCase):
         proc.stdout.read.side_effect = asyncio.CancelledError
         with patch.object(tv.asyncio, 'create_subprocess_exec', AsyncMock(return_value=proc)):
             with self.assertRaises(asyncio.CancelledError):
-                await tv._get(tv._ROOM_INFO, '', '', URL)
+                await tv._get(tv._ROOM_INFO, '', '', URL, stage='room_info')
         proc.kill.assert_called_once()
         proc.communicate.assert_awaited_once()
 
@@ -180,22 +184,50 @@ class CountProbeTests(unittest.IsolatedAsyncioTestCase):
             get.assert_awaited_once()
 
     async def test_curl_http_and_connect_refusals_are_distinguished(self):
-        for code, status in ((22,b'403 200'),(22,b'429 000'),(56,b'000 407'),(22,b'404 200')):
+        for code, status in ((22,b'403 200'),(22,b'429 000'),(56,b'000 407'),(22,b'404 200'),
+                             (28,b'403 200'),(0,b'403 200'),(0,b'302 200')):
             proc = AsyncMock()
             proc.stdout.read.return_value = b''
             proc.stderr.read.return_value = status
             proc.wait.return_value = code
             proc.returncode = code
             with patch.object(tv.asyncio, 'create_subprocess_exec', AsyncMock(return_value=proc)):
-                if status.startswith(b'404'):
+                if status.startswith((b'302', b'404')):
                     with self.assertRaises(tv._Unavailable) as exc:
-                        await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '', URL)
+                        await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '', URL, stage='room_info')
                     self.assertNotIsInstance(exc.exception,tv._AccessRefused)
                 else:
                     with self.assertRaises(tv._AccessRefused) as exc:
-                        await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '', URL)
+                        await tv._get(tv._ROOM_INFO, 'http://proxy:3128', '', URL, stage='room_info')
                     origin,expected={b'403 200':('upstream_http',403),b'429 000':('upstream_http',429),b'000 407':('proxy_connect',407)}[status]
                     self.assertEqual(exc.exception.diagnostic('room_info'),{'origin':origin,'stage':'room_info','status':expected})
+
+    async def test_diagnostics_correlate_request_stages_without_private_data(self):
+        def process(body):
+            proc = AsyncMock(returncode=0)
+            proc.stdout.read.side_effect = [body, b'']
+            proc.stderr.read.return_value = b'200 200 0.001000 0.002000 0.003000'
+            proc.wait.return_value = 0
+            return proc
+
+        responses = [process(profile()), process(json.dumps(room(user_count=42)).encode())]
+        with (patch.dict(os.environ, {'STREAMREC_VIEWER_DIAGNOSTICS': '1'}),
+              patch.object(tv.asyncio, 'create_subprocess_exec', AsyncMock(side_effect=responses)),
+              self.assertLogs('streamrec.tiktok_viewers', 'INFO') as captured,
+              tv.viewer_probe_diagnostics(True)):
+            result = await tv.probe_tiktok_viewers(URL, 'http://private-proxy:3128', '/tmp/private-cookie.txt')
+            tv.note_viewer_observation(result)
+        logs = [json.loads(record.getMessage().removeprefix('TikTok viewer ')) for record in captured.records]
+        self.assertEqual([event['event'] for event in logs], ['request', 'request', 'observation'])
+        self.assertEqual([event['stage'] for event in logs[:2]], ['profile', 'room_info'])
+        self.assertEqual(len({event['trace'] for event in logs}), 1)
+        self.assertEqual(logs[1]['http_status'], 200)
+        self.assertEqual(logs[1]['proxy_connect_status'], 200)
+        self.assertEqual(logs[1]['tls_ms'], 2)
+        self.assertTrue(logs[2]['room_verified'])
+        self.assertTrue(logs[2]['viewer_observed'])
+        for private in (URL, ROOM, 'private-proxy', 'private-cookie', 'user_count'):
+            self.assertNotIn(private, ' '.join(captured.output))
 
     async def test_refusal_phase_is_bounded_and_stops_requests(self):
         refusal=tv._AccessRefused('proxy_connect',403)

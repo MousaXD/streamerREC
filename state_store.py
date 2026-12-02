@@ -3,8 +3,12 @@ import json
 import os
 import sqlite3
 import time
+import re
+import math
 from contextlib import contextmanager
 from pathlib import Path
+
+MAX_SIGNER_EVENTS = 250_000
 
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
@@ -26,6 +30,12 @@ def connect(state_file):
             payload TEXT NOT NULL, PRIMARY KEY(kind,id));
         CREATE TABLE IF NOT EXISTS revisions(id INTEGER PRIMARY KEY CHECK(id=1), saved REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, updated REAL NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS signer_event_journals(
+            recording_id TEXT PRIMARY KEY, room_id TEXT NOT NULL,
+            media_start REAL NOT NULL, revision TEXT NOT NULL, event_count INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS signer_events(
+            recording_id TEXT NOT NULL, seq INTEGER NOT NULL, event_key TEXT NOT NULL,
+            payload TEXT NOT NULL, PRIMARY KEY(recording_id,seq), UNIQUE(recording_id,event_key));
         """)
         yield db
         db.commit()
@@ -43,9 +53,76 @@ def _save_snapshot(db, data):
         db.executemany('INSERT INTO entities VALUES(?,?,?)', rows)
     db.execute('INSERT OR REPLACE INTO revisions VALUES(1,?)', (time.time(),))
 
-def save(state_file, data):
+def _append_signer_events(db, data, append):
+    rid, previous_revision, rows = append
+    rec = data['recordings'][rid]
+    room, start = rec['viewer_room_id'], rec['media_started_at']
+    revision = rec['signer_event_journal_revision']
+    expected = rec['signer_event_journal_count']
+    prior = db.execute(
+        'SELECT room_id,media_start,revision,event_count FROM signer_event_journals WHERE recording_id=?',
+        (rid,)).fetchone()
+    old_count = prior[3] if prior else 0
+    if ((prior and prior[:3] != (room,start,previous_revision))
+            or (not prior and previous_revision is not None)
+            or expected != old_count+len(rows) or expected > MAX_SIGNER_EVENTS
+            or not rows):
+        raise ValueError('Signer journal revision or capacity mismatch')
+    inserts = []
+    for seq,row in enumerate(rows,old_count):
+        if (set(row) != {'event_key','seconds','metric','count','room_id'}
+                or row['room_id'] != room
+                or not isinstance(row['event_key'],str)
+                or not re.fullmatch(r'[0-9a-f]{64}',row['event_key'])
+                or type(row['seconds']) not in (int,float)
+                or not math.isfinite(row['seconds']) or row['seconds'] < 0
+                or row['metric'] not in ('likes','comments','gifts','shares','follows','room_user_total')
+                or type(row['count']) is not int
+                or not (0 if row['metric']=='room_user_total' else 1)<=row['count']<=10**9):
+            raise ValueError('Invalid normalized signer journal event')
+        inserts.append((rid,seq,row['event_key'],_encode({k:v for k,v in row.items() if k!='event_key'})))
+    # An already committed identity aborts the whole transaction instead of
+    # allowing the aggregate count to silently double count it.
+    db.executemany('INSERT INTO signer_events VALUES(?,?,?,?)',inserts)
+    db.execute('INSERT OR REPLACE INTO signer_event_journals VALUES(?,?,?,?,?)',
+               (rid,room,start,revision,expected))
+
+
+def save(state_file, data, *, signer_append=None):
     with connect(state_file) as db:
         _save_snapshot(db, data)
+        if signer_append is not None:
+            _append_signer_events(db,data,signer_append)
+        # Match the lifecycle of the recording; do not retain orphaned events.
+        db.execute("""DELETE FROM signer_events WHERE recording_id IN (
+            SELECT recording_id FROM signer_event_journals j WHERE NOT EXISTS
+            (SELECT 1 FROM entities e WHERE e.kind='recordings' AND e.id=j.recording_id))""")
+        db.execute("""DELETE FROM signer_event_journals WHERE NOT EXISTS
+            (SELECT 1 FROM entities e WHERE e.kind='recordings' AND e.id=signer_event_journals.recording_id)""")
+
+
+def signer_event_page(state_file, rid, room, start, revision, count, offset, limit):
+    """Read an indexed immutable prefix without creating or modifying a DB."""
+    if not revision and not count:
+        return []
+    path=Path(state_file).with_suffix('.sqlite3')
+    if path.is_symlink():
+        raise OSError('Unsafe database path')
+    db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=3)
+    try:
+        db.execute('BEGIN')
+        meta=db.execute('SELECT room_id,media_start,revision,event_count FROM signer_event_journals WHERE recording_id=?',
+                        (rid,)).fetchone()
+        if meta != (room,start,revision,count):
+            raise ValueError('Signer journal snapshot changed')
+        rows=[json.loads(row[0]) for row in db.execute(
+            'SELECT payload FROM signer_events WHERE recording_id=? AND seq>=? ORDER BY seq LIMIT ?',
+            (rid,offset,limit))]
+        if len(rows)!=max(0,min(limit,count-offset)):
+            raise ValueError('Signer journal incomplete')
+        return rows
+    finally:
+        db.close()
 
 def _read_legacy(path):
     data = json.loads(path.read_text(encoding='utf-8'))

@@ -5,11 +5,12 @@ The real recorder subprocess is substituted with a local FFmpeg test source.
 """
 import asyncio
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import main
 import local_signer_events as ls
@@ -150,6 +151,129 @@ class SignerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 rec['last_media_at']=self.clock
                 rec['viewer_samples'].append({'room_id':rec['viewer_room_id'],'viewers':5,
                     'seconds':seconds,'observed_at':self.clock})
+
+    async def test_push_first_reduces_polling_only_during_fresh_admitted_feed(self):
+        rec=self.add('first','123')
+        rec['viewer_target_interval_seconds']=15
+        self.advance(60)
+        main.settings['signer_enabled']=True
+        task=Mock()
+        task.done.return_value=False
+        main._signer_slots={'first':task}
+        main._signer_states['first']='receiving'
+        main._signer_last_accepted['first']=self.clock
+        rec['signer_room_user_samples']=[{'seconds':25,'room_id':'123',
+              'room_user_total':599,'source':'local_signer.room_user_total'}]
+        with patch.dict(os.environ,{'STREAMREC_SIGNER_DETAILS':'1','STREAMREC_SIGNER_PUSH_FIRST':'1'}):
+            self.assertEqual(main._viewer_probe_interval(rec),45)
+            self.assertEqual(main.viewer_summary(rec['viewer_samples'])['peak_viewers'],5)
+            # Model 15s and 45s scheduler ticks. Keep the same real
+            # viewer-monitor scheduling path and mock only the upstream call.
+            rec['_viewer_probe_at']=100
+            mono=[115]
+            ticks=0
+            async def tick(_):
+                nonlocal ticks
+                ticks+=1
+                if ticks==1:
+                    sample.assert_not_called()
+                    mono[0]=145
+                else:
+                    raise asyncio.CancelledError
+            with patch.object(main.time,'monotonic',side_effect=lambda:mono[0]), \
+                    patch.object(main,'_sample_recording_viewers',AsyncMock()) as sample, \
+                    patch.object(main.asyncio,'sleep',side_effect=tick):
+                with self.assertRaises(asyncio.CancelledError):
+                    await main._viewer_monitor()
+            sample.assert_called_once_with('first','first')
+            self.assertTrue(rec['viewer_adaptive_sampling'])
+            # No new room admission or extended freshness when pushed
+            # events are present. Old independent evidence still expires.
+            main._signer_last_accepted['first']=self.clock-31
+            self.assertEqual(main._viewer_probe_interval(rec),15)
+            main._signer_last_accepted['first']=self.clock
+            task.done.return_value=True
+            self.assertEqual(main._viewer_probe_interval(rec),15)
+            task.done.return_value=False
+            rec['viewer_miss_reasons']={'access_refused':1}
+            self.assertFalse(main._signer_target(rec))
+            self.assertEqual(main._viewer_probe_interval(rec),15)
+            del rec['viewer_miss_reasons']
+            self.clock=T+151
+            rec['last_media_at']=self.clock
+            main._signer_last_accepted['first']=self.clock
+            rec['signer_room_user_samples'][0]['seconds']=140
+            self.assertFalse(main._engagement_room_fresh(rec))
+            self.assertEqual(main._viewer_probe_interval(rec),15)
+        with patch.dict(os.environ,{'STREAMREC_SIGNER_DETAILS':'1','STREAMREC_SIGNER_PUSH_FIRST':'0'}):
+            self.assertEqual(main._viewer_probe_interval(rec),15)
+
+    async def test_rich_push_stream_collects_all_metrics_over_one_local_connection(self):
+        rec=self.add('first','123')
+        rec['viewer_target_interval_seconds']=15
+        main.settings['signer_enabled']=True
+        requests=[]; writers=[]; frames=[]
+        stop=asyncio.Event()
+        async def serve(reader,writer):
+            try:
+                raw=await reader.readuntil(b'\r\n\r\n')
+                requests.append(raw)
+                length=next(int(line.split(b':',1)[1]) for line in raw.split(b'\r\n') if line.lower().startswith(b'content-length:'))
+                body=json.loads(await reader.readexactly(length))
+                self.assertEqual(body['roomId'],'123')
+                writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n[]\n')
+                await writer.drain()
+                writers.append(writer)
+                await stop.wait()
+            finally:
+                writer.close(); await writer.wait_closed()
+        server=await asyncio.start_server(serve,'127.0.0.1',0)
+        async with server:
+            self.use(ls,'ENDPOINT',f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/engagement')
+            original=ls.SignerAccumulator.frame
+            def frame(acc,raw,now):
+                result=original(acc,raw,now);frames.append(now);return result
+            self.use(ls.SignerAccumulator,'frame',frame)
+            def event(metric,count,msg,stamp,group=None,**extra):
+                return {'room_id':'123','metric':metric,'count':count,'msg_id':str(msg),
+                        'timestamp':T+stamp,'group_id':group,**extra}
+            async def send(rows):
+                before=len(frames)
+                writers[0].write((json.dumps(rows)+'\n').encode());await writers[0].drain()
+                await eventually(lambda:len(frames)>before)
+            with patch.dict(os.environ,{'STREAMREC_SIGNER_DETAILS':'1','STREAMREC_SIGNER_PUSH_FIRST':'1'}):
+                task=asyncio.create_task(main._signer_one(rec,KEY,{}))
+                main._signer_slots={'first':task}
+                try:
+                    await eventually(lambda:bool(frames))
+                    self.advance(2)
+                    await send([event('comments',1,1,2)])
+                    self.advance(33)
+                    batch=[event('comments',1,2,32,comment_text='fixture chat'),
+                           event('likes',7,3,32,total_likes=800),
+                           event('gifts',4,4,32,'1234'),
+                           event('gifts',1,5,32,gift_kind='standalone'),
+                           event('room_user_total',599,6,32)]
+                    await send(batch+batch)
+                    self.advance(76)
+                    await send([event('room_user_total',601,7,76)])
+                    await eventually(lambda:rec.get('signer_event_journal_count')==5)
+                    self.assertEqual(rec['engagement_windows'][0]['comments'],1)
+                    self.assertEqual(rec['engagement_windows'][0]['likes'],7)
+                    self.assertEqual(rec['engagement_windows'][0]['gifts'],5)
+                    self.assertEqual(rec['chat_replay'][0]['text'],'fixture chat')
+                    self.assertEqual(rec['like_samples'][0]['total'],800)
+                    self.assertEqual(rec['signer_room_user_samples'][0]['room_user_total'],599)
+                    self.assertEqual(main._viewer_probe_interval(rec),45)
+                    self.assertEqual(len(requests),1)
+                    self.assertIn(b'x-streamrec-event-schema: 2',requests[0].lower())
+                    main.probe_live.assert_not_awaited()
+                    rec['viewer_miss_reasons']={'access_refused':1}
+                    self.assertFalse(main._signer_target(rec))
+                finally:
+                    stop.set()
+                    await asyncio.wait_for(task,4)
+            self.assertEqual(len(requests),1)
 
     async def test_authenticated_lifecycle_and_recorder_independence(self):
         first=self.add('first','123'); second=self.add('second','456')

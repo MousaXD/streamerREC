@@ -9,6 +9,19 @@ URL = 'https://www.tiktok.com/@fixture/live'
 
 
 class LiveStatusTests(unittest.TestCase):
+    def test_public_status_requires_recent_explicit_evidence(self):
+        now=time.time()
+        for fields,expected in [
+            ({'is_live':False},'unknown'),
+            ({'is_live':True,'live_check_status':'unknown','last_checked':now},'unknown'),
+            ({'is_live':True,'live_check_status':'live','last_checked':now-100000},'unknown'),
+            ({'is_live':True,'live_check_status':'live','last_checked':now},'live'),
+            ({'is_live':False,'live_check_status':'offline','last_checked':now},'offline'),
+        ]:
+            with self.subTest(fields=fields):
+                ch={'url':URL,**fields}
+                self.assertEqual(main._public_channel(ch)['live_check_status'],expected)
+
     def test_tiktok_offline_error_is_not_conclusive(self):
         status, detail = live_probe_status(URL, None, 1, b'ERROR: [tiktok:live] The channel is not currently live')
         self.assertEqual(status, 'unknown')
@@ -53,3 +66,14 @@ class MonitorStatusTests(unittest.IsolatedAsyncioTestCase):
         with patch('main.asyncio.create_subprocess_exec',AsyncMock(return_value=proc)):
             r=await main.probe_live(URL)
         self.assertFalse(r['is_live']);self.assertEqual(r['live_check_status'],'unknown')
+
+    async def test_extractor_offline_wins_over_countless_live_from_fallback(self):
+        direct={'is_live':True,'viewer_count':None,'observed_at':time.time(),
+                'live_check_status':'live','room_id':'123'}
+        alternate={**direct,'verified_room_observed_at':direct['observed_at']}
+        proc=AsyncMock();proc.returncode=0;proc.communicate.return_value=(b'{"is_live":false}',b'')
+        with patch.object(main,'probe_tiktok_viewers',AsyncMock(return_value=direct)),patch.object(main,'probe_tiktok_user_room',AsyncMock(return_value=alternate)),patch('main.asyncio.create_subprocess_exec',AsyncMock(return_value=proc)):
+            r=await main.probe_live(URL,viewer_only=True,allow_fallback=False,room_id='123')
+        self.assertEqual(r['live_check_status'],'offline')
+        self.assertFalse(r['is_live'])
+        self.assertIsNone(r.get('verified_room_observed_at'))

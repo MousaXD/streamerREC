@@ -1,4 +1,4 @@
-//! Minimal public-room engagement stream. Credentials and raw messages never leave the broker.
+//! Public-room engagement stream. Credentials and raw messages never leave the broker.
 use super::connect::error_response;
 use crate::startup_guard::{AdmissionError, Attempt, BlockReason, RuntimeGate};
 use crate::{normalize_unique_id, ApiError, ConnectService, ConnectStatus};
@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
-use ttl_live_events::{decode_batch_with_mode, DecodeMode, LiveEvent};
+use ttl_live_events::{decode_batch_with_mode, DecodeMode, LiveEvent, NormalizationStatus};
 use ttl_live_ws::{ConnectConfig, LiveConnection, LiveMessage, WsError};
 use ttl_sign_core::CookieJar;
 
@@ -29,56 +29,221 @@ struct Count {
     metric: &'static str,
     count: u64,
     group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_likes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gift_kind: Option<&'static str>,
 }
 
+#[cfg(test)]
 fn counts(payload: &[u8], room: u64) -> Result<Vec<Count>, ()> {
+    counts_with_details(payload, room, false)
+}
+
+/// The canonical gift decoder has already validated the complete message.
+/// Its diagnostic view may truncate nested display artwork/text; recover only
+/// the three required common scalars without inspecting presentation fields.
+/// Reject missing, duplicate, non-varint or nonpositive identity fields.
+fn gift_common_identity(payload: &[u8]) -> Option<(u64, u64, u64)> {
+    use ttl_sign_core::proto::{Reader, WireValue};
+    let mut outer = Reader::new(payload);
+    let mut common = None;
+    while let Some(field) = outer.next_field() {
+        let (number, value) = field.ok()?;
+        if number == 1 {
+            let WireValue::Bytes(bytes) = value else {
+                return None;
+            };
+            if common.replace(bytes).is_some() {
+                return None;
+            }
+        }
+    }
+    let mut reader = Reader::new(common?);
+    let mut identity = [None; 3];
+    while let Some(field) = reader.next_field() {
+        let (number, value) = field.ok()?;
+        if (2..=4).contains(&number) {
+            let WireValue::Varint(value) = value else {
+                return None;
+            };
+            if value == 0
+                || value > i64::MAX as u64
+                || identity[(number - 2) as usize].replace(value).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    Some((identity[1]?, identity[0]?, identity[2]?))
+}
+
+/// Standalone gifts require explicit, unambiguous non-streak metadata.
+/// Read only the typed gift detail block, not its nested presentation tree.
+fn standalone_gift(payload: &[u8]) -> bool {
+    use ttl_sign_core::proto::{Reader, WireValue};
+    fn detail(payload: &[u8]) -> Option<bool> {
+        let mut block = None;
+        let mut outer = Reader::new(payload);
+        while let Some(field) = outer.next_field() {
+            let (number, value) = field.ok()?;
+            if number == 15 {
+                let WireValue::Bytes(bytes) = value else {
+                    return None;
+                };
+                if block.replace(bytes).is_some() {
+                    return None;
+                }
+            }
+        }
+        let mut reader = Reader::new(block?);
+        let (mut kind, mut combo) = (None, None);
+        while let Some(field) = reader.next_field() {
+            let (number, value) = field.ok()?;
+            let slot = match number {
+                10 => &mut combo,
+                11 => &mut kind,
+                _ => continue,
+            };
+            let WireValue::Varint(value) = value else {
+                return None;
+            };
+            if slot.replace(value).is_some() {
+                return None;
+            }
+        }
+        Some(
+            kind.is_some_and(|value| (2..=i32::MAX as u64).contains(&value))
+                && combo.unwrap_or(0) == 0,
+        )
+    }
+    detail(payload) == Some(true)
+}
+
+fn counts_with_details(payload: &[u8], room: u64, details: bool) -> Result<Vec<Count>, ()> {
     if payload.len() > 1024 * 1024 {
         return Err(());
     }
     let batch = decode_batch_with_mode(payload, DecodeMode::Full).map_err(|_| ())?;
     let mut result = Vec::new();
     for row in batch.events {
-        if row.is_history || row.truncated {
+        if row.is_history {
             continue;
         }
-        let Some(common) = row
-            .schema
-            .as_ref()
-            .and_then(|schema| schema.message("common"))
-        else {
-            continue;
-        };
-        if common.truncated || common.warning {
-            continue;
-        }
-        let Some(actual) = common.number("room_id") else {
-            continue;
+        let (actual, msg, timestamp) = if row.truncated {
+            // Only a fully normalized gift can use this narrow path. A
+            // malformed/oversize/over-budget canonical event still fails closed.
+            if row.normalization_status != NormalizationStatus::Normalized
+                || !matches!(&row.event, Some(LiveEvent::Gift(_)))
+            {
+                continue;
+            }
+            let Some(identity) = row.payload.as_deref().and_then(gift_common_identity) else {
+                continue;
+            };
+            identity
+        } else {
+            let Some(common) = row
+                .schema
+                .as_ref()
+                .and_then(|schema| schema.message("common"))
+            else {
+                continue;
+            };
+            if common.truncated || common.warning {
+                continue;
+            }
+            let Some(actual) = common.number("room_id") else {
+                continue;
+            };
+            if actual != room {
+                return Err(());
+            }
+            let (Some(msg), Some(timestamp)) = (
+                common.number("msg_id").filter(|id| *id > 0),
+                common.number("create_time").filter(|time| *time > 0),
+            ) else {
+                continue;
+            };
+            (actual, msg, timestamp)
         };
         if actual != room {
             return Err(());
         }
-        let Some(msg) = common.number("msg_id").filter(|id| *id > 0) else {
-            continue;
-        };
         if row.msg_id != 0 && msg != row.msg_id {
             continue;
         }
-        let Some(timestamp) = common.number("create_time").filter(|time| *time > 0) else {
-            continue;
-        };
+        let mut comment_text = None;
+        let mut total_likes = None;
+        let mut gift_kind = None;
         let (metric, count, group_id) = match row.event {
-            Some(LiveEvent::Like(like)) => ("likes", like.count, None),
-            Some(LiveEvent::Chat(_)) => ("comments", 1, None),
+            Some(LiveEvent::Like(like)) => {
+                if details {
+                    // Require a positive, explicitly present wire value; a
+                    // default protobuf zero is not evidence of a measurement.
+                    total_likes = row
+                        .schema
+                        .as_ref()
+                        .and_then(|s| s.number("total"))
+                        .filter(|v| *v > 0 && *v <= 1_000_000_000_000 && *v == like.total);
+                }
+                ("likes", like.count, None)
+            }
+            Some(LiveEvent::Chat(chat)) => {
+                if details
+                    && row
+                        .schema
+                        .as_ref()
+                        .and_then(|s| s.boolean("visible_to_sender"))
+                        != Some(true)
+                    && !chat.comment.trim().is_empty()
+                    && chat.comment.chars().count() <= 1000
+                    && !chat
+                        .comment
+                        .chars()
+                        .any(|c| (c < ' ' && c != '\n' && c != '\t') || c == '\u{7f}')
+                {
+                    comment_text = Some(chat.comment);
+                }
+                ("comments", 1, None)
+            }
             Some(LiveEvent::Gift(gift))
                 if gift.repeat_end && gift.repeat_count > 0 && gift.group_id > 0 =>
             {
                 ("gifts", gift.repeat_count, Some(gift.group_id.to_string()))
             }
+            Some(LiveEvent::Gift(gift))
+                if details
+                    && gift.gift_id > 0
+                    && gift.group_id == 0
+                    && gift.repeat_count == 1
+                    && !gift.repeat_end
+                    && row.payload.as_deref().is_some_and(standalone_gift) =>
+            {
+                gift_kind = Some("standalone");
+                ("gifts", 1, None)
+            }
+            Some(LiveEvent::RoomUser(gauge)) if details => {
+                // Preserve the explicit wire measurement, without claiming
+                // its semantics are verified against concurrent viewer UI.
+                // A protobuf default zero is not a measurement.
+                let Some(total) = row
+                    .schema
+                    .as_ref()
+                    .and_then(|s| s.number("total"))
+                    .filter(|v| *v == gauge.total && *v <= 1_000_000_000)
+                else {
+                    continue;
+                };
+                ("room_user_total", total, None)
+            }
             Some(LiveEvent::Social(social)) if social.action == 1 => ("follows", 1, None),
             Some(LiveEvent::Social(social)) if social.action == 3 => ("shares", 1, None),
             _ => continue,
         };
-        if count == 0 || count > 1_000_000_000 {
+        if (count == 0 && metric != "room_user_total") || count > 1_000_000_000 {
             continue;
         }
         result.push(Count {
@@ -88,6 +253,9 @@ fn counts(payload: &[u8], room: u64) -> Result<Vec<Count>, ()> {
             metric,
             count,
             group_id,
+            comment_text,
+            total_likes,
+            gift_kind,
         });
     }
     Ok(result)
@@ -108,11 +276,11 @@ fn checked_batch(
     outcome: Result<Option<Result<LiveMessage, WsError>>, tokio::time::error::Elapsed>,
     room: u64,
     attempt: Attempt,
+    details: bool,
 ) -> Option<(Vec<u8>, Attempt)> {
     let encoded = match outcome {
-        Ok(Some(Ok(message))) => {
-            counts(&message.payload, room).and_then(|batch| encode_counts(&batch))
-        }
+        Ok(Some(Ok(message))) => counts_with_details(&message.payload, room, details)
+            .and_then(|batch| encode_counts(&batch)),
         _ => Err(()),
     };
     match encoded {
@@ -174,6 +342,11 @@ async fn engagement_with_policy(
     let customer = match service.authenticate(headers.get(header::AUTHORIZATION)) {
         Ok(customer) => customer,
         Err(error) => return error_response(error, rid),
+    };
+    let details = match headers.get("x-streamrec-event-schema") {
+        None => false,
+        Some(value) if value.as_bytes() == b"2" => true,
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
     let input = match to_bytes(body, 1024)
         .await
@@ -266,6 +439,7 @@ async fn engagement_with_policy(
         tokio::time::timeout(Duration::from_secs(30), connection.next_message()).await,
         room,
         attempt,
+        details,
     ) else {
         return blocked();
     };
@@ -280,6 +454,7 @@ async fn engagement_with_policy(
                     tokio::time::timeout(Duration::from_secs(45), conn.next_message()).await,
                     room,
                     attempt,
+                    details,
                 )?
             };
             Some((
@@ -552,8 +727,334 @@ mod tests {
     }
 
     #[test]
+    fn standalone_gift_requires_explicit_non_streak_type_and_is_v2_only() {
+        fn fixture(kind: u64, combo: bool, group: u64, repeat: u64) -> Vec<u8> {
+            let mut common = Writer::new();
+            common
+                .u64_field(2, 456)
+                .u64_field(3, 123)
+                .u64_field(4, 1_800_000_000);
+            let mut detail = Writer::new();
+            detail.u64_field(11, kind).bool_field(10, combo);
+            let mut gift = Writer::new();
+            gift.bytes_field(1, &common.finish())
+                .u64_field(2, 789)
+                .u64_field(5, repeat)
+                .u64_field(11, group)
+                .bytes_field(15, &detail.finish());
+            let mut msg = Writer::new();
+            msg.str_field(1, "WebcastGiftMessage")
+                .bytes_field(2, &gift.finish())
+                .u64_field(3, 456);
+            let mut batch = Writer::new();
+            batch.bytes_field(1, &msg.finish());
+            batch.finish()
+        }
+        let payload = fixture(2, false, 0, 1);
+        assert!(counts(&payload, 123).unwrap().is_empty());
+        let rows = counts_with_details(&payload, 123, true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].gift_kind, Some("standalone"));
+        assert_eq!(rows[0].count, 1);
+        assert_eq!(rows[0].group_id, None);
+        for payload in [
+            fixture(0, false, 0, 1),
+            fixture(1, false, 0, 1),
+            fixture(2, true, 0, 1),
+            fixture(2, false, 99, 1),
+            fixture(2, false, 0, 2),
+        ] {
+            assert!(counts_with_details(&payload, 123, true).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn gift_identity_rejects_missing_duplicate_or_wrong_wire_fields() {
+        let mut common = Writer::new();
+        common
+            .u64_field(2, 456)
+            .u64_field(3, 123)
+            .u64_field(4, 1_800_000_000);
+        let valid = common.finish();
+        let wrap = |raw: &[u8]| {
+            let mut payload = Writer::new();
+            payload.bytes_field(1, raw);
+            payload.finish()
+        };
+        assert_eq!(
+            gift_common_identity(&wrap(&valid)),
+            Some((123, 456, 1_800_000_000))
+        );
+        let mut duplicate = valid.clone();
+        let mut extra = Writer::new();
+        extra.u64_field(3, 321);
+        duplicate.extend(extra.finish());
+        assert_eq!(gift_common_identity(&wrap(&duplicate)), None);
+        let mut wrong = Writer::new();
+        wrong
+            .u64_field(2, 456)
+            .str_field(3, "123")
+            .u64_field(4, 1_800_000_000);
+        assert_eq!(gift_common_identity(&wrap(&wrong.finish())), None);
+        assert_eq!(gift_common_identity(&wrap(&[])), None);
+        let mut duplicate_common = wrap(&valid);
+        duplicate_common.extend(wrap(&valid));
+        assert_eq!(gift_common_identity(&duplicate_common), None);
+    }
+
+    /// Independent capture replay: no provider, credentials, or network.
+    /// Each numbered .bin contains little-endian length-prefixed decompressed
+    /// message batches. Its .json contains the published manifest's aggregate
+    /// counts and wire-like pairs. Never print raw event data or room IDs.
+    #[test]
+    #[ignore = "requires independent offline capture batches"]
+    fn independent_capture_replay() {
+        use std::collections::BTreeMap;
+        use std::io::{Cursor, Read};
+        use std::path::PathBuf;
+        let root = PathBuf::from(std::env::var_os("SIGNER_REPLAY_DIR").expect("fixture directory"));
+        for number in 1..=3 {
+            let data = std::fs::read(root.join(format!("{number}.bin"))).unwrap();
+            let expected: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.join(format!("{number}.json"))).unwrap(),
+            )
+            .unwrap();
+            let mut cursor = Cursor::new(&data);
+            let mut methods = BTreeMap::<String, u64>::new();
+            let mut rooms = BTreeMap::<u64, u64>::new();
+            let mut likes = Vec::new();
+            let mut gauges = 0;
+            let mut viewer_field_matches = 0;
+            let mut gift_diagnostics = BTreeMap::<String, u64>::new();
+            let mut normalized = BTreeMap::<String, u64>::new();
+            let mut batches = Vec::new();
+            while (cursor.position() as usize) < data.len() {
+                let mut length = [0; 4];
+                cursor.read_exact(&mut length).unwrap();
+                let length = u32::from_le_bytes(length) as usize;
+                assert!(length <= 16 * 1024 * 1024);
+                let mut payload = vec![0; length];
+                cursor.read_exact(&mut payload).unwrap();
+                let batch = decode_batch_with_mode(&payload, DecodeMode::Full).unwrap();
+                for row in batch.events {
+                    *methods.entry(row.method.clone()).or_default() += 1;
+                    if let Some(room) = row
+                        .schema
+                        .as_ref()
+                        .and_then(|s| s.message("common"))
+                        .and_then(|c| c.number("room_id"))
+                        .filter(|r| *r > 0)
+                    {
+                        *rooms.entry(room).or_default() += 1;
+                    }
+                    match row.event {
+                        Some(LiveEvent::Like(like)) => {
+                            likes.push([like.count, like.total]);
+                            *normalized.entry("likes".into()).or_default() += 1;
+                        }
+                        Some(LiveEvent::Chat(_)) => {
+                            *normalized.entry("chat".into()).or_default() += 1;
+                        }
+                        Some(LiveEvent::Gift(gift)) => {
+                            *normalized.entry("gifts".into()).or_default() += 1;
+                            let common = row.schema.as_ref().and_then(|s| s.message("common"));
+                            let reason = format!(
+                                "history={} truncated={} common_warning={} common_truncated={} final={} group={} id_match={}",
+                                row.is_history,
+                                row.truncated,
+                                common.is_some_and(|c| c.warning),
+                                common.is_some_and(|c| c.truncated),
+                                gift.repeat_end,
+                                gift.group_id > 0,
+                                common
+                                    .and_then(|c| c.number("msg_id"))
+                                    .is_some_and(|m| row.msg_id == 0 || m == row.msg_id)
+                            );
+                            *gift_diagnostics.entry(reason).or_default() += 1;
+                        }
+                        Some(LiveEvent::RoomUser(gauge)) => {
+                            gauges += 1;
+                            if row.schema.as_ref().and_then(|s| s.number("total"))
+                                == Some(gauge.total)
+                            {
+                                viewer_field_matches += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                batches.push(payload);
+            }
+            let total: u64 = methods.values().sum();
+            assert_eq!(
+                Some(total),
+                expected["message_count"].as_u64(),
+                "capture {number}: message count"
+            );
+            let expected_methods = expected["message_types"].as_object().unwrap();
+            assert_eq!(methods.len(), expected_methods.len());
+            for (method, count) in &methods {
+                assert_eq!(
+                    Some(*count),
+                    expected_methods[method].as_u64(),
+                    "capture {number}: method {method}"
+                );
+            }
+            let expected_likes: Vec<[u64; 2]> =
+                serde_json::from_value(expected["likes"].clone()).unwrap();
+            assert_eq!(
+                likes.len(),
+                expected_likes.len(),
+                "capture {number}: like events"
+            );
+            let mismatches = likes
+                .iter()
+                .zip(&expected_likes)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(mismatches, 0, "capture {number}: wire like pairs");
+            let room = *rooms.iter().max_by_key(|(_, count)| *count).unwrap().0;
+            let mut rejected_batches = 0;
+            let mut accepted = BTreeMap::<&str, u64>::new();
+            let mut text_count = 0;
+            let mut cumulative_count = 0;
+            let mut completed_gift_units = 0;
+            for payload in &batches {
+                match counts_with_details(payload, room, true) {
+                    Ok(rows) => {
+                        for row in rows {
+                            *accepted.entry(row.metric).or_default() += 1;
+                            text_count += usize::from(row.comment_text.is_some());
+                            cumulative_count += usize::from(row.total_likes.is_some());
+                            if row.metric == "gifts" {
+                                completed_gift_units += row.count;
+                            }
+                        }
+                    }
+                    Err(()) => rejected_batches += 1,
+                }
+            }
+            println!(
+                "capture {number}: batches={} messages={total} normalized={normalized:?} viewer_messages={gauges} explicit_viewer_wire_matches={viewer_field_matches} wire_like_pairs={} accepted_event_rows={accepted:?} text_rows={text_count} cumulative_rows={cumulative_count} completed_gift_units={completed_gift_units} rejected_batches={rejected_batches}",
+                batches.len(),
+                likes.len()
+            );
+            println!("capture {number}: gift eligibility diagnostics={gift_diagnostics:?}");
+            assert_eq!(rejected_batches, 0);
+            // The pinned public fixtures contain 10, 0 and 6 completed
+            // identified streaks plus 2, 0 and 5 standalone gifts.
+            // Intermediate streak updates remain excluded.
+            assert_eq!(
+                accepted.get("gifts").copied().unwrap_or(0),
+                [12, 0, 11][number - 1]
+            );
+            assert_eq!(completed_gift_units, [14, 0, 19][number - 1]);
+            assert_eq!(
+                accepted.get("room_user_total").copied().unwrap_or(0),
+                [302, 303, 303][number - 1]
+            );
+        }
+    }
+
+    #[test]
+    fn room_user_wire_total_is_opt_in_and_requires_presence() {
+        fn fixture(room: u64, total: Option<u64>, history: bool) -> Vec<u8> {
+            let mut common = Writer::new();
+            common
+                .u64_field(2, 456)
+                .u64_field(3, room)
+                .u64_field(4, 1_800_000_000);
+            let mut event = Writer::new();
+            event
+                .bytes_field(1, &common.finish())
+                .u64_field(6, 999)
+                .u64_field(7, 12345);
+            if let Some(value) = total {
+                event.u64_field(3, value);
+            }
+            let mut payload = event.finish();
+            // Writer omits default scalars; test explicit zero on the wire.
+            if total == Some(0) {
+                payload.extend([0x18, 0]);
+            }
+            let mut msg = Writer::new();
+            msg.str_field(1, "WebcastRoomUserSeqMessage")
+                .bytes_field(2, &payload)
+                .u64_field(3, 456)
+                .bool_field(6, history);
+            let mut batch = Writer::new();
+            batch.bytes_field(1, &msg.finish());
+            batch.finish()
+        }
+        for value in [0, 42] {
+            let payload = fixture(123, Some(value), false);
+            assert!(counts(&payload, 123).unwrap().is_empty());
+            let rows = counts_with_details(&payload, 123, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].metric, "room_user_total");
+            assert_eq!(rows[0].count, value);
+            assert_eq!(rows[0].group_id, None);
+        }
+        for payload in [
+            fixture(123, None, false),
+            fixture(123, Some(42), true),
+            fixture(123, Some(1_000_000_001), false),
+        ] {
+            assert!(counts_with_details(&payload, 123, true).unwrap().is_empty());
+        }
+        assert!(counts_with_details(&fixture(321, Some(42), false), 123, true).is_err());
+    }
+
+    #[test]
+    fn rich_contract_is_opt_in_and_rejects_sender_only_chat() {
+        fn fixture(kind: &str, sender_only: bool) -> Vec<u8> {
+            let mut common = Writer::new();
+            common
+                .u64_field(2, 456)
+                .u64_field(3, 123)
+                .u64_field(4, 1_800_000_000);
+            let mut event = Writer::new();
+            event.bytes_field(1, &common.finish());
+            if kind == "WebcastChatMessage" {
+                event
+                    .str_field(3, "fixture comment")
+                    .bool_field(4, sender_only);
+            } else {
+                event.u64_field(2, 7).u64_field(3, 12345);
+            }
+            let mut msg = Writer::new();
+            msg.str_field(1, kind)
+                .bytes_field(2, &event.finish())
+                .u64_field(3, 456);
+            let mut batch = Writer::new();
+            batch.bytes_field(1, &msg.finish());
+            batch.finish()
+        }
+        let chat = fixture("WebcastChatMessage", false);
+        assert_eq!(counts(&chat, 123).unwrap()[0].comment_text, None);
+        assert_eq!(
+            counts_with_details(&chat, 123, true).unwrap()[0]
+                .comment_text
+                .as_deref(),
+            Some("fixture comment")
+        );
+        assert_eq!(
+            counts_with_details(&fixture("WebcastChatMessage", true), 123, true).unwrap()[0]
+                .comment_text,
+            None
+        );
+        let like = fixture("WebcastLikeMessage", false);
+        let rows = counts_with_details(&like, 123, true).unwrap();
+        assert_eq!(rows[0].count, 7);
+        assert_eq!(rows[0].total_likes, Some(12345));
+        assert_eq!(counts(&like, 123).unwrap()[0].total_likes, None);
+        assert!(counts_with_details(&chat, 456, true).is_err());
+    }
+
+    #[test]
     fn synthetic_engagement_ndjson_contract() {
         use std::io::Write;
+        use std::path::PathBuf;
         let payloads = [
             message(123, 456, false),
             gift(123, 457, false, 7, true, 789),
@@ -569,12 +1070,48 @@ mod tests {
             "[]\n",
         ).as_bytes());
         if let Some(root) = std::env::var_os("SIGNER_CONTRACT_FIXTURES") {
-            let mut out = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(std::path::PathBuf::from(root).join("engagement.ndjson"))
-                .unwrap();
-            out.write_all(&fixture).unwrap();
+            let root = PathBuf::from(root);
+            let write = |name, bytes: &[u8]| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(root.join(name))
+                    .unwrap()
+                    .write_all(bytes)
+                    .unwrap()
+            };
+            write("engagement.ndjson", &fixture);
+            let row = |id: u64, metric, count| Count {
+                room_id: "123".into(),
+                msg_id: id.to_string(),
+                timestamp: 1_800_000_000,
+                metric,
+                count,
+                group_id: None,
+                comment_text: None,
+                total_likes: None,
+                gift_kind: None,
+            };
+            let details = [
+                Count {
+                    comment_text: Some("fixture comment".into()),
+                    ..row(456, "comments", 1)
+                },
+                Count {
+                    total_likes: Some(12345),
+                    ..row(457, "likes", 7)
+                },
+                Count {
+                    gift_kind: Some("standalone"),
+                    ..row(458, "gifts", 1)
+                },
+                Count {
+                    group_id: Some("789".into()),
+                    ..row(459, "gifts", 7)
+                },
+                row(460, "room_user_total", 0),
+            ];
+            write("engagement-v2.ndjson", &encode_counts(&details).unwrap());
         }
     }
 
@@ -641,9 +1178,10 @@ mod tests {
                 log_id: 1,
                 payload: message(123, 456, false),
             })));
-            let (_, mut attempt) = checked_batch(initial, 123, gate.begin().unwrap()).unwrap();
+            let (_, mut attempt) =
+                checked_batch(initial, 123, gate.begin().unwrap(), false).unwrap();
             attempt.mark_established();
-            assert!(checked_batch(outcome, 123, attempt).is_none());
+            assert!(checked_batch(outcome, 123, attempt, false).is_none());
             assert!(gate.is_blocked());
             assert_eq!(
                 std::fs::read(dir.join("runtime-blocked")).unwrap(),

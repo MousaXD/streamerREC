@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
 from live_features import viewer_count, VIEWER_REFUSAL_CODES
 
@@ -22,6 +27,50 @@ _MAX_BODY = 4 * 1024 * 1024
 _USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:157.0) Gecko/20100101 Firefox/157.0'
 _USER_ROOM = 'https://www.tiktok.com/api-live/user/room'
 _USER_ROOM_SOURCE = 'tiktok-user-room'
+_logger = logging.getLogger('streamrec.tiktok_viewers')
+_trace = ContextVar('tiktok_viewer_probe_trace', default=None)
+_CURL_WRITE_OUT = ('%{stderr}%{http_code} %{http_connect} '
+                   '%{time_connect} %{time_appconnect} %{time_starttransfer}\n')
+
+
+@contextmanager
+def viewer_probe_diagnostics(enabled: bool):
+    """Correlate the stages of an existing check without recording its target."""
+    if not enabled or os.environ.get('STREAMREC_VIEWER_DIAGNOSTICS') != '1':
+        yield
+        return
+    token = _trace.set(uuid4().hex)
+    try:
+        yield
+    finally:
+        _trace.reset(token)
+
+
+def _diagnostic(event, **fields):
+    if trace := _trace.get():
+        _logger.info('TikTok viewer %s', json.dumps({'event': event, 'trace': trace, **fields}))
+
+
+def note_viewer_observation(result):
+    if _trace.get() is None:
+        return
+    now = time.time()
+    observed = result.get('observed_at')
+    verified = result.get('verified_room_observed_at')
+    _diagnostic('observation', live_status=result.get('live_check_status', 'unknown'),
+                viewer_status=result.get('viewer_status', 'missing'),
+                source=result.get('viewer_source'), viewer_observed=result.get('viewer_count') is not None,
+                room_verified=verified is not None,
+                room_observation_age_ms=round((now - verified) * 1000) if verified is not None else None,
+                status_age_ms=round((now - observed) * 1000) if observed is not None else None)
+
+
+def note_viewer_extractor(started_at, started, proc, status, refusal):
+    _diagnostic('request', stage='extractor', started_at=round(started_at, 3),
+                duration_ms=round((time.monotonic() - started) * 1000),
+                child_started=proc is not None, exit_code=proc.returncode if proc is not None else None,
+                outcome='access_refused' if refusal else status,
+                refusal_status=refusal['status'] if refusal else None)
 
 
 class _Unavailable(Exception):
@@ -231,59 +280,83 @@ async def probe_tiktok_user_room(url,proxy='',cookie_path='',*,room_id=None,time
     endpoint=_USER_ROOM+'?'+urlencode({'aid':1988,'sourceType':54,'staleTime':600000,'uniqueId':handle.lower()})
     try:
         async with asyncio.timeout(timeout):
-            raw=await _get(endpoint,proxy,cookie_path,'https://www.tiktok.com/@'+handle+'/live')
+            raw=await _get(endpoint,proxy,cookie_path,'https://www.tiktok.com/@'+handle+'/live',stage='user_room')
             return parse_user_room(json.loads(raw),handle,expected)
     except _AccessRefused as exc:
         return {**_result('access_refused',room_id=expected),'viewer_source':_USER_ROOM_SOURCE,
                 'viewer_refusal':exc.diagnostic('user_room')}
-    except (TimeoutError,OSError,ValueError,RecursionError,_Unavailable):
+    except TimeoutError:
+        return {**_result('timeout',room_id=expected),'viewer_source':_USER_ROOM_SOURCE}
+    except (OSError,ValueError,RecursionError,_Unavailable):
         return {**_result('unavailable',room_id=expected),'viewer_source':_USER_ROOM_SOURCE}
 
 
-async def _get(url: str, proxy: str, cookie_path: str, referer: str) -> bytes:
+def _curl_outcome(raw):
+    fields = raw.split()
+    statuses = [int(value) if re.fullmatch(rb'[0-9]{3}', value) else None for value in fields[:2]]
+    http, connect = statuses if len(statuses) == 2 else (None, None)
+    if connect in VIEWER_REFUSAL_CODES:
+        refusal = _AccessRefused('proxy_connect' if http is not None else 'unknown', connect)
+    elif http in VIEWER_REFUSAL_CODES:
+        refusal = _AccessRefused('upstream_http' if connect is not None and http != 407 else 'unknown', http)
+    elif len(statuses) == 1 and statuses[0] in VIEWER_REFUSAL_CODES:
+        refusal = _AccessRefused('unknown', statuses[0])
+    else:
+        refusal = None
+    timings = {}
+    if len(fields) == 5 and all(re.fullmatch(rb'[0-9]{1,3}\.[0-9]{6}', x) for x in fields[2:]):
+        for name, value in zip(('tcp_ms', 'tls_ms', 'first_byte_ms'), fields[2:]):
+            seconds = float(value)
+            timings[name] = round(seconds * 1000) if seconds else None
+    return http or None, connect or None, refusal, timings
+
+
+async def _get(url: str, proxy: str, cookie_path: str, referer: str, *, stage: str) -> bytes:
     # Fixed HTTPS destinations only; no redirects, curl configuration or raw
     # responses/errors in logs. Respect the same isolated proxy/cookie snapshot
     # as the caller's other probes.
     args = ['curl', '-q', '--silent', '--fail', '--proto', '=https',
             '--connect-timeout', '5', '--max-time', '8', '--max-filesize', str(_MAX_BODY),
             '--user-agent', _USER_AGENT, '--referer', referer,
-            '--write-out', '%{stderr}%{http_code} %{http_connect}']
+            '--write-out', _CURL_WRITE_OUT]
     if proxy:
         args += ['--proxy', proxy, '--noproxy', '']
     if cookie_path:
         args += ['--cookie', cookie_path]
-    proc = await asyncio.create_subprocess_exec(*args, '--', url,
-                                               stdout=asyncio.subprocess.PIPE,
-                                               stderr=asyncio.subprocess.PIPE)
+    started_at = time.time()
+    started = time.monotonic()
+    proc = code = http = connect = None
+    timings = {}
+    outcome = 'unavailable'
     try:
+        proc = await asyncio.create_subprocess_exec(*args, '--', url,
+                                                   stdout=asyncio.subprocess.PIPE,
+                                                   stderr=asyncio.subprocess.PIPE)
         body = bytearray()
         while chunk := await proc.stdout.read(65536):
             body.extend(chunk)
             if len(body) > _MAX_BODY:
+                outcome = 'body_too_large'
                 raise _Unavailable()
         code = await proc.wait()
+        http, connect, refusal, timings = _curl_outcome(await proc.stderr.read(96))
+        # Explicit refusals take precedence even if curl also timed out or
+        # exited successfully after receiving the response.
+        if refusal:
+            outcome = 'access_refused'
+            raise refusal
         if code == 28:  # curl's operation timeout
+            outcome = 'timeout'
             raise TimeoutError()
-        if code != 0:
-            # Silent curl writes only bounded status codes, including CONNECT
-            # failures from the proxy. Never log response bodies or headers.
-            statuses = (await proc.stderr.read(8)).split()
-            refused = [int(status) for status in statuses
-                       if status in tuple(str(c).encode() for c in VIEWER_REFUSAL_CODES)]
-            if refused:
-                # curl reports the final HTTP status first and the CONNECT
-                # status second. Never interpret malformed output as hop evidence.
-                if len(statuses) == 2 and all(re.fullmatch(rb"[0-9]{3}", x) for x in statuses):
-                    http, tunnel = map(int, statuses)
-                    if tunnel in VIEWER_REFUSAL_CODES:
-                        raise _AccessRefused("proxy_connect", tunnel)
-                    if http in VIEWER_REFUSAL_CODES:
-                        raise _AccessRefused("upstream_http" if http != 407 else "unknown", http)
-                raise _AccessRefused("unknown", refused[0])
+        if code != 0 or http is None or not 200 <= http < 300:
             raise _Unavailable()
+        outcome = 'received'
         return bytes(body)
+    except asyncio.CancelledError:
+        outcome = 'cancelled'
+        raise
     finally:
-        if proc.returncode is None:
+        if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
             except ProcessLookupError:
@@ -291,6 +364,12 @@ async def _get(url: str, proxy: str, cookie_path: str, referer: str) -> bytes:
             # Drain a killed child's pipe before leaving the caller's scoped
             # cookie snapshot. Cancellation must not leave a probe running.
             await proc.communicate()
+        _diagnostic('request', stage=stage, started_at=round(started_at, 3),
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    http_status=http, proxy_connect_status=connect,
+                    curl_exit=proc.returncode if proc is not None else None,
+                    proxy_configured=bool(proxy), cookie_snapshot=bool(cookie_path),
+                    child_started=proc is not None, outcome=outcome, **timings)
 
 
 async def probe_tiktok_viewers(url: str, proxy: str = '', cookie_path: str = '', *,
@@ -313,7 +392,8 @@ async def probe_tiktok_viewers(url: str, proxy: str = '', cookie_path: str = '',
             if not known_room:
                 for stage, page in (('profile', profile), ('live_page', live_page)):
                     try:
-                        known_room = room_id_from_page(await _get(page, proxy, cookie_path, live_page), handle)
+                        body = await _get(page, proxy, cookie_path, live_page, stage=stage)
+                        known_room = room_id_from_page(body, handle)
                     except _AccessRefused:
                         raise
                     except _Unavailable:
@@ -324,7 +404,7 @@ async def probe_tiktok_viewers(url: str, proxy: str = '', cookie_path: str = '',
                 return _result('unavailable')
             stage = 'room_info'
             endpoint = _ROOM_INFO + '?' + urlencode({'aid': '1988', 'room_id': known_room})
-            body = await _get(endpoint, proxy, cookie_path, live_page)
+            body = await _get(endpoint, proxy, cookie_path, live_page, stage=stage)
             return parse_room_viewers(json.loads(body), known_room)
     except TimeoutError:
         return _result('timeout', room_id=known_room)

@@ -2,15 +2,20 @@
 
 The broker receives public TikTok guest events. StreamRec receives only
 validated counts and ephemeral deduplication IDs, never session cookies.
+An explicitly requested v2 stream also carries bounded public comment text,
+cumulative-like measurements and a provisional room-user wire gauge;
+v1 remains strictly count-only.
 """
 import asyncio
+import hashlib
 import json
 import re
 import time
 from pathlib import Path
 
 from engagement import MAX_COUNT, METRICS
-from euler_events import Accumulator, read_key as read_private_key, _number, MAX_FRAME
+from chat_replay import validate_chat
+from euler_events import Accumulator, read_key as read_private_key, _number, MAX_FRAME, WINDOW
 
 KEY_FILE = Path('/backup-control/local-signer.key')
 ENDPOINT = 'http://local-signer:18081/v1/engagement'
@@ -112,37 +117,140 @@ async def probe_readiness():
 
 
 class SignerAccumulator(Accumulator):
+    def __init__(self, room, media_start, connected_at, seen=None, *, details=False, journal=False):
+        super().__init__(room, media_start, connected_at, seen)
+        self.details = details
+        self.journal = journal and details
+        self.pending_details = {}
+        self.pending_gauges = {}
+        self.gauge_committed_end = 0
+
+    def _journal_row(self, metric, count, msg, group, seconds):
+        identity = ('gift',group) if group else ('msg',msg)
+        key=hashlib.sha256((self.room+':'+identity[0]+':'+identity[1]).encode('ascii')).hexdigest()
+        return {'event_key':key,'room_id':self.room,'seconds':seconds,'metric':metric,'count':count}
+
     def frame(self,raw,now):
         rows=json.loads(raw)
         if not isinstance(rows,list) or len(rows)>8192:
             raise ValueError('Invalid broker batch')
         events=[]
+        details={}
+        first_rows={}
+        gauges={}
         for row in rows:
-            if not isinstance(row,dict) or set(row)!=FIELDS:
+            if (not isinstance(row,dict) or not FIELDS.issubset(row)
+                    or set(row)-FIELDS-({'comment_text','total_likes','gift_kind'} if self.details else set())):
                 raise ValueError('Invalid broker event')
             if row['room_id']!=self.room:
                 raise ValueError('Room changed')
             msg,group,metric,count=row['msg_id'],row['group_id'],row['metric'],row['count']
+            gauge=self.details and metric=='room_user_total'
             if (not isinstance(msg,str) or not re.fullmatch(r'[1-9][0-9]{0,29}',msg)
-                or metric not in METRICS or type(count) is not int or not 0<count<=MAX_COUNT):
+                or (metric not in METRICS and not gauge) or type(count) is not int
+                or not (0 if gauge else 1)<=count<=MAX_COUNT):
                 raise ValueError('Invalid broker count')
             if metric=='gifts':
-                if not isinstance(group,str) or not re.fullmatch(r'[1-9][0-9]{0,29}',group):
+                if 'gift_kind' in row:
+                    if row['gift_kind']!='standalone' or group is not None or count!=1:
+                        raise ValueError('Invalid standalone gift')
+                elif not isinstance(group,str) or not re.fullmatch(r'[1-9][0-9]{0,29}',group):
                     raise ValueError('Missing gift streak identity')
-            elif group is not None or (metric in ('comments','shares','follows') and count!=1):
+            elif 'gift_kind' in row or group is not None or (metric in ('comments','shares','follows') and count!=1):
                 raise ValueError('Invalid broker event units')
             stamp=_number(row['timestamp'],10**15)
             if stamp is None:
                 raise ValueError('Invalid broker timestamp')
             if stamp>=10**12:
                 stamp/=1000
+            if self.details:
+                previous=first_rows.setdefault(msg,row)
+                if previous!=row:
+                    raise ValueError('Conflicting broker message')
+            if gauge:
+                if group is not None or set(row)!=FIELDS:
+                    raise ValueError('Invalid room-user measurement')
+                seconds=round(stamp-self.media_start,3)
+                if stamp>=now-30 and stamp<=now+2 and stamp>=self.media_start:
+                    start=int((stamp-self.media_start)//WINDOW)*WINDOW
+                    if start>=self.gauge_committed_end and self.media_start+start>=self.connected_at:
+                        key=('msg',msg)
+                        value={'seconds':seconds,'room_user_total':count}
+                        if self.journal:
+                            value['journal_event']=self._journal_row(metric,count,msg,None,seconds)
+                        previous=self.pending_gauges.get(key)
+                        if previous is not None and previous!=value:
+                            raise ValueError('Conflicting room-user measurement')
+                        if key not in self.pending and key not in self.seen:
+                            gauges[key]=value
+                continue
+            detail={}
+            if 'comment_text' in row:
+                text=row['comment_text']
+                if metric!='comments':
+                    raise ValueError('Unexpected broker comment text')
+                validate_chat([{'seconds':0,'text':text}],1)
+                detail['text']=text
+            if 'total_likes' in row:
+                total=row['total_likes']
+                if metric!='likes' or type(total) is not int or not 0<total<=10**12:
+                    raise ValueError('Invalid broker cumulative likes')
+                detail['total']=total
+            if self.journal:
+                detail['journal_event']=self._journal_row(metric,count,msg,group,round(stamp-self.media_start,3))
+            if detail:
+                detail['seconds']=round(stamp-self.media_start,3)
+                # The first eligible event wins, as for count deduplication.
+                details.setdefault(('msg',msg),detail)
             events.append((metric,count,msg,stamp,group))
         # The pinned broker emits [] after filtering a decoded upstream batch.
         # That proves transport activity, not a fresh room-matched observation.
-        return self.accept_batch(events,now)
+        if len(self.pending_gauges.keys()|gauges.keys())>2048:
+            raise ValueError('Room-user pending capacity reached')
+        if any(('msg',msg) in self.pending_gauges for _,_,msg,_,_ in events):
+            raise ValueError('Conflicting broker metric')
+        old=set(self.pending)
+        confirmed=self.accept_batch(events,now)
+        self.pending_gauges.update(gauges)
+        if gauges:
+            self.verified=True
+        for key in self.pending.keys()-old:
+            if key in details:
+                self.pending_details[key]=details[key]
+        return confirmed or bool(gauges)
+
+    def drain(self, elapsed, previous_end, save=None, save_details=None):
+        # Gauges are not additive events and must never create count windows
+        # or synthetic zero metrics. Persist them with any mature count rows.
+        mature={k:v for k,v in self.pending_gauges.items()
+                if (int(v['seconds']//WINDOW)+1)*WINDOW<=elapsed-30}
+        attempted=False
+        saved=False
+        def commit(rows):
+            nonlocal attempted,saved
+            attempted=True
+            if save_details is None:
+                return save(rows) if save else True
+            starts={r['start'] for r in rows}
+            details=[self.pending_details[k] for k,(start,_) in self.pending.items()
+                     if start in starts and k in self.pending_details]
+            details.extend(mature.values())
+            details.sort(key=lambda d:d['seconds'])
+            saved=save_details(rows,details) is not False
+            return saved
+        rows=super().drain(elapsed,previous_end,commit)
+        if mature and save_details is not None and not attempted:
+            saved=save_details([],sorted(mature.values(),key=lambda d:d['seconds'])) is not False
+        if mature and saved:
+            self.gauge_committed_end=max(self.gauge_committed_end,
+                max((int(v['seconds']//WINDOW)+1)*WINDOW for v in mature.values()))
+            for key in mature:
+                self.pending_gauges.pop(key,None)
+        self.pending_details={k:v for k,v in self.pending_details.items() if k in self.pending}
+        return rows
 
 
-async def collect(handle,room,media_start,key,current,save,status,seen,accepted=None):
+async def collect(handle,room,media_start,key,current,save,status,seen,accepted=None,save_details=None):
     """One bounded public-room connection, no direct or external fallback.
 
     curl handles HTTP framing. The local bearer key is passed on stdin, not
@@ -158,6 +266,7 @@ async def collect(handle,room,media_start,key,current,save,status,seen,accepted=
         '--proto','=http','--connect-timeout','5','--speed-time','70',
         '--speed-limit','1','--header','@-','--header','Content-Type: application/json',
         '--header','Expect:',
+        *(['--header','X-Streamrec-Event-Schema: 2'] if save_details is not None else []),
         '--data-binary',json.dumps({'uniqueId':handle,'roomId':str(room)}),
         '--',ENDPOINT,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,limit=MAX_FRAME+1)
@@ -192,8 +301,9 @@ async def collect(handle,room,media_start,key,current,save,status,seen,accepted=
                 if candidate is None:
                     # Do not treat connection setup or the initial partial window
                     # as measured time.
-                    candidate=SignerAccumulator(room,media_start,now,seen)
-                pending_before=len(candidate.pending)
+                    candidate=SignerAccumulator(room,media_start,now,seen,details=save_details is not None,
+                                                journal=save_details is not None)
+                pending_before=len(candidate.pending)+len(candidate.pending_gauges)
                 confirmed=candidate.frame(raw,now)
                 # A syntactically valid filtered batch keeps the transport
                 # alive even during a quiet room; it never matures windows.
@@ -205,7 +315,7 @@ async def collect(handle,room,media_start,key,current,save,status,seen,accepted=
                         status('receiving')
                     # Only newly staged, deduplicated events qualify. Empty,
                     # stale, replayed or initial partial-window frames do not.
-                    if accepted is not None and len(acc.pending)>pending_before and current() is not None:
+                    if accepted is not None and len(acc.pending)+len(acc.pending_gauges)>pending_before and current() is not None:
                         accepted(now)
             if time.monotonic()-last_frame>75:
                 raise RuntimeError('Local broker timed out')
@@ -217,7 +327,7 @@ async def collect(handle,room,media_start,key,current,save,status,seen,accepted=
                 # A read timeout is not evidence that the broker is still
                 # delivering events. Only mature windows through the last
                 # complete frame, even if the recording has advanced.
-                acc.drain(min(elapsed,confirmed_at-media_start),previous,save)
+                acc.drain(min(elapsed,confirmed_at-media_start),previous,save,save_details)
     finally:
         if proc.returncode is None:
             async def reap():
