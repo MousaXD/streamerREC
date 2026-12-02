@@ -138,7 +138,7 @@ class MonitorReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "probe_live", AsyncMock(return_value=observation)), \
                 patch.object(main, "_start_recording_for_channel", AsyncMock(return_value=None)) as start:
             await main._check_one_channel("c")
-        start.assert_awaited_once_with("c", streamlink_resolution=resolution)
+        start.assert_awaited_once_with("c", streamlink_resolution=resolution, automatic=True, expected_channel=ch, expected_generation=main._maintenance_state["generation"])
         self.assertNotIn("PRIVATE_FIXTURE", json.dumps(ch))
         self.assertNotIn("_streamlink_resolution", ch)
 
@@ -257,3 +257,81 @@ class StructuredStatusTests(unittest.IsolatedAsyncioTestCase):
                 out = tiktok_capture.probe_streamlink(URL)
             self.assertEqual(out["room_status"], expected)
             self.assertEqual(out["streams"], {})
+
+
+class AuditRaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pause_during_probe_does_not_admit_auto_record(self):
+        ch = {"id": "c", "url": URL, "monitoring": True}
+        async def probe(*args, **kwargs):
+            ch["monitoring"] = False
+            return {"is_live": True, "live_check_status": "live", "viewer_count": None, "observed_at": time.time()}
+        with patch.object(main, "channels", {"c": ch}), patch.object(main, "recordings", {}), \
+                patch.object(main, "_monitor_runtime", {}), patch.dict(main.settings, {"record_on_add": False}), \
+                patch.object(main, "probe_live", side_effect=probe), \
+                patch.object(main, "_start_recording_for_channel", AsyncMock()) as start:
+            await main._check_one_channel("c")
+            start.assert_not_awaited()
+            self.assertEqual(ch["live_check_status"], "live")
+
+    async def test_auto_admission_rechecks_pause_after_lock_wait(self):
+        ch = {"id": "c", "url": URL, "monitoring": True}
+        lock = asyncio.Lock()
+        await lock.acquire()
+        with patch.object(main, "channels", {"c": ch}), patch.object(main, "recordings", {}), \
+                patch.object(main, "_monitor_runtime", {}), patch.object(main, "_recording_locks", {"c": lock}), \
+                patch.dict(main.settings, {"record_on_add": False}), patch.object(main, "_space_available", return_value=True):
+            task = asyncio.create_task(main._start_recording_for_channel("c", automatic=True, expected_channel=ch))
+            await asyncio.sleep(0)
+            ch["monitoring"] = False
+            lock.release()
+            self.assertIsNone(await task)
+            self.assertFalse(main.recordings)
+
+    async def test_backoff_blocks_automatic_admission_and_refresh(self):
+        ch = {"id": "c", "url": URL, "monitoring": True, "live_check_status": "unknown", "last_checked": time.time()}
+        with patch.object(main, "channels", {"c": ch}), patch.object(main, "recordings", {}), \
+                patch.object(main, "_monitor_runtime", {}), patch.object(main, "fetch_metadata", AsyncMock()) as fetch:
+            main._monitor_note_refusal("c", ch)
+            self.assertIsNone(await main._start_recording_for_channel("c", automatic=True, expected_channel=ch))
+            result = await main.refresh_channel("c")
+            self.assertEqual(result["live_check_status"], "unknown")
+            fetch.assert_not_awaited()
+
+    async def test_old_probe_does_not_replace_newer_observation(self):
+        ch = {"id": "c", "url": URL, "monitoring": True}
+        async def probe(*args, **kwargs):
+            ch.update(last_checked=time.time()+1, is_live=False, live_check_status="offline")
+            return {"is_live": True, "live_check_status": "live", "viewer_count": None, "observed_at": time.time()}
+        with patch.object(main, "channels", {"c": ch}), patch.object(main, "recordings", {}), \
+                patch.object(main, "_monitor_runtime", {}), patch.object(main, "probe_live", side_effect=probe), \
+                patch.object(main, "_start_recording_for_channel", AsyncMock()) as start:
+            await main._check_one_channel("c")
+            self.assertEqual(ch["live_check_status"], "offline")
+            start.assert_not_awaited()
+
+    async def test_drain_generation_change_invalidates_pending_auto_start(self):
+        ch = {"id": "c", "url": URL, "monitoring": True}
+        with patch.object(main, "channels", {"c": ch}), patch.object(main, "recordings", {}), \
+                patch.object(main, "_monitor_runtime", {}), patch.object(main, "_maintenance_state", {"enabled": False, "generation": 4}):
+            self.assertIsNone(await main._start_recording_for_channel("c", automatic=True, expected_channel=ch, expected_generation=2))
+
+    async def test_retention_failure_does_not_stop_scheduler(self):
+        ch = {"id": "c", "url": URL, "monitoring": True}
+        checked = asyncio.Event()
+        async def check(cid):
+            checked.set()
+        with patch.object(main, "channels", {"c": ch}), patch.object(main, "_monitor_runtime", {}), \
+                patch.object(main, "_run_retention_cleanup", AsyncMock(side_effect=ValueError("fixture"))), \
+                patch.object(main, "_check_one_channel", side_effect=check):
+            task = asyncio.create_task(main.monitor_loop())
+            try:
+                await asyncio.wait_for(checked.wait(), 3)
+                self.assertFalse(task.done())
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    def test_invalid_legacy_monitor_intervals_are_bounded(self):
+        for value, expected in [(None, 60), (float("inf"), 60), (-10, 10), (10**8, 3600)]:
+            with patch.dict(main.settings, {"monitor_interval": value}):
+                self.assertEqual(main._monitor_interval(), expected)

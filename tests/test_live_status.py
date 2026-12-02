@@ -59,7 +59,7 @@ class MonitorStatusTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main,'channels',{'fixture':ch}),patch.object(main,'recordings',{}),patch('main.probe_live',AsyncMock(return_value=good)),patch('main._start_recording_for_channel',AsyncMock(return_value=None)) as start:
             await main._check_one_channel('fixture')
             self.assertEqual(ch['live_check_status'],'live')
-            start.assert_awaited_once_with('fixture')
+            start.assert_awaited_once_with('fixture', automatic=True, expected_channel=ch, expected_generation=main._maintenance_state['generation'])
 
     async def test_extractor_failure_classified_unknown(self):
         proc=AsyncMock();proc.returncode=1;proc.communicate.return_value=(b'null',b'ERROR: The channel is not currently live')
