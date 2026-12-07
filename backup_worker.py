@@ -888,6 +888,7 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
     def __init__(self, *args, **kwargs):
         self.slots = threading.BoundedSemaphore(8)
         self.transfer_lock = threading.Lock()
+        self.catalog_lock = threading.Lock()
         self.playback_activity_lock = threading.Lock()
         self.playback_active = 0
         super().__init__(*args, **kwargs)
@@ -948,6 +949,15 @@ class Handler(socketserver.StreamRequestHandler):
                 result=self.server.worker.browse(req.get('path'),show_hidden=req.get('show_hidden') is True)
             elif req.get('op')=='destinations':
                 result={'remotes':self.server.worker.remotes()}
+            elif req.get('op')=='catalog':
+                # A remote or FUSE directory scan can outlast its client.
+                # The listing does not write any objects or restore staging.
+                if not self.server.catalog_lock.acquire(blocking=False):
+                    raise RuntimeError('Backup catalog scan is already running')
+                try:
+                    result=self.server.worker.execute(req)
+                finally:
+                    self.server.catalog_lock.release()
             elif req.get('op') in ('transcription_status','transcribe'):
                 result=self.server.worker.execute(req)
             elif req.get('op')=='read_range':

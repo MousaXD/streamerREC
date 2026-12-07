@@ -139,6 +139,51 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'timed out'):
             self.worker._bounded_output(('fixture',),timeout=.2,limit=64)
 
+    def test_slow_catalog_scan_does_not_block_backup_transfers(self):
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer, Handler
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_catalog(*args):
+            entered.set()
+            release.wait(5)
+            return {'entries': []}
+
+        sock = self.control / 'catalog.sock'
+        with BoundedBackupServer(str(sock), Handler) as server:
+            server.worker = self.worker
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def send(request):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(3)
+                    client.connect(str(sock))
+                    client.sendall(json.dumps(request).encode() + b'\n')
+                    with client.makefile('rb') as stream:
+                        return json.loads(stream.readline())
+
+            request = {'op': 'catalog', 'destination': '/fixture'}
+            results = []
+            with (patch.object(self.worker, 'catalog', side_effect=blocked_catalog),
+                  patch.object(self.worker, 'verify', return_value=True)):
+                listing = threading.Thread(target=lambda: results.append(send(request)), daemon=True)
+                listing.start()
+                try:
+                    self.assertTrue(entered.wait(2))
+                    self.assertFalse(send({'op': 'ping'})['busy'])
+                    self.assertTrue(send({'op': 'verify', 'ref': {}})['verified'])
+                    self.assertIn('already running', send(request)['error'])
+                finally:
+                    release.set()
+                    listing.join(4)
+                    server.shutdown()
+                    thread.join(4)
+            self.assertEqual(results, [{'ok': True, 'entries': []}])
+
     def test_strict_stat_response_and_receipt_validation_before_remote_io(self):
         ref={'destination':'fixture:folder','media':'StreamRec/TikTok/user/r1/'+'a'*32+'/media.mp4',
              'metadata':'StreamRec/TikTok/user/r1/'+'a'*32+'/recording-'+'b'*32+'.json',
