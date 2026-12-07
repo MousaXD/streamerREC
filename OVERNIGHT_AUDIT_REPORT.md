@@ -70,6 +70,14 @@ Commit identifier: `Skip historical receipt work between scheduled backup sweeps
 
 The 30-second discovery tick previously re-stat'ed media and regenerated metadata digests even for already-receipted and failed records that could not qualify for a fresh upload. `main.py` now skips them before eligibility and receipt status work until the periodic sweep. New completed and interrupted captures still qualify immediately; periodic retry and cleanup gates are unchanged. The regression in `tests/test_reliability_upgrade.py` counts receipt status calls and checks both the fresh and periodic job contents. All 15 reliability tests passed in isolated runtime dependencies. For a 1,000-entry historical library with no new candidates, this eliminates 1,000 unnecessary receipt status evaluations per discovery tick (operation count, not measured wall-clock throughput); the inexpensive dictionary scan remains.
 
+## Phase J — verify candidate build storage headroom
+
+Commit identifier: `Check candidate storage on the local Docker daemon`.
+
+`scripts/build_candidate.py` previously checked free space only at the checkout, although temporary build context and Docker data can live on different filesystems. New builds require 20 GiB free at each location, validate a local Linux Docker Unix socket and accessible daemon data root, and fail with a sanitized diagnostic if headroom cannot be established. File verification containers use `--pull=never`; existing candidate revalidation does not require new-layer headroom. This is advisory point-in-time headroom, not a reservation or proof against a deliberately forwarded socket/custom remote builder.
+
+Validation: 11 candidate-build and 7 deployment-preflight mock tests passed, including inaccessible filesystem and endpoint cases. No live preflight or image build was executed. The running recorder image has a revision label that is not present in the local Git history, so it cannot currently be used as a source-verified deployment base. Do not bypass that provenance gate.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.

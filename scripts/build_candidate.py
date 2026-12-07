@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -23,9 +25,9 @@ _FILE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
 _TAG = re.compile(r'streamerrec-streamrec:[A-Za-z0-9][A-Za-z0-9_.-]{0,100}')
 
 
-def run(*args, check=True, capture=True):
+def run(*args, check=True, capture=True, timeout=None):
     return subprocess.run(args, cwd=ROOT, check=check, stdout=subprocess.PIPE if capture else None,
-                          stderr=subprocess.PIPE if capture else None)
+                          stderr=subprocess.PIPE if capture else None, timeout=timeout)
 
 
 def git(*args):
@@ -78,10 +80,54 @@ def inspect(tag):
     return json.loads(result.stdout)[0]
 
 
+def require_local_daemon():
+    """A remote daemon's data-root path cannot be checked with local statvfs."""
+    try:
+        # Docker's explicit context takes precedence over DOCKER_HOST.
+        context = os.environ.get('DOCKER_CONTEXT')
+        endpoint = os.environ.get('DOCKER_HOST') if not context else None
+        if not endpoint:
+            args = ('docker','context','inspect','--format','{{(index .Endpoints "docker").Host}}')
+            endpoint = run(*args, *([context] if context else []), timeout=10).stdout.decode().strip()
+        if not endpoint.startswith('unix:///') or not stat.S_ISSOCK(Path(endpoint[7:]).stat().st_mode):
+            raise ValueError('Candidate preparation requires a local Docker Unix socket')
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ValueError('Local Docker daemon endpoint could not be verified') from None
+
+
+def require_build_space():
+    """Check each filesystem used by a new source layer before creating it."""
+    try:
+        temp_root = Path(tempfile.gettempdir())
+    except OSError:
+        raise ValueError('Temporary build directory could not be verified') from None
+    try:
+        info = json.loads(run('docker','info','--format',
+                              '{"os":{{json .OSType}},"system":{{json .OperatingSystem}},"root":{{json .DockerRootDir}}}',
+                              timeout=10).stdout)
+        if (not isinstance(info,dict) or info.get('os')!='linux'
+                or not isinstance(info.get('system'),str) or not info['system']
+                or 'docker desktop' in info['system'].lower()
+                or not isinstance(info.get('root'),str) or not Path(info['root']).is_absolute()):
+            raise ValueError('Invalid Docker data root')
+        docker_root = Path(info['root'])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise ValueError('Local Docker data root could not be verified') from None
+    for label, path in (('Repository', ROOT), ('Temporary build directory', temp_root), ('Docker data root', docker_root)):
+        try:
+            if not path.is_dir():
+                raise OSError('Not an accessible directory')
+            free = shutil.disk_usage(path).free
+        except OSError:
+            raise ValueError(f'{label} disk headroom could not be verified') from None
+        if free < MIN_FREE_BYTES:
+            raise ValueError(f'{label} has less than 20 GiB free for candidate build')
+
+
 def verify_files(tag, rev, files):
     expected = {name:hashlib.sha256(source(rev,name)).hexdigest() for name in files}
     code = 'import hashlib,json,pathlib,sys; print(json.dumps({n:hashlib.sha256((pathlib.Path("/app")/n).read_bytes()).hexdigest() for n in sys.argv[1:]}))'
-    actual = json.loads(run('docker','run','--rm','--network','none','--read-only','--cap-drop','ALL',
+    actual = json.loads(run('docker','run','--rm','--pull=never','--network','none','--read-only','--cap-drop','ALL',
                             '--security-opt','no-new-privileges','--entrypoint','python',tag,'-c',code,*files).stdout)
     if actual != expected:
         raise ValueError('Image runtime files do not match committed source')
@@ -109,6 +155,7 @@ def build(base_tag, base_rev, rev):
     if git('rev-parse','HEAD').decode().strip() != rev:
         raise ValueError('Candidate must be the current committed HEAD')
     base_files, files = check_build_contract(base_rev, rev)
+    require_local_daemon()
     base = inspect(base_tag)
     if base is None:
         raise ValueError('Local base image missing; no pull attempted')
@@ -119,8 +166,7 @@ def build(base_tag, base_rev, rev):
         if (existing.get('Config',{}).get('Labels') or {}).get('org.opencontainers.image.revision') != rev:
             raise ValueError('Existing candidate tag has a different revision; not overwritten')
     else:
-        if shutil.disk_usage(ROOT).free < MIN_FREE_BYTES:
-            raise OSError('Insufficient local disk headroom for candidate build')
+        require_build_space()
         # Only committed, explicitly allowlisted source enters the context.
         with tempfile.TemporaryDirectory(prefix='streamrec-candidate-') as td:
             context = Path(td)
