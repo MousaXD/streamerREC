@@ -476,6 +476,96 @@ class FastMountedPlaybackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'configured remote'):
                 self.worker.remote_read(self.ref,0,1)
 
+    def test_retry_rehashes_same_size_edit_with_restored_mtime(self):
+        import hashlib
+        source=self.source/'sample.mp4';source.write_bytes(self.payload)
+        prior={**self.ref,'signature':backup_worker.signature(source)}
+        stamp=source.stat().st_mtime_ns
+        edited=b'!'*len(self.payload)
+        source.write_bytes(edited)
+        os.utime(source,ns=(source.stat().st_atime_ns,stamp))
+        self.assertEqual(backup_worker.signature(source),prior['signature'])
+        new_digest=hashlib.md5(edited,usedforsecurity=False).hexdigest()
+        request={'op':'sync_fast','source':source.name,'destination':str(self.dest),
+                 'destination_identity':self.ref['destination_identity'],'metadata':{'id':'r1','platform':'TikTok','account_username':'fixture'},'prior':prior}
+        def copy(*args,**kwargs):
+            target=Path(args[-1]);target.parent.mkdir(parents=True,exist_ok=True)
+            self.assertFalse(target.exists())
+            target.write_bytes(Path(args[-2]).read_bytes())
+        def stat_matches(destination,relative,md5,size):
+            self.assertTrue(relative.endswith('.json'),'unexpected remote media hash')
+            target=Path(destination)/relative
+            return target.exists() and target.stat().st_size==size and backup_worker.digest(target)==md5
+        with (patch.object(self.worker,'run',side_effect=copy),
+              patch.object(self.worker,'stat_matches',side_effect=stat_matches)):
+            result=self.worker.execute(request)['ref']
+        self.assertEqual(result['md5'],new_digest)
+        self.assertNotEqual(result['media'],prior['media'])
+        self.assertEqual((self.dest/result['media']).read_bytes(),edited)
+        self.assertEqual(self.media.read_bytes(),self.payload)
+
+    def test_sync_rejects_source_edit_during_media_copy_even_if_mtime_restored(self):
+        source=self.source/'sample.mp4';source.write_bytes(self.payload)
+        before=backup_worker.signature(source)
+        request={'op':'sync_fast','source':source.name,'destination':str(self.dest),
+                 'destination_identity':self.ref['destination_identity'],'metadata':{'id':'new','platform':'TikTok','account_username':'fixture'}}
+        def copy(*args,**kwargs):
+            target=Path(args[-1]);target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_bytes(source.read_bytes())
+            source.write_bytes(b'!'*len(self.payload))
+            os.utime(source,ns=(source.stat().st_atime_ns,before[1]))
+        with (patch.object(self.worker,'run',side_effect=copy),
+              patch.object(self.worker,'copy_verified',side_effect=AssertionError('must not publish metadata'))):
+            with self.assertRaisesRegex(RuntimeError,'Recording changed'):
+                self.worker.execute(request)
+        self.assertEqual(backup_worker.signature(source),before)
+
+    def test_remote_inflight_verification_cannot_restore_failed_cache(self):
+        ref={**self.ref,'destination':'fixture:folder','destination_identity':None}
+        calls=0
+        def verify(*args):
+            nonlocal calls
+            calls+=1
+            if calls==1:
+                with self.assertRaisesRegex(RuntimeError,'failed verification'):
+                    self.worker.read_range(ref,0,1)
+                return True
+            return False
+        with (patch.object(self.worker,'checked_destination',return_value=ref['destination']),
+              patch.object(self.worker,'_verify_target',side_effect=verify),
+              patch.object(self.worker,'_bounded_output',return_value=self.payload[:1])):
+            self.worker.read_range(ref,0,1)
+        self.assertEqual(calls,2)
+        self.assertFalse(self.worker.remote_cache)
+
+    def test_remote_cache_only_publishes_after_successful_range(self):
+        ref={**self.ref,'destination':'fixture:folder','destination_identity':None}
+        def read(*args,**kwargs):
+            self.assertFalse(self.worker.remote_cache)
+            return self.payload[:1]
+        with (patch.object(self.worker,'checked_destination',return_value=ref['destination']),
+              patch.object(self.worker,'_verify_target',return_value=True),
+              patch.object(self.worker,'_bounded_output',side_effect=read)):
+            self.worker.read_range(ref,0,1)
+        self.assertTrue(self.worker.remote_cache)
+
+    def test_full_inflight_checksum_does_not_restore_invalidated_cache(self):
+        original=backup_worker.bounded_digest
+        calls=0
+        def digest_with_failed_read(stream,size,deadline):
+            nonlocal calls
+            calls+=1
+            if calls==1:
+                with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                    self.worker.read_range(self.ref,0,1)
+            elif calls==2:
+                return '0'*32
+            return original(stream,size,deadline)
+        with patch('backup_worker.bounded_digest',side_effect=digest_with_failed_read):
+            self.worker.read_range(self.ref,0,1)
+        self.assertEqual(calls,3)
+        self.assertFalse(self.worker.playback_cache)
+
     def test_restore_rejects_replacement_after_checksum(self):
         stage=self.control/'staging';token='c'*32
         def copy(*args,**kwargs):Path(args[-1]).write_bytes(self.payload)

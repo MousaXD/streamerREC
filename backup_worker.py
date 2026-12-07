@@ -66,12 +66,13 @@ def _source_fingerprint():
 WORKER_SOURCE_FINGERPRINT = _source_fingerprint()
 
 
-def digest(path):
-    h = hashlib.md5(usedforsecurity=False)
-    with path.open('rb') as f:
-        for block in iter(lambda: f.read(1024 * 1024), b''):
-            h.update(block)
-    return h.hexdigest()
+def digest(path, *, expected=None):
+    # Local hashing also needs a stable inode and a bounded read. The legacy
+    # size/mtime/inode receipt signature alone is not a content identity.
+    with pinned_file(path) as (stream,info):
+        if expected is not None and file_identity(info)!=expected:
+            raise RuntimeError('Recording changed before hashing')
+        return bounded_digest(stream,info.st_size,time.monotonic()+7200)
 
 
 def signature(path):
@@ -126,10 +127,12 @@ class BackupWorker:
     def __init__(self, root, control, executable='rclone'):
         self.root = Path(root).resolve(); self.control = Path(control).resolve(); self.executable = executable
         self.playback_cache = {}
+        self.playback_generation = 0
         self.fast_metadata_cache = {}
         self.fast_metadata_generation = 0
         self.playback_lock = threading.Lock()
         self.remote_cache = {}
+        self.remote_generation = 0
         self.playback_slots = threading.BoundedSemaphore(2)
         self.progress_lock = threading.Lock()
         self.transfer_progress = None
@@ -362,6 +365,17 @@ class BackupWorker:
             raise ValueError('Invalid recording path')
         if not path.is_file() or path.stat().st_size<=0: raise ValueError('Local media missing')
         return path
+
+    def source_snapshot(self, relative):
+        path=self.source(relative)
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size<=0:
+            raise RuntimeError('Recording changed')
+        return path, [info.st_size,info.st_mtime_ns,info.st_ino], file_identity(info)
+
+    def check_source(self, relative, path, expected):
+        if self.source(relative)!=path or file_identity(path.lstat())!=expected:
+            raise RuntimeError('Recording changed during backup')
 
     def stat_matches(self, destination, relative, md5, size):
         target=self.target_file(destination,relative)
@@ -598,13 +612,15 @@ class BackupWorker:
         key=(media,meta,ref['md5'],ref['metadata_md5'],ref['bytes'],ref['metadata_bytes'])
         try:
             with self.playback_lock:
-                checked=self.remote_cache.get(key,0)
-            if time.monotonic()-checked>60 or not checked:
+                generation=self.remote_generation
+                checked=self.remote_cache.get(key)
+                if checked is not None and time.monotonic()-checked>=60:
+                    self.remote_cache.pop(key,None)
+                    checked=None
+            if checked is None:
                 if not self._verify_target(ref,target):
                     raise RuntimeError('Remote backup failed verification')
-                with self.playback_lock:
-                    if len(self.remote_cache)>=32:self.remote_cache.clear()
-                    self.remote_cache[key]=time.monotonic()
+                checked=time.monotonic()
             count=min(count,ref['bytes']-offset)
             data=self._bounded_output(('cat','--offset',str(offset),'--count',str(count),'--',media),timeout=60,limit=count)
             if len(data)!=count:
@@ -614,9 +630,15 @@ class BackupWorker:
             # still has no independent per-block integrity proof.
             if offset==0 and count==ref['bytes'] and hashlib.md5(data,usedforsecurity=False).hexdigest()!=ref['md5']:
                 raise RuntimeError('Remote playback checksum mismatch')
+            with self.playback_lock:
+                if generation==self.remote_generation and time.monotonic()-checked<60:
+                    if key not in self.remote_cache and len(self.remote_cache)>=32:self.remote_cache.clear()
+                    self.remote_cache[key]=max(checked,self.remote_cache.get(key,checked))
             return {'data':base64.b64encode(data).decode('ascii')}
         except BaseException:
-            with self.playback_lock:self.remote_cache.pop(key,None)
+            with self.playback_lock:
+                self.remote_cache.pop(key,None)
+                self.remote_generation+=1
             raise
 
     def read_range(self, ref, offset, count, *, fast=False):
@@ -740,22 +762,28 @@ class BackupWorker:
             with pinned_file(media,ref['bytes']) as (f,media_info), pinned_file(meta,ref['metadata_bytes']) as (m,meta_info):
                 before=(file_identity(media_info),file_identity(meta_info))
                 check_paths(before)
-                with self.playback_lock: cached=self.playback_cache.get(key)
-                if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
+                with self.playback_lock:
+                    cached=self.playback_cache.get(key)
+                    generation=self.playback_generation
+                verified_at=None
+                if not cached or cached[0]!=before or time.monotonic()-cached[1]>=300:
                     if bounded_digest(f,ref['bytes'],deadline)!=ref['md5'] or bounded_digest(m,ref['metadata_bytes'],deadline)!=ref['metadata_md5']:
                         raise RuntimeError('Backup checksum mismatch')
+                    verified_at=time.monotonic()
                 check_paths(before)
                 f.seek(offset);data=f.read(min(count,ref['bytes']-offset))
             check_paths(before)
             if len(data)!=min(count,ref['bytes']-offset):
                 raise RuntimeError('Backup changed during playback')
             with self.playback_lock:
-                if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
+                if generation==self.playback_generation and verified_at is not None and time.monotonic()-verified_at<300:
                     if len(self.playback_cache)>=64:self.playback_cache.clear()
-                    self.playback_cache[key]=(before,time.monotonic())
+                    self.playback_cache[key]=(before,verified_at)
             return {'data':base64.b64encode(data).decode('ascii')}
         except BaseException:
-            with self.playback_lock:self.playback_cache.pop(key,None)
+            with self.playback_lock:
+                self.playback_cache.pop(key,None)
+                self.playback_generation+=1
             raise
 
     def stage_directory(self, *, create=False):
@@ -1016,9 +1044,11 @@ class BackupWorker:
                 evidence={'verification_method':'checksum','verified_at':time.time(),'remote_mtime_ns':None}
             return {'ref':{**ref,'metadata':relative,'metadata_md5':md5,'metadata_bytes':len(payload),**evidence}}
         if op=='check_local':
-            source=self.source(req['source']);before=signature(source);ref=req['ref'];md5=digest(source)
+            ref=req['ref'];self.validate_receipt(ref)
+            source,before,source_identity=self.source_snapshot(req['source']);md5=digest(source,expected=source_identity)
             payload=self.metadata_payload({**ref,'md5':md5,'bytes':before[0]},req['metadata'])
-            return {'verified':signature(source)==before and before[0]==ref['bytes'] and md5==ref['md5'] and hashlib.md5(payload,usedforsecurity=False).hexdigest()==ref['metadata_md5']}
+            self.check_source(req['source'],source,source_identity)
+            return {'verified':before[0]==ref['bytes'] and md5==ref['md5'] and len(payload)==ref['metadata_bytes'] and hashlib.md5(payload,usedforsecurity=False).hexdigest()==ref['metadata_md5']}
         if op=='restore':
             return self.restore(req['ref'],req['token'])
         if op=='discard_stage':
@@ -1034,11 +1064,13 @@ class BackupWorker:
                 path.unlink()
             return {}
         if op in ('sync','sync_reuse','sync_fast'):
-            source=self.source(req['source']); before=signature(source); prior=req.get('prior') or {}
-            # Only reuse the previous checksum if the file identity is unchanged.
-            # Explicit eviction and full check always hash the local bytes afresh.
-            md5=prior.get('md5') if prior.get('signature')==before and DIGEST.fullmatch(str(prior.get('md5',''))) else digest(source)
-            if signature(source)!=before: raise RuntimeError('Recording changed during hashing')
+            source,before,source_identity=self.source_snapshot(req['source']); prior=req.get('prior') or {}
+            if not isinstance(prior,dict): raise ValueError('Invalid prior backup receipt')
+            # A prior receipt is not a trustworthy local checksum cache. An
+            # in-place edit can preserve size, mtime and inode. Hash locally
+            # even in quick mode; no mounted video checksum is requested.
+            md5=digest(source,expected=source_identity)
+            self.check_source(req['source'],source,source_identity)
             target,identity=self.checked_destination_snapshot(req['destination'],req.get('destination_identity')); meta=req['metadata']; rid=meta['id']
             if not isinstance(rid,str) or not SAFE_ID.fullmatch(rid): raise ValueError('Invalid recording ID')
             base='StreamRec/'+component(meta.get('platform'))+'/'+component(meta.get('account_username') or meta.get('account_display_name'))+'/'+rid+'/'+md5
@@ -1071,6 +1103,7 @@ class BackupWorker:
             # Immutable, content-addressed media and independently versioned metadata.
             payload=self.metadata_payload({'media':media,'md5':md5,'bytes':before[0]},meta)
             meta_md5=hashlib.md5(payload,usedforsecurity=False).hexdigest(); metadata=base+'/recording-'+meta_md5+'.json'
+            self.check_source(req['source'],source,source_identity)
             if fast:
                 # If this is the same logical object as a prior receipt, a
                 # retry must not silently adopt a changed timestamp. This also
@@ -1082,10 +1115,10 @@ class BackupWorker:
                 stamp=self.copy_mounted_quick(source,target,media,before[0],expected_stamp)
             elif not reused:
                 self.copy_verified(source,target,media,md5,before[0])
-            if signature(source)!=before: raise RuntimeError('Recording changed during upload')
+            self.check_source(req['source'],source,source_identity)
             with tempfile.NamedTemporaryFile() as f:
                 f.write(payload);f.flush();self.copy_verified(Path(f.name),target,metadata,meta_md5,len(payload))
-            if signature(source)!=before: raise RuntimeError('Recording changed during backup')
+            self.check_source(req['source'],source,source_identity)
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             if fast:
                 self.mounted_media_stat(target,media,before[0],stamp)
@@ -1093,6 +1126,7 @@ class BackupWorker:
                 evidence={'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}
             else:
                 evidence={'verification_method':'checksum','verified_at':time.time()}
+            self.check_source(req['source'],source,source_identity)
             return {'ref':{'destination':target,'destination_identity':identity,'media':media,'metadata':metadata,'md5':md5,'bytes':before[0],'metadata_md5':meta_md5,'metadata_bytes':len(payload),'signature':before,**evidence},'signature':before}
         raise ValueError('Unsupported backup operation')
 
