@@ -134,6 +134,33 @@ class SnapshotWriteEfficiencyTests(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue()),snapshot)
             self.assertEqual(state_store.load(path),snapshot)
 
+    def test_cached_recording_payloads_follow_exact_committed_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'state.json'
+            data={'channels':{},'settings':{},'recordings':{'r':{'events':['日 😀']*100,'position':1}}}
+            saved=state_store.save(path,data)
+            with patch.object(state_store,'_export_cache',state_store.OrderedDict()),patch.object(state_store,'_export_cache_bytes',0):
+                first=io.StringIO();state_store.write_snapshot_json(path,first,saved=saved)
+                self.assertEqual(len(state_store._export_cache),1)
+                with patch.object(state_store.re,'sub',side_effect=AssertionError('unexpected second escape')):
+                    second=io.StringIO();state_store.write_snapshot_json(path,second,saved=saved)
+                self.assertEqual(first.getvalue(),second.getvalue())
+                data['recordings']['r']['events'][0]='مرحبا'
+                data['recordings']['r']['position']=True
+                saved=state_store.save(path,data)
+                out=io.StringIO();state_store.write_snapshot_json(path,out,saved=saved)
+                self.assertEqual(json.loads(out.getvalue()),data)
+                self.assertIs(json.loads(out.getvalue())['recordings']['r']['position'],True)
+                with patch.object(state_store,'_EXPORT_CACHE_LIMIT',1000),patch.object(state_store,'_EXPORT_CACHE_ENTRIES',2):
+                    for i in range(10):
+                        value='"日本語'+str(i)+'"'
+                        self.assertEqual(state_store._escape_recording_payload(value,lambda m:json.dumps(m.group())[1:-1]),json.dumps(json.loads(value)))
+                    self.assertLessEqual(state_store._export_cache_bytes,1000)
+                    self.assertLessEqual(len(state_store._export_cache),2)
+                before=state_store._export_cache_bytes
+                state_store._escape_recording_payload('日'*40000,lambda m:json.dumps(m.group())[1:-1])
+                self.assertEqual(state_store._export_cache_bytes,before)
+
     def test_large_snapshot_does_not_duplicate_all_serialized_payloads(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.json'

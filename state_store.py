@@ -5,11 +5,47 @@ import sqlite3
 import time
 import re
 import math
+import sys
+import threading
+from collections import OrderedDict
 from functools import lru_cache
 from contextlib import contextmanager
 from pathlib import Path
 
 MAX_SIGNER_EVENTS = 250_000
+
+# Cache only exact, immutable SQLite recording payloads, never a mutable
+# recording object or a dirty-state inference. The compatibility export is
+# still streamed, revision-fenced and durably published on every durable save.
+_EXPORT_CACHE_LIMIT = 16 * 1024 * 1024
+_EXPORT_CACHE_ENTRIES = 512
+_EXPORT_CACHE_ROW_LIMIT = 32 * 1024
+_export_cache = OrderedDict()
+_export_cache_bytes = 0
+_export_cache_lock = threading.Lock()
+
+
+def _escape_recording_payload(payload, escape_match):
+    global _export_cache_bytes
+    if len(payload) > _EXPORT_CACHE_ROW_LIMIT:
+        return re.sub(r'[^\x00-\x7e]+', escape_match, payload)
+    with _export_cache_lock:
+        cached = _export_cache.get(payload)
+        if cached is not None:
+            _export_cache.move_to_end(payload)
+            return cached[0]
+    escaped = re.sub(r'[^\x00-\x7e]+', escape_match, payload)
+    # Include key/value allocation sizes and a conservative per-entry charge.
+    charge = sys.getsizeof(payload) + sys.getsizeof(escaped) + 256
+    with _export_cache_lock:
+        if payload not in _export_cache and charge <= _EXPORT_CACHE_LIMIT:
+            while _export_cache and (_export_cache_bytes + charge > _EXPORT_CACHE_LIMIT
+                                     or len(_export_cache) >= _EXPORT_CACHE_ENTRIES):
+                _, (_, size) = _export_cache.popitem(last=False)
+                _export_cache_bytes -= size
+            _export_cache[payload] = (escaped, charge)
+            _export_cache_bytes += charge
+    return escaped
 
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
@@ -186,7 +222,8 @@ def write_snapshot_json(state_file, out, *, saved):
                 # our encoded payloads. Preserve legacy ASCII escaping without
                 # reparsing or reserializing ASCII-only history.
                 if not payload.isascii() or '\x7f' in payload:
-                    payload = re.sub(r'[^\x00-\x7e]+', escape_match, payload)
+                    payload = (_escape_recording_payload(payload, escape_match) if kind == 'recordings'
+                               else re.sub(r'[^\x00-\x7e]+', escape_match, payload))
                 out.write('\n'+json.dumps(key)+':')
                 out.write(payload)
             out.write('\n}')
