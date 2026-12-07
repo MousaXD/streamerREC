@@ -784,21 +784,177 @@ class FastMountedPlaybackTests(unittest.TestCase):
         self.assertTrue(self.worker.remote_cache)
 
     def test_full_inflight_checksum_does_not_restore_invalidated_cache(self):
+        import hashlib
+        import threading
+        # Warm a second metadata version. Its range can overlap a cold
+        # verification once its own pinned preflight has completed.
+        metadata=self.worker.metadata_payload(self.ref,{'id':'r1','revision':2})
+        md5=hashlib.md5(metadata,usedforsecurity=False).hexdigest()
+        meta=self.meta.with_name('recording-'+md5+'.json');meta.write_bytes(metadata)
+        warm={**self.ref,'metadata':str(meta.relative_to(self.dest)),
+              'metadata_md5':md5,'metadata_bytes':len(metadata)}
+        self.worker.read_range(warm,0,1)
         original=backup_worker.bounded_digest
-        calls=0
+        real_read=os.pread
+        reading=threading.Event();fail=threading.Event();failed=threading.Event()
+        errors=[];results=[];calls=[]
+        def read(fd,count,offset):
+            if offset==1:
+                reading.set()
+                if not fail.wait(3):raise RuntimeError('fixture deadline')
+                return b''
+            return real_read(fd,count,offset)
+        def warm_read():
+            try:self.worker.read_range(warm,1,1)
+            except Exception as exc:errors.append(str(exc))
+            finally:failed.set()
         def digest_with_failed_read(stream,size,deadline):
-            nonlocal calls
-            calls+=1
-            if calls==1:
-                with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
-                    self.worker.read_range(self.ref,0,1)
-            elif calls==2:
-                return '0'*32
+            calls.append(size)
+            if len(calls)==1:
+                fail.set()
+                if not failed.wait(3):raise RuntimeError('fixture deadline')
             return original(stream,size,deadline)
-        with patch('backup_worker.bounded_digest',side_effect=digest_with_failed_read):
-            self.worker.read_range(self.ref,0,1)
-        self.assertEqual(calls,3)
+        with (patch('backup_worker.bounded_digest',side_effect=digest_with_failed_read),
+              patch('backup_worker.os.pread',side_effect=read)):
+            thread=threading.Thread(target=warm_read,daemon=True);thread.start()
+            try:
+                self.assertTrue(reading.wait(2))
+                results.append(self.worker.read_range(self.ref,0,1))
+            finally:fail.set();thread.join(4)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors,['Backup changed during playback'])
+        self.assertEqual(calls,[self.ref['bytes'],self.ref['metadata_bytes']])
+        self.assertEqual(len(results),1)
         self.assertFalse(self.worker.playback_cache)
+
+    def test_cold_checksum_lane_rejects_duplicate_and_preserves_quick_and_status(self):
+        import base64
+        import socket
+        import threading
+        import time
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'cold-checksum.sock'
+        original=backup_worker.bounded_digest
+        entered=threading.Event();release=threading.Event();counts={'media':0,'metadata':0}
+        results=[];errors=[]
+        def hashed(stream,size,deadline):
+            kind='media' if os.fstat(stream.fileno()).st_ino==self.media.stat().st_ino else 'metadata'
+            counts[kind]+=1
+            if kind=='media':
+                entered.set()
+                if not release.wait(5):raise RuntimeError('fixture deadline')
+            return original(stream,size,deadline)
+        def send(op,**payload):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps({'op':op,**payload}).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        def full():
+            try:results.append(send('read_range',ref=self.ref,offset=0,count=1))
+            except Exception as exc:errors.append(str(exc))
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch('backup_worker.bounded_digest',side_effect=hashed)):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            client=threading.Thread(target=full,daemon=True);client.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(self.worker.playback_cache)
+                start=time.monotonic()
+                second=send('read_range',ref=self.ref,offset=1,count=1)
+                self.assertLess(time.monotonic()-start,1)
+                self.assertFalse(second['ok']);self.assertIn('playback busy',second['error'])
+                quick=send('read_range_fast',ref=self.ref,offset=1,count=1)
+                self.assertTrue(quick['ok']);self.assertEqual(base64.b64decode(quick['data']),self.payload[1:2])
+                self.assertTrue(send('ping')['ok'])
+                self.assertTrue(send('worker_status')['busy']['playback'])
+                self.assertEqual(counts,{'media':1,'metadata':1})
+                release.set();client.join(3)
+                self.assertFalse(client.is_alive());self.assertFalse(errors)
+                self.assertEqual(base64.b64decode(results[0]['data']),self.payload[:1])
+                # Retried full range uses the completed proof. Fast metadata
+                # evidence remains separate and did not substitute for it.
+                retry=send('read_range',ref=self.ref,offset=1,count=1)
+                self.assertTrue(retry['ok']);self.assertEqual(base64.b64decode(retry['data']),self.payload[1:2])
+                self.assertEqual(counts,{'media':1,'metadata':2})
+                self.assertEqual(len(self.worker.playback_cache),1)
+                self.assertEqual(len(self.worker.fast_metadata_cache),1)
+            finally:release.set();client.join(3);server.shutdown();thread.join(3)
+
+    def test_checksum_lane_blocks_second_preflight_before_mount_io(self):
+        import threading
+        original=self.worker.checked_destination_snapshot
+        entered=threading.Event();release=threading.Event();errors=[];results=[]
+        def snapshot(*args,**kwargs):
+            entered.set()
+            if not release.wait(3):raise RuntimeError('fixture deadline')
+            return original(*args,**kwargs)
+        def read():
+            try:results.append(self.worker.read_range(self.ref,0,1))
+            except Exception as exc:errors.append(str(exc))
+        with patch.object(self.worker,'checked_destination_snapshot',side_effect=snapshot) as checked:
+            thread=threading.Thread(target=read,daemon=True);thread.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                with self.assertRaisesRegex(RuntimeError,'playback busy'):
+                    self.worker.read_range(self.ref,1,1)
+                self.assertEqual(checked.call_count,1)
+                self.assertEqual(self.read(),self.payload[11:211])
+            finally:release.set();thread.join(4)
+        self.assertFalse(thread.is_alive());self.assertFalse(errors);self.assertEqual(len(results),1)
+
+    def test_warm_checksum_ranges_can_overlap_without_rehash(self):
+        import threading
+        self.worker.read_range(self.ref,0,1)
+        real_read=os.pread
+        both=threading.Barrier(2);results=[];errors=[]
+        def read(fd,count,offset):
+            both.wait(timeout=3)
+            return real_read(fd,count,offset)
+        def request(offset):
+            try:results.append(self.worker.read_range(self.ref,offset,1))
+            except Exception as exc:errors.append(str(exc))
+        # Coordinate entry into the first range, rather than racing the
+        # intentionally single-flight preflight portion of the request.
+        entered=threading.Event()
+        def coordinated(fd,count,offset):
+            entered.set();return read(fd,count,offset)
+        with (patch('backup_worker.os.pread',side_effect=coordinated),
+              patch('backup_worker.bounded_digest',side_effect=AssertionError('warm range rehashed'))):
+            threads=[threading.Thread(target=request,args=(i,),daemon=True) for i in (0,1)]
+            threads[0].start()
+            try:
+                self.assertTrue(entered.wait(2));threads[1].start()
+            finally:
+                for thread in threads:
+                    if thread.ident is not None:thread.join(4)
+        self.assertFalse(errors);self.assertEqual(len(results),2)
+
+    def test_failed_checksum_releases_lane_and_retry_rehashes(self):
+        original=backup_worker.bounded_digest
+        with patch('backup_worker.bounded_digest',return_value='0'*32):
+            with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                self.worker.read_range(self.ref,0,1)
+        self.assertFalse(self.worker.mounted_checksum_lane.locked())
+        self.assertFalse(self.worker.playback_cache)
+        with patch('backup_worker.bounded_digest',wraps=original) as hashed:
+            self.worker.read_range(self.ref,0,1)
+            self.worker.read_range(self.ref,1,1)
+            self.assertEqual(hashed.call_count,2)
+        self.assertFalse(self.worker.mounted_checksum_lane.locked())
+
+    def test_full_checksum_cache_retains_fixed_ttl(self):
+        original=backup_worker.bounded_digest
+        with (patch('backup_worker.time.monotonic',return_value=100) as clock,
+              patch('backup_worker.bounded_digest',wraps=original) as hashed):
+            self.worker.read_range(self.ref,0,1)
+            self.assertEqual(hashed.call_count,2)
+            clock.return_value=399
+            self.worker.read_range(self.ref,1,1)
+            self.assertEqual(hashed.call_count,2)
+            clock.return_value=400
+            self.worker.read_range(self.ref,0,1)
+            self.assertEqual(hashed.call_count,4)
+        self.assertFalse(self.worker.mounted_checksum_lane.locked())
 
     def test_restore_rejects_replacement_after_checksum(self):
         stage=self.control/'staging';token='c'*32

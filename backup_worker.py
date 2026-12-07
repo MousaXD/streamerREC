@@ -141,6 +141,9 @@ class BackupWorker:
         self.remote_cache = {}
         self.remote_generation = 0
         self.playback_slots = threading.BoundedSemaphore(2)
+        # A cold mounted checksum read (including its preflight stat/open)
+        # can block in FUSE. Never let two such reads consume both slots.
+        self.mounted_checksum_lane = threading.Lock()
         self.progress_lock = threading.Lock()
         self.transfer_progress = None
         self.transcription_lock = threading.Lock()
@@ -803,6 +806,23 @@ class BackupWorker:
         self.validate_receipt(ref,playback=True)
         if offset>=ref['bytes']:
             raise ValueError('Invalid media receipt')
+        # Admission precedes any mounted filesystem call. A rejected caller
+        # must retry rather than wait in another scarce playback slot, or
+        # invalidate the proof being established by the admitted request.
+        if not self.mounted_checksum_lane.acquire(blocking=False):
+            raise RuntimeError('Backup playback busy; retry')
+        held=True
+        def release_lane():
+            nonlocal held
+            if held:
+                held=False
+                self.mounted_checksum_lane.release()
+        try:
+            return self._local_read(ref,offset,count,release_lane)
+        finally:
+            release_lane()
+
+    def _local_read(self, ref, offset, count, release_lane):
         target,identity = self.checked_destination_snapshot(ref['destination'], ref.get('destination_identity'))
         if not target.startswith('/'):
             raise ValueError('Direct playback requires a mounted folder')
@@ -829,7 +849,12 @@ class BackupWorker:
                         raise RuntimeError('Backup checksum mismatch')
                     verified_at=time.monotonic()
                 check_paths(before)
-                f.seek(offset);data=f.read(min(count,ref['bytes']-offset))
+                if verified_at is None:
+                    # Warm requests have independently pinned and checked
+                    # both files. Let another preflight proceed; a cold
+                    # request retains the lane until its proof is published.
+                    release_lane()
+                data=os.pread(f.fileno(),min(count,ref['bytes']-offset),offset)
             check_paths(before)
             if len(data)!=min(count,ref['bytes']-offset):
                 raise RuntimeError('Backup changed during playback')
