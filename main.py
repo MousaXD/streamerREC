@@ -4020,7 +4020,8 @@ def _library_media_path(rec: dict) -> Optional[Path]:
         return None
     try:
         path = _media_path(fp) if HARDENED else Path(fp)
-        return path if path.is_file() and path.stat().st_size > 0 else None
+        info = path.stat()
+        return path if stat.S_ISREG(info.st_mode) and info.st_size > 0 else None
     except (ValueError, OSError, TypeError):
         return None
 
@@ -4096,9 +4097,10 @@ def _public_recording(rec: dict) -> dict:
     r["chat_replay_count"] = len(r.pop("chat_replay", []))
     r.pop("chat_replay_revision", None)
     r.pop("chat_replay_source", None)
-    r["local_available"] = bool(_library_media_path(rec))
-    r["backup_status"] = _backup_record_status(rec)
-    r["backup_playback"] = _mounted_backup_available(rec)
+    local = _library_media_path(rec)
+    r["local_available"] = bool(local)
+    r["backup_status"] = _backup_record_status(rec, local_path=local)
+    r["backup_playback"] = _mounted_backup_available(rec, local_path=local)
     r["duration_seconds"] = media_duration(rec.get("duration_seconds"))
     if ch_id := rec.get("channel_id"):
         ch = channels.get(ch_id, {})
@@ -4115,7 +4117,7 @@ async def list_recordings():
 
 @app.get("/api/library")
 async def list_library():
-    accounts, _ = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
+    accounts, _ = build_library(channels, recordings, local_exists=_library_media_path)
     return {"accounts": accounts}
 
 
@@ -4144,7 +4146,7 @@ async def library_accounts_page(page: int = 0, page_size: int = LIBRARY_PAGE_SIZ
     if sort not in ("recent", "duration", "count", "name", "peak"):
         raise HTTPException(400, "Invalid account library sort")
 
-    accounts, _ = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
+    accounts, _ = build_library(channels, recordings, local_exists=_library_media_path)
     needle = q.lower()
     rows = [a for a in accounts if not needle or any(
         needle in str(a.get(field) or "").lower() for field in ("name", "handle", "platform"))]
@@ -4187,7 +4189,7 @@ async def library_page(account_id: str = "all", page: int = 0, page_size: int = 
     else:
         if not re.fullmatch(r"[a-f0-9]{24}", account_id):
             raise HTTPException(400, "Invalid account library identifier")
-        accounts, members = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
+        accounts, members = build_library(channels, recordings, local_exists=_library_media_path)
         account = next((a for a in accounts if a["id"] == account_id), None)
         if account is None:
             raise HTTPException(404, "Account library not found")
@@ -4222,7 +4224,7 @@ async def search_library_transcripts(q: str):
 
 @app.get("/api/library/{account_id}/recordings")
 async def account_recordings(account_id: str):
-    accounts, members = build_library(channels, recordings, _library_has_media_or_backup, local_exists=_library_media_path)
+    accounts, members = build_library(channels, recordings, local_exists=_library_media_path)
     account = next((a for a in accounts if a["id"] == account_id), None)
     if account is None:
         raise HTTPException(404, "Account library not found")
@@ -4485,9 +4487,10 @@ def _backup_metadata(rec):
     return out
 
 
-def _backup_playback_policy(rec):
+def _backup_playback_policy(rec, *, local_path=_UNOBSERVED_MEDIA):
     ref = rec.get("backup") or {}
-    if (_library_media_path(rec) or rec.get("backup_error") or _private_capture_indexed(rec)
+    local = _library_media_path(rec) if local_path is _UNOBSERVED_MEDIA else local_path
+    if (local or rec.get("backup_error") or _private_capture_indexed(rec)
             or not isinstance(ref.get("destination"), str)
             or type(ref.get("bytes")) is not int or ref["bytes"] <= 0):
         return None, None
@@ -4508,8 +4511,8 @@ def _backup_playback_policy(rec):
     return None, None
 
 
-def _mounted_backup_available(rec):
-    return _backup_playback_policy(rec)[0] is not None
+def _mounted_backup_available(rec, *, local_path=_UNOBSERVED_MEDIA):
+    return _backup_playback_policy(rec, local_path=local_path)[0] is not None
 
 
 async def _backup_preview(rec, request):

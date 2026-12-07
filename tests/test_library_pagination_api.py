@@ -38,6 +38,19 @@ class LibraryPaginationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result['account'])
         self.assertTrue(all('log' not in row for row in result['recordings']))
 
+    async def test_one_local_observation_per_finished_record_and_public_row(self):
+        with patch.object(main,'_library_media_path',wraps=main._library_media_path) as observe:
+            result=await main.list_library()
+            self.assertEqual(observe.call_count,9)
+            self.assertEqual(sum(a['recordings'] for a in result['accounts']),8)
+            observe.reset_mock()
+            self.assertTrue(main._public_recording(self.records['0'])['local_available'])
+            self.assertEqual(observe.call_count,1)
+        Path(self.records['0']['filepath']).unlink()
+        result=await main.list_library()
+        self.assertEqual(sum(a['recordings'] for a in result['accounts']),7)
+        self.assertFalse(main._public_recording(self.records['0'])['local_available'])
+
     async def test_account_filter_sort_facets_and_clamp(self):
         accounts=(await main.list_library())['accounts']
         account=next(a for a in accounts if a['name']=='One')

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from itertools import chain
 import json
 import math
 import re
@@ -87,7 +88,7 @@ def broadcast_key(record):
     except ValueError:
         return None
     rooms=set()
-    for sample in record.get('viewer_samples',[])+record.get('like_samples',[]):
+    for sample in chain(record.get('viewer_samples',[]),record.get('like_samples',[])):
         room=sample.get('room_id')
         if isinstance(room,str) and re.fullmatch(r'[1-9][0-9]{0,29}',room):
             rooms.add(room)
@@ -106,8 +107,12 @@ def _fallback_name(url: str, default: str) -> str:
         return default
 
 
-def build_library(channels: dict, recordings: dict, media_exists, *, local_exists=None) -> tuple[list, dict]:
-    """Return compact groups and account->recordings index (no large logs)."""
+def build_library(channels: dict, recordings: dict, media_exists=None, *, local_exists=None) -> tuple[list, dict]:
+    """Return compact groups and account->recordings index (no large logs).
+
+    When only local_exists is supplied, admit local media or a backup receipt
+    from one fresh filesystem observation per finished recording.
+    """
     groups, members = {}, {}
 
     def group(platform, url, fallback, name='', handle='', monitored=False):
@@ -132,8 +137,16 @@ def build_library(channels: dict, recordings: dict, media_exists, *, local_exist
         g = group(c.get('platform'), c.get('url'), cid, c.get('display_name'), c.get('username'), c.get('monitoring', True))
         channel_groups[cid] = g['id']
     for rid, r in recordings.items():
-        if r.get('status') not in FINISHED or not media_exists(r):
+        if r.get('status') not in FINISHED:
             continue
+        if media_exists is None:
+            local = bool(local_exists(r))
+            if not local and not r.get('backup'):
+                continue
+        else:
+            if not media_exists(r):
+                continue
+            local = bool(local_exists(r)) if local_exists else True
         cid = r.get('channel_id')
         g = groups.get(channel_groups.get(cid))
         # A reused channel ID must not reassign historical media to a new account.
@@ -148,6 +161,15 @@ def build_library(channels: dict, recordings: dict, media_exists, *, local_exist
             g['clips'] += 1
         else:
             g['live_recordings'] += 1
+        peak = None
+        observed = 0
+        for sample in r.get('viewer_samples', []):
+            n = sample.get('viewers')
+            if type(n) is int and n >= 0:
+                observed += 1
+                peak = n if peak is None else max(peak, n)
+        if peak is not None:
+            g['peak_viewers'] = max(g['peak_viewers'] or 0, peak)
         duration = media_duration(r.get('duration_seconds'))
         if not is_clip:
             key=broadcast_key(r)
@@ -157,16 +179,14 @@ def build_library(channels: dict, recordings: dict, media_exists, *, local_exist
                 g['unidentified_live_recordings']+=1
             if duration is None: g['unknown_live_durations']+=1
             else: g['known_live_seconds']+=duration
-            observations=[s['viewers'] for s in r.get('viewer_samples',[]) if type(s.get('viewers')) is int and s['viewers']>=0]
-            if observations:
+            if observed:
                 g['sampled_live_recordings']+=1
-                g['live_viewer_samples']+=len(observations)
-                g['live_peak_viewers']=max(g['live_peak_viewers'] or 0,max(observations))
+                g['live_viewer_samples']+=observed
+                g['live_peak_viewers']=max(g['live_peak_viewers'] or 0,peak)
         if duration is None:
             g['unknown_durations'] += 1
         else:
             g['duration_seconds'] += duration
-        local = bool((local_exists or media_exists)(r))
         if not local and r.get('backup'):
             g['backup_only'] += 1
         size = r.get('bytes') if local or not r.get('backup') else r['backup'].get('bytes')
@@ -175,10 +195,6 @@ def build_library(channels: dict, recordings: dict, media_exists, *, local_exist
             if local: g['local_bytes'] += size
         created = r.get('created_at') or 0
         g['latest_at'] = max(g['latest_at'] or 0, created)
-        for sample in r.get('viewer_samples', []):
-            n = sample.get('viewers')
-            if isinstance(n, int) and not isinstance(n, bool) and n >= 0:
-                g['peak_viewers'] = max(g['peak_viewers'] or 0, n)
     rows = sorted(groups.values(), key=lambda g: (g['platform'].casefold(), -(g['latest_at'] or 0), g['name'].casefold()))
     for g in rows:
         g['duration_seconds'] = round(g['duration_seconds'], 3)
