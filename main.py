@@ -2907,6 +2907,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
 
         async def _poll_size():
             last_bytes = 0
+            growth_peak = 0
+            append_only = platform == "bigo" or used_resolved_video
             last_time = time.time()
             last_change = time.monotonic()
             warned_stalled = False
@@ -2929,14 +2931,21 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                                     rec["speed"] = f"{bps/1024:.1f}KiB/s"
                                 else:
                                     rec["speed"] = f"{bps:.0f}B/s"
-                            if delta_bytes > 0:
+                            # Exclusive native captures append to one inode.
+                            # A transient smaller positive observation must
+                            # not let previously observed bytes count as new
+                            # growth. yt-dlp aggregate/merge sizes keep their
+                            # existing delta semantics.
+                            grew = sz > growth_peak if append_only else delta_bytes > 0
+                            growth_peak = max(growth_peak, sz)
+                            if grew:
                                 last_change = time.monotonic()
                                 warned_stalled = False
                             seen_media = True
                             last_bytes = sz
                             last_time = now
                             rec["bytes"] = sz
-                            if delta_bytes > 0 or not rec.get("last_media_at"):
+                            if grew or not rec.get("last_media_at"):
                                 rec["last_media_at"] = now
                             changed = False
                             if f is not None and (info := _capture_file_info(f)):

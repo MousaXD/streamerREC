@@ -176,6 +176,47 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec['last_media_at'],first_media[0]);self.assertEqual(rec['capture_interruption'],'stalled')
         self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned fixture');self.assertIsNone(ch['recording_id'])
 
+    async def test_native_growth_clock_ignores_repeated_positive_size_regressions(self):
+        rec=self.record('size-regression','Bigo');ch=self.channels[rec['id']]
+        resolution=main._bigo_resolution(rec['url'],'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
+        proc=FixtureProcess();proc.returncode=None;finished=asyncio.Event();path=None;polls=0;observed=[]
+        sizes=(100,80,100,120,90,120,90,120,90,120)
+        async def stdout():
+            await finished.wait()
+            if False:yield b''
+        async def wait():await finished.wait();return proc.returncode
+        proc.stdout=stdout();proc.wait=wait
+        async def spawn(*cmd,**kwargs):
+            nonlocal path
+            path=self.output(cmd)
+            with path.open('xb') as fd:
+                write_open_evidence(path,fd.fileno(),cmd[cmd.index('--ownership-nonce')+1]);fd.write(b'owned fixture')
+            return proc
+        def interval():
+            nonlocal polls
+            if polls:observed.append(rec['last_media_at'])
+            polls+=1;return .005
+        real_info=main._capture_file_info
+        def info(p,**kwargs):
+            result=real_info(p,**kwargs)
+            if result and p==path and 1<=polls<=len(sizes):return result[0],sizes[polls-1]
+            return result
+        def action(idle,seen,auto,pi):return 'stalled' if polls>len(sizes) and seen else None
+        def kill(pid,force=False):proc.returncode=-15;finished.set()
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn), \
+             patch.object(main,'_capture_file_info',side_effect=info), \
+             patch.object(main,'get_size_poll_interval',side_effect=interval), \
+             patch.object(main,'_capture_watchdog_action',side_effect=action), \
+             patch.object(main,'_kill_proc',side_effect=kill):
+            await asyncio.wait_for(main._run_recording(rec['id'],bigo_resolution=resolution),2)
+        # The watchdog may enter the next sleep once after signalling the
+        # child's exit, before the stdout coroutine observes it.
+        self.assertIn(len(observed),(10,11))
+        self.assertEqual(observed[:3],[observed[0]]*3)
+        self.assertGreater(observed[3],observed[0]);self.assertEqual(observed[3:],[observed[3]]*(len(observed)-3))
+        self.assertEqual(rec['capture_interruption'],'stalled');self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned fixture')
+        self.assertIsNone(ch['recording_id'])
+
     async def test_disk_pressure_during_capture_preserves_partial_owned_media(self):
         rec=self.record('lowdisk');finished=asyncio.Event();available=True
         proc=FixtureProcess();proc.returncode=None
