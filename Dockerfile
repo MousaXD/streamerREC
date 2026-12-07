@@ -17,8 +17,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl \
     done \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 # Verified against the immutable release asset digest in GitHub's release metadata.
-ARG YTDLP_VERSION=2026.11.23
-ARG YTDLP_SHA256=e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256
+# 2026.12.06 removes Authorization/Proxy-Authorization on urllib redirects.
+ARG YTDLP_VERSION=2026.12.06
+ARG YTDLP_SHA256=72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d
 RUN curl --fail --location --proto '=https' --proto-redir '=https' \
     "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" -o /usr/local/bin/yt-dlp \
     && echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c - \
