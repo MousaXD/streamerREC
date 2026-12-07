@@ -26,6 +26,7 @@ MAX_REQUEST = 16 * 1024 * 1024
 MAX_RESPONSE = 20 * 1024 * 1024
 REQUEST_READ_TIMEOUT = 30
 BUSY_REPLY_TIMEOUT = .1
+PLAYBACK_REPLY_TIMEOUT = 5
 BROWSE_SCAN_LIMIT = 10000
 BROWSE_SCAN_TIMEOUT = 10
 CATALOG_SCAN_LIMIT = 500000
@@ -1334,6 +1335,9 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
         self.transfer_lock = threading.Lock()
         self.staging_lock = threading.Lock()
         self.catalog_lock = threading.Lock()
+        # Keep admission through the range response, not just its I/O. Slow
+        # readers must not fill the ordinary work pool with buffered media.
+        self.playback_reply_slots = threading.BoundedSemaphore(2)
         self.playback_activity_lock = threading.Lock()
         self.playback_active = 0
         super().__init__(*args, **kwargs)
@@ -1362,16 +1366,21 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
                         'playback':playback},
                 'staging':inventory}
 
-    def read_range(self, req):
+    def admit_playback(self):
+        if not self.playback_reply_slots.acquire(blocking=False):
+            raise RuntimeError('Backup playback busy; retry')
         with self.playback_activity_lock:
             self.playback_active += 1
-        try:
-            if req.get('op')=='read_range_fast':
-                return self.worker.read_range_fast(req['ref'],req['offset'],req['count'])
-            return self.worker.read_range(req['ref'],req['offset'],req['count'])
-        finally:
-            with self.playback_activity_lock:
-                self.playback_active -= 1
+
+    def release_playback(self):
+        with self.playback_activity_lock:
+            self.playback_active -= 1
+        self.playback_reply_slots.release()
+
+    def read_range(self, req):
+        if req.get('op')=='read_range_fast':
+            return self.worker.read_range_fast(req['ref'],req['offset'],req['count'])
+        return self.worker.read_range(req['ref'],req['offset'],req['count'])
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -1422,9 +1431,12 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.work_admitted=False
         self.staging_admitted=False
+        self.playback_admitted=False
         try:
             self.handle_request()
         finally:
+            if self.playback_admitted:
+                self.server.release_playback()
             if self.staging_admitted:
                 self.server.staging_lock.release()
             if self.work_admitted:
@@ -1470,6 +1482,8 @@ class Handler(socketserver.StreamRequestHandler):
             elif req.get('op') in ('transcription_status','transcribe'):
                 result=self.server.worker.execute(req)
             elif req.get('op') in ('read_range','read_range_fast'):
+                self.server.admit_playback()
+                self.playback_admitted=True
                 result=self.server.read_range(req)
             elif req.get('op')=='discard_stage':
                 # Only the existing explicit token cleanup is allowed here.
@@ -1493,7 +1507,6 @@ class Handler(socketserver.StreamRequestHandler):
         except (ValueError,KeyError,TypeError,RuntimeError,OSError,subprocess.TimeoutExpired,RecursionError) as exc:
             response={'ok':False,'error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else 'Backup operation failed'}
         try:
-            self.connection.settimeout(30)
             # Catalog metadata is bounded UTF-8 on disk. ASCII escaping can
             # expand it beyond the bridge's frame limit despite valid input.
             try:
@@ -1501,7 +1514,10 @@ class Handler(socketserver.StreamRequestHandler):
                 if len(payload)>MAX_RESPONSE: raise ValueError('Response too large')
             except (ValueError,TypeError,RecursionError):
                 payload=b'{"ok":false,"error":"Backup response invalid or too large"}\n'
-            self.wfile.write(payload)
+            # Only the completed response gets this shorter deadline. The
+            # worker's verification/read budgets remain unchanged.
+            self.connection.settimeout(PLAYBACK_REPLY_TIMEOUT if self.playback_admitted else 30)
+            self.connection.sendall(payload)
         except OSError:pass
 
 

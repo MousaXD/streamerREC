@@ -309,6 +309,91 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 self.assertFalse(send({'op':'worker_status'})['busy']['transfer'])
             finally:release.set();client.join(3);server.shutdown();thread.join(3)
 
+    def test_playback_response_backpressure_does_not_starve_transfer(self):
+        import socket
+        import threading
+        import time
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'backpressure.sock'
+        payload='A'*1048576
+        calls=[];clients=[]
+        def read(*args):
+            calls.append(1)
+            return {'data':payload}
+        def connect(req):
+            client=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            client.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+            client.settimeout(2);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+            return client
+        def send(req):
+            with connect(req) as client,client.makefile('rb') as stream:
+                return json.loads(stream.readline())
+        request={'op':'read_range','ref':{},'offset':0,'count':1}
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch.object(self.worker,'read_range',side_effect=read),
+              patch.object(self.worker,'read_range_fast',side_effect=read),
+              patch.object(self.worker,'execute',return_value={'fixture':True}) as execute,
+              patch('backup_worker.PLAYBACK_REPLY_TIMEOUT',.5)):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                for index,op in enumerate(('read_range','read_range_fast')):
+                    clients.append(connect({**request,'op':op}))
+                    deadline=time.monotonic()+1
+                    while len(calls)<=index and time.monotonic()<deadline:time.sleep(.005)
+                    self.assertEqual(len(calls),index+1)
+                # Both workers have returned data; neither client has read it.
+                self.assertEqual(server.playback_active,2)
+                for _ in range(3):
+                    result=send(request)
+                    self.assertFalse(result['ok']);self.assertIn('playback busy',result['error'])
+                self.assertEqual(len(calls),2)
+                self.assertTrue(send({'op':'ping'})['ok'])
+                self.assertTrue(send({'op':'worker_status'})['busy']['playback'])
+                self.assertEqual(send({'op':'sync'}),{'ok':True,'fixture':True})
+                execute.assert_called_once_with({'op':'sync'})
+                # A peer disconnect and the other peer's send deadline both
+                # release their reply slots without retaining any work slot.
+                clients[0].close()
+                deadline=time.monotonic()+2
+                while server.playback_active and time.monotonic()<deadline:time.sleep(.01)
+                self.assertEqual(server.playback_active,0)
+                self.assertFalse(send({'op':'worker_status'})['busy']['playback'])
+                self.assertEqual(send(request),{'ok':True,'data':payload})
+                self.assertEqual(len(calls),3)
+            finally:
+                for client in clients:client.close()
+                server.shutdown();thread.join(3)
+
+    def test_slow_playback_reader_can_finish_within_reply_deadline(self):
+        import socket
+        import threading
+        import time
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'slow-reader.sock';payload='A'*1048576
+        request={'op':'read_range','ref':{},'offset':0,'count':1}
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch.object(self.worker,'read_range',return_value={'data':payload}),
+              patch('backup_worker.PLAYBACK_REPLY_TIMEOUT',2)):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                    client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps(request).encode()+b'\n')
+                    deadline=time.monotonic()+1
+                    while not server.playback_active and time.monotonic()<deadline:time.sleep(.005)
+                    self.assertEqual(server.playback_active,1)
+                    time.sleep(.05)
+                    received=bytearray()
+                    while not received.endswith(b'\n'):
+                        block=client.recv(65536)
+                        self.assertTrue(block);received.extend(block);time.sleep(.005)
+                    self.assertEqual(json.loads(received),{'ok':True,'data':payload})
+                deadline=time.monotonic()+1
+                while server.playback_active and time.monotonic()<deadline:time.sleep(.005)
+                self.assertEqual(server.playback_active,0)
+            finally:server.shutdown();thread.join(3)
+
     def test_rclone_stdout_limit_and_deadline(self):
         import sys
         tool=self.base/'rclone-fixture'
