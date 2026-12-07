@@ -81,6 +81,41 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         job={'state':'running','destination':root,'destination_identity':identity,'mirrors':[],'verified_only':True,'automatic_cleanup':False,'quick_remove':True,'legacy_nested_destination':legacy}
         return root,ref,job
 
+    async def test_status_reuses_observations_only_for_one_response(self):
+        self.quick_removal_fixture()
+        with patch.object(main,'BACKUP_SOCKET',self.root/'absent.sock'), \
+             patch.object(main,'_library_media_path',wraps=main._library_media_path) as paths, \
+             patch.object(main,'_backup_metadata',wraps=main._backup_metadata) as metadata:
+            first=await main.backup_status()
+            self.assertEqual(paths.call_count,1)
+            self.assertEqual(metadata.call_count,1)
+            self.assertEqual(first['counts']['quick_checked'],1)
+            self.assertTrue(first['recordings'][0]['quick_removal_ready'])
+            main._backup_busy.add('r1')
+            working=await main.backup_status()
+            self.assertEqual(working['counts']['working'],1)
+            self.assertFalse(working['recordings'][0]['quick_removal_ready'])
+            main._backup_busy.clear()
+            self.rec['tags']=['new metadata']
+            changed=await main.backup_status()
+            self.assertEqual(changed['counts']['outdated'],1)
+            self.assertFalse(changed['recordings'][0]['quick_removal_ready'])
+            self.assertEqual(paths.call_count,3)
+            self.assertEqual(metadata.call_count,3)
+            self.assertFalse(main._quick_removal_ready(self.rec))
+
+    async def test_status_uses_current_policy_after_worker_ping(self):
+        self.quick_removal_fixture()
+        async def change_policy(*args,**kwargs):
+            main.settings['backup_destination']='/mnt/different'
+            return {}
+        with patch.object(main,'BACKUP_SOCKET',self.media), \
+             patch.object(main,'call_backup',side_effect=change_policy):
+            result=await main.backup_status()
+        self.assertEqual(result['destination'],'/mnt/different')
+        self.assertEqual(result['counts']['different_destination'],1)
+        self.assertFalse(result['recordings'][0]['quick_removal_ready'])
+
     async def test_quick_catalog_recovery_binds_nested_receipt_and_skips_duplicates(self):
         root,ref,job=self.quick_removal_fixture(nested=True)
         target=main._catalog_location(True)

@@ -146,7 +146,15 @@ An earlier GET of backup status could complete after a successful settings PUT a
 
 Validation: real headless Chrome synthetic fixture `node tests/smoke_backup_browser.mjs` passed, including held responses before/after save, cold poll overlap, refresh precedence, draft preservation and logout. Node syntax check and scoped diff check passed. No production browser. Full status payload is still fetched on the visible pane's normal interval; reducing that workload without weakening action eligibility remains a separate task.
 
-## Final integration review
+## Second pass — reuse observations within backup status responses
+
+Commit identifier: `Reduce repeated backup dashboard receipt evaluation`.
+
+The dashboard polled each eligible recording's local path up to eight times and reconstructed/hashed its receipt metadata repeatedly. The response also assembled rows before awaiting the worker ping, so a concurrent settings change could mix an old row decision with a new destination. `main.py` now observes the local path and metadata once per row, tallies status counts in the same pass, and constructs the rows after the ping. Working rows do not advertise quick-removal readiness. Destructive action admission retains independent live eligibility, signature and receipt checks; no inter-request cache was introduced.
+
+Validation: all 36 backup API tests passed, including new call-count, working-row, changed-metadata and concurrent-policy regressions. In the same CPU-limited isolated runtime, a synthetic 251-row library (250 rows with 400 viewer samples each), no worker/network, five measured calls per version: median status computation 484.67 ms before versus 131.42 ms after (72.9% lower in this fixture); local path evaluations 2,008 to 251 and metadata evaluations 753 to 251. This is not a production latency or bandwidth measurement. Full payload serialization and full library traversal remain; no receipt/schema change.
+
+## First-pass integration review (historical)
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.
 - All **50** host backup-worker tests passed separately with an empty isolated rclone configuration. These overlap the Python suite and are not additional unique tests. Full worker paths were exercised on synthetic files, not the real mount.
@@ -155,7 +163,7 @@ Validation: real headless Chrome synthetic fixture `node tests/smoke_backup_brow
 - Reviewed the combined source diff, compatibility of full/quick receipts and persisted jobs, maintenance admission, no schema migrations, and worker capability negotiation. `git diff --check` passed with the repository's CRLF convention. No Dockerfile, dependency, Compose or GitHub Actions changes. No secrets or runtime data staged. Hosted CI completion, canonical image build, cross-version image rehearsal, signer build and live-provider behavior have not been established.
 - Final read-only production sample: recorder container ID and start timestamp match the initial sample; recorder healthy with zero restarts, ingress and egress healthy, host backup user service active. Last 200 recorder log lines within ten minutes had zero matched warning/error/critical/traceback markers. Root filesystem had approximately 45 GiB free and host retained several GiB available memory; swap was still in use. These are point-in-time observations, not an uninterrupted recording or upload guarantee. No production service, configuration, database, recording, encrypted backup, or mount was restarted, redeployed, edited, transferred or moved by this audit.
 
-## Commit ledger
+## First-pass commit ledger
 
 | Commit | Independently validated improvement |
 | --- | --- |

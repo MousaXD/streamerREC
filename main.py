@@ -4218,15 +4218,18 @@ def _private_capture_indexed(rec):
         return False
 
 
-def _backup_record_status(rec, *, ignore_working=False):
+_UNOBSERVED_MEDIA = object()
+
+
+def _backup_record_status(rec, *, ignore_working=False, local_path=_UNOBSERVED_MEDIA, metadata=None):
     if _private_capture_indexed(rec):
         return "unverified"
     ref = rec.get("backup")
-    local = bool(_library_media_path(rec))
     if not ignore_working and rec.get("id") in _backup_busy:
         return "working"
     if rec.get("backup_error"):
         return "unverified"
+    local = _library_media_path(rec) if local_path is _UNOBSERVED_MEDIA else local_path
     if ref:
         if settings.get("backup_destination"):
             location = _backup_receipt_location(ref)
@@ -4234,10 +4237,10 @@ def _backup_record_status(rec, *, ignore_working=False):
                 return "different_destination"
         try:
             import hashlib
-            payload = json.dumps({"schema":1,"media":ref["media"],"md5":ref["md5"],"bytes":ref["bytes"],"recording":_backup_metadata(rec)}, ensure_ascii=False,sort_keys=True,separators=(",", ":")).encode()
+            payload = json.dumps({"schema":1,"media":ref["media"],"md5":ref["md5"],"bytes":ref["bytes"],"recording":_backup_metadata(rec) if metadata is None else metadata}, ensure_ascii=False,sort_keys=True,separators=(",", ":")).encode()
             if hashlib.md5(payload,usedforsecurity=False).hexdigest() != ref["metadata_md5"]:
                 return "outdated"
-            if local and ref.get("signature") and _backup_signature(_library_media_path(rec)) != ref["signature"]:
+            if local and ref.get("signature") and _backup_signature(local) != ref["signature"]:
                 return "outdated"
         except (KeyError, TypeError, OSError):
             return "unverified"
@@ -4255,10 +4258,14 @@ def _quick_removal_ready(rec):
     """A current receipt and unchanged local media, not proof of cloud durability."""
     if not _fast_mounted_backup_enabled() or rec.get("is_favorite") or not _backup_eligible(rec):
         return False
-    ref = rec.get("backup") or {}
     local = _library_media_path(rec)
+    return _quick_removal_evidence(rec, local, _backup_record_status(rec, ignore_working=True, local_path=local))
+
+
+def _quick_removal_evidence(rec, local, status):
+    ref = rec.get("backup") or {}
     try:
-        return bool(local and _backup_record_status(rec, ignore_working=True) == "quick_checked"
+        return bool(local and status == "quick_checked"
                     and type(ref.get("remote_mtime_ns")) is int and ref.get("quick_checked_at")
                     and ref.get("signature") == _backup_signature(local)
                     and ref.get("bytes") == local.stat().st_size)
@@ -5044,17 +5051,6 @@ async def _backup_monitor():
 
 @app.get("/api/backup")
 async def backup_status():
-    rows = []
-    for rec in recordings.values():
-        if not _backup_eligible(rec):
-            continue
-        meta = _backup_metadata(rec)
-        rows.append({"id": rec.get("id"), "filename": rec.get("filename"), "platform": meta.get("platform"),
-                     "account": meta.get("account_display_name"), "username": meta.get("account_username"),
-                     "bytes": rec.get("bytes", 0), "status": _backup_record_status(rec), "local_available": bool(_library_media_path(rec)),
-                     "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite")),
-                     "publication_required": _private_capture_indexed(rec), "quick_removal_ready": _quick_removal_ready(rec)})
-    counts = {s: sum(r["status"] == s for r in rows) for s in ("pending", "verified", "backup_only", "quick_checked", "unverified", "working", "different_destination", "outdated")}
     worker_available = BACKUP_SOCKET.exists()
     transfer=None
     catalog_fast_available=False
@@ -5065,9 +5061,31 @@ async def backup_status():
             catalog_fast_available=_catalog_fast_supported(worker)
         except RuntimeError:
             worker_available = False
+    # Construct the view after the only await. Reuse observations within this
+    # response, never across polls or in destructive action admission.
+    rows = []
+    counts = dict.fromkeys(("pending", "verified", "backup_only", "quick_checked", "unverified", "working", "different_destination", "outdated"), 0)
+    fast_checks = _fast_mounted_backup_enabled()
+    for rec in recordings.values():
+        if rec.get("status") not in FINISHED or _recording_finalizing(rec.get("id"), rec):
+            continue
+        local = _library_media_path(rec)
+        if not local and not rec.get("backup"):
+            continue
+        meta = _backup_metadata(rec)
+        status = _backup_record_status(rec, local_path=local, metadata=meta)
+        ready = (fast_checks and not rec.get("is_favorite")
+                 and _quick_removal_evidence(rec, local, status))
+        rows.append({"id": rec.get("id"), "filename": rec.get("filename"), "platform": meta.get("platform"),
+                     "account": meta.get("account_display_name"), "username": meta.get("account_username"),
+                     "bytes": rec.get("bytes", 0), "status": status, "local_available": bool(local),
+                     "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite")),
+                     "publication_required": _private_capture_indexed(rec), "quick_removal_ready": ready})
+        if status in counts:
+            counts[status] += 1
     return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
             "legacy_nested_destination": settings.get("backup_legacy_nested_destination"),
-            "fast_mounted_checks": _fast_mounted_backup_enabled(), "catalog_fast_available": catalog_fast_available,
+            "fast_mounted_checks": fast_checks, "catalog_fast_available": catalog_fast_available,
             "job": _job_public(_backup_job),
             "mirrors": _mirror_targets(), "destination_kind": settings.get("backup_destination_kind") or ("mounted_folder" if settings.get("backup_destination","").startswith("/") else "unknown_remote"),
             "auto_cleanup":bool(settings.get("backup_auto_cleanup")),"keep_local_days":settings.get("backup_keep_local_days",7),
