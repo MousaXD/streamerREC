@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import time
@@ -265,6 +265,126 @@ def rust_inventory(lock):
             if p.get('source', '').startswith('registry+https://github.com/rust-lang/crates.io-index')}
 
 
+SIGNER_NATIVE_HEADERS = {'rquickjs-sys': 'quickjs/quickjs.h',
+                         'aws-lc-sys': 'aws-lc/include/openssl/base.h'}
+
+
+def signer_native_source_inventory(builder, lock):
+    """Bind actual builder registry archives and extracted native headers.
+
+    These are source observations, not proof of final linkage or of a complete
+    build-input closure. The canonical executable hash is separate evidence.
+    """
+    selected = {}
+    for p in tomllib.loads(lock.decode())['package']:
+        name = p['name']
+        if name not in SIGNER_NATIVE_HEADERS:
+            continue
+        if (name in selected or p.get('source') != 'registry+https://github.com/rust-lang/crates.io-index'
+                or not SHA.fullmatch(p.get('checksum', ''))):
+            raise ValueError('Ambiguous native crate lock')
+        package('crates.io', name, p['version'])
+        selected[name] = {'version':p['version'], 'checksum':p['checksum'], 'header':SIGNER_NATIVE_HEADERS[name]}
+    if set(selected) != set(SIGNER_NATIVE_HEADERS):
+        raise ValueError('Missing locked native crates')
+    probe = '''import hashlib, json, os, pathlib, re, stat, sys, tarfile
+registry=pathlib.Path(os.environ.get('CARGO_HOME',str(pathlib.Path.home()/'.cargo')))/'registry'
+def read(path, limit):
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not 0<info.st_size<=limit: raise ValueError('Invalid native source input')
+    with path.open('rb') as f: raw=f.read(limit+1)
+    if len(raw)!=info.st_size: raise ValueError('Native source input changed')
+    return raw
+result={}
+for name,p in json.loads(sys.argv[1]).items():
+    stem=name+'-'+p['version']
+    archives=list((registry/'cache').glob('index.crates.io-*/'+stem+'.crate'))
+    if len(archives)!=1: raise ValueError('Ambiguous native crate archive')
+    archive=archives[0]
+    checksum=hashlib.sha256(read(archive,32*1024*1024)).hexdigest()
+    if checksum!=p['checksum']: raise ValueError('Native crate checksum differs from lock')
+    header=None;total=0
+    with tarfile.open(archive,'r|gz') as t:
+        for i,member in enumerate(t):
+            total+=member.size
+            if i>=30000 or total>256*1024*1024: raise ValueError('Native crate exceeds bounds')
+            if member.name==stem+'/'+p['header']:
+                if header is not None or not member.isfile() or not 0<member.size<=512*1024: raise ValueError('Invalid native header')
+                header=t.extractfile(member).read()
+    extracted=registry/'src'/archive.parent.name/stem/p['header']
+    if header is None or read(extracted,512*1024)!=header: raise ValueError('Extracted native header differs from archive')
+    text=header.decode('utf-8')
+    if name=='rquickjs-sys':
+        version='.'.join(re.search(r'^#define QJS_VERSION_'+part+r' ([0-9]+)$',text,re.M)[1] for part in ('MAJOR','MINOR','PATCH'))
+    else:
+        version=re.search(r'^#define AWSLC_VERSION_NUMBER_STRING "([0-9.]+)"$',text,re.M)[1]
+    result[name]={'crate_version':p['version'],'crate_sha256':checksum,'native_version':version,'source_header_sha256':hashlib.sha256(header).hexdigest()}
+print(json.dumps(result))
+'''
+    result = json.loads(in_image(builder, 'python3', '-B', '-c', probe, json.dumps(selected)))
+    if not isinstance(result, dict) or set(result) != set(selected):
+        raise ValueError('Incomplete signer native source evidence')
+    for name, row in result.items():
+        if (not isinstance(row, dict) or set(row) != {'crate_version','crate_sha256','native_version','source_header_sha256'}
+                or row['crate_version'] != selected[name]['version'] or row['crate_sha256'] != selected[name]['checksum']
+                or not isinstance(row['native_version'], str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', row['native_version'])
+                or not isinstance(row['source_header_sha256'],str) or not SHA.fullmatch(row['source_header_sha256'])):
+            raise ValueError('Invalid signer native source evidence')
+    return result
+
+
+def signer_notice_inventory(builder, image, lock):
+    """Check every indexed notice hash in builder AND runtime, not just presence."""
+    source='/src/registry-notices/'
+    destination='/usr/share/doc/ttl-live-api/registry-notices/'
+    raw=in_image(builder,'cat',source+'INDEX.json').encode('utf-8')
+    def unique(pairs):
+        result={}
+        for k,v in pairs:
+            if k in result:raise ValueError('Duplicate signer notice index field')
+            result[k]=v
+        return result
+    index=json.loads(raw,object_pairs_hook=unique)
+    locked={(p['name'],p['version']):p.get('checksum') for p in tomllib.loads(lock.decode())['package']}
+    rows=index.get('packages')
+    if (index.get('distribution_approved') is not False or index.get('lock_sha256')!=hashlib.sha256(lock).hexdigest()
+            or not isinstance(rows,list) or not 0<len(rows)<=MAX_PACKAGES):
+        raise ValueError('Invalid signer notice index')
+    paths={'INDEX.json':hashlib.sha256(raw).hexdigest()}; seen=set();total=0;gaps=[]
+    for row in rows:
+        name,version=row['package'],row['version'];package('crates.io',name,version)
+        key=(name,version);checksum=locked.get(key)
+        if key in seen or not checksum or row.get('registry_checksum')!=checksum:
+            raise ValueError('Signer notice package differs from lock')
+        seen.add(key);stem=name+'-'+version
+        if 'notice_gap' in row:gaps.append(stem)
+        if not isinstance(row.get('files'),list):raise ValueError('Invalid signer notice files')
+        for file in row['files']:
+            relative=file['path'];path=PurePosixPath(relative)
+            if (not relative or not path.parts or path.is_absolute() or str(path)!=relative or '..' in path.parts
+                    or any(not re.fullmatch(r'[A-Za-z0-9_.+ -]+',p) for p in path.parts)
+                    or not SHA.fullmatch(file['sha256']) or type(file['bytes']) is not int or not 0<file['bytes']<=512*1024):
+                raise ValueError('Invalid signer notice path or digest')
+            key=stem+'/'+relative
+            if key in paths:raise ValueError('Duplicate signer notice path')
+            paths[key]=file['sha256'];total+=file['bytes']
+            if len(paths)>1001 or total>8*1024*1024:raise ValueError('Signer notices exceed bounds')
+    count=len(paths)-1
+    if (index.get('registry_packages')!=len(seen) or index.get('notice_files')!=count
+            or index.get('notice_bytes')!=total or index.get('notice_gaps')!=gaps):
+        raise ValueError('Signer notice totals differ from index')
+    for ident,root in ((builder,source),(image,destination)):
+        expected={root+p:h for p,h in paths.items()}
+        # Chunk arguments so the OS command-line bound is respected.
+        names=list(expected)
+        for offset in range(0,len(names),100):
+            batch=names[offset:offset+100]
+            if digest_files(ident,batch)!={p:expected[p] for p in batch}:
+                raise ValueError('Signer notice differs from indexed bytes')
+    return {'index_sha256':paths['INDEX.json'],'registry_packages':len(seen),'notice_files':count,
+            'notice_bytes':total,'notice_gaps':gaps,'distribution_approved':False}
+
+
 def osv_query(queries, *, fetch=None):
     """Report checked count and matches even if a later batch is unavailable."""
     queries = sorted(set(queries))
@@ -342,6 +462,8 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         if installed['/usr/local/bin/ttl-live-api'] != built[binary]:
             raise ValueError('Signer runtime binary differs from verified builder output')
         report.update(builder_image_id=builder, verified_file_sha256=installed, builder_file_sha256=built)
+        report['signer_native_source'] = signer_native_source_inventory(builder, lock)
+        report['signer_notices'] = signer_notice_inventory(builder, image, lock)
         queries |= rust_inventory(lock.decode())
     elif kind in ('ingress', 'egress'):
         source, destination = (('ingress.py', '/app/ingress.py') if kind == 'ingress'

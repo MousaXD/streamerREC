@@ -14,7 +14,7 @@ All existing license, reachable-source privacy and no-cost review gates remain.
    not a security clearance. Record the exact reviewed bytes:
 
    ```sh
-   python3 scripts/verify_release_evidence.py --require-native --reviewed "$INVENTORY_DIR" --revision "$REVIEWED_SHA"
+   python3 scripts/verify_release_evidence.py --require-native --require-signer-native --reviewed "$INVENTORY_DIR" --revision "$REVIEWED_SHA"
    ```
 
    This prints the length-framed, domain-separated SHA-256 of the four inventory
@@ -36,9 +36,16 @@ All existing license, reachable-source privacy and no-cost review gates remain.
    when mapped); mapped device/inode, regular type and bounded stable bytes
    are verified inside the isolated Linux image. A system zstd hash does not
    identify or fix the separately statically bundled curl-cffi zstd. These
-   hashes do not establish the entire dynamic-library closure. Historical
+   hashes do not establish the entire dynamic-library closure. New signer
+   inventories additionally bind the locked registry archive hashes, extracted
+   QuickJS-NG/AWS-LC version-header hashes and native version strings, and
+   the exact license index plus every indexed notice hash in builder/runtime.
+   These are selected source and notice observations, not complete native
+   linkage or license clearance; the executable hash remains separate.
+   Historical
    schema-1 inventories can still be inspected without `--require-native`,
-   but the current manual publication workflow requires the new evidence.
+   or without `--require-signer-native` for old signer bundles, but the current
+   manual publication workflow requires both checks.
    The expected
    OCI labels change local image IDs, so the comparison does not equate those
    IDs or prove all image layers reproducible. Any observed drift, even a newly

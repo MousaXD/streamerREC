@@ -89,6 +89,23 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'differs'):
             self.compare()
 
+    def test_signer_native_source_and_notice_gate_rejects_missing_or_changed_evidence(self):
+        with self.assertRaisesRegex(ValueError,'Missing signer native'):
+            gate.load_bundle(self.reviewed,REVISION,require_signer_native=True)
+        row=report('signer')
+        for name,version,native in (('rquickjs-sys','0.15.0','0.18.0'),('aws-lc-sys','0.47.0','5.12.0')):
+            row['public_package_versions'].append(['crates.io',name,version])
+            row.setdefault('signer_native_source',{})[name]={'crate_version':version,'native_version':native,'crate_sha256':'a'*64,'source_header_sha256':'b'*64}
+        row['osv'].update(checked=3,total=3)
+        row['signer_notices']={'index_sha256':'c'*64,'registry_packages':2,'notice_files':2,'notice_bytes':10,'notice_gaps':[],'distribution_approved':False}
+        self.write(self.reviewed,row);self.write(self.actual,row)
+        digest=gate.load_bundle(self.reviewed,REVISION,require_signer_native=True)[1]
+        gate.compare(self.reviewed,self.actual,REVISION,digest,require_signer_native=True)
+        row['signer_native_source']['rquickjs-sys']['source_header_sha256']='d'*64;self.write(self.actual,row)
+        with self.assertRaisesRegex(ValueError,'differs'):gate.compare(self.reviewed,self.actual,REVISION,digest,require_signer_native=True)
+        del row['signer_notices'];self.write(self.actual,row)
+        with self.assertRaisesRegex(ValueError,'notice evidence'):gate.compare(self.reviewed,self.actual,REVISION,digest,require_signer_native=True)
+
     def test_native_binary_drift_rejected_even_when_versions_unchanged(self):
         row = report('recorder')
         row['native_runtime_file_sha256'] = {k: 'c' * 64 for k in ('python', 'ssl_extension',

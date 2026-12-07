@@ -1,6 +1,13 @@
 """Offline acceptance tests for exact-image and package advisory evidence."""
 import json
 import hashlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -118,6 +125,53 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 '''
         self.assertEqual(audit.rust_inventory(lock), {('crates.io', 'serde_json', '1.0.157')})
+
+    def test_signer_native_source_checks_actual_archive_and_extracted_header(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder); registry=root/'registry';cache=registry/'cache'/'index.crates.io-fixture';cache.mkdir(parents=True)
+            headers={'rquickjs-sys':b'#define QJS_VERSION_MAJOR 0\n#define QJS_VERSION_MINOR 18\n#define QJS_VERSION_PATCH 0\n',
+                     'aws-lc-sys':b'#define AWSLC_VERSION_NUMBER_STRING "5.12.0"\n'}
+            lock='';extracted=[]
+            for name,relative in audit.SIGNER_NATIVE_HEADERS.items():
+                stem=name+'-1.0.0';raw=headers[name];archive=cache/(stem+'.crate')
+                with tarfile.open(archive,'w:gz') as t:
+                    member=tarfile.TarInfo(stem+'/'+relative);member.size=len(raw);t.addfile(member,io.BytesIO(raw))
+                path=registry/'src'/cache.name/stem/relative;path.parent.mkdir(parents=True);path.write_bytes(raw);extracted.append(path)
+                lock+=f'[[package]]\nname="{name}"\nversion="1.0.0"\nsource="registry+https://github.com/rust-lang/crates.io-index"\nchecksum="{hashlib.sha256(archive.read_bytes()).hexdigest()}"\n'
+            def probe(image,exe,*args):
+                self.assertEqual(exe,'python3')
+                return subprocess.check_output([sys.executable,*args],env={**os.environ,'CARGO_HOME':folder},stderr=subprocess.DEVNULL,timeout=5,text=True)
+            with patch.object(audit,'in_image',side_effect=probe):
+                result=audit.signer_native_source_inventory('fixture',lock.encode())
+                self.assertEqual({k:v['native_version'] for k,v in result.items()},{'rquickjs-sys':'0.18.0','aws-lc-sys':'5.12.0'})
+                extracted[0].write_bytes(b'changed')
+                with self.assertRaises(subprocess.CalledProcessError):audit.signer_native_source_inventory('fixture',lock.encode())
+                extracted[0].write_bytes(headers['rquickjs-sys'])
+                next(cache.glob('rquickjs-sys-*.crate')).write_bytes(b'changed')
+                with self.assertRaises(subprocess.CalledProcessError):audit.signer_native_source_inventory('fixture',lock.encode())
+
+    def test_signer_notice_index_binds_every_builder_and_runtime_file(self):
+        lock=b'[[package]]\nname="fixture"\nversion="1"\nchecksum="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n'
+        index={'distribution_approved':False,'lock_sha256':hashlib.sha256(lock).hexdigest(),
+               'registry_packages':1,'notice_files':1,'notice_bytes':3,'notice_gaps':[],
+               'packages':[{'package':'fixture','version':'1','registry_checksum':'a'*64,
+                            'files':[{'path':'LICENSE','bytes':3,'sha256':hashlib.sha256(b'MIT').hexdigest()}]}]}
+        raw=json.dumps(index)
+        def digests(image,paths):
+            return {p:hashlib.sha256(raw.encode() if p.endswith('INDEX.json') else b'MIT').hexdigest() for p in paths}
+        with patch.object(audit,'in_image',return_value=raw),patch.object(audit,'digest_files',side_effect=digests) as digest:
+            result=audit.signer_notice_inventory('builder','runtime',lock)
+            self.assertEqual(result['notice_files'],1);self.assertFalse(result['distribution_approved']);self.assertEqual(digest.call_count,2)
+        def altered(image,paths):
+            result=digests(image,paths)
+            if image=='runtime':result[paths[-1]]='0'*64
+            return result
+        with patch.object(audit,'in_image',return_value=raw),patch.object(audit,'digest_files',side_effect=altered):
+            with self.assertRaisesRegex(ValueError,'indexed bytes'):audit.signer_notice_inventory('builder','runtime',lock)
+        index['packages'][0]['files'][0]['path']='../foreign'
+        with patch.object(audit,'in_image',return_value=json.dumps(index)),patch.object(audit,'digest_files') as digest:
+            with self.assertRaisesRegex(ValueError,'notice path'):audit.signer_notice_inventory('builder','runtime',lock)
+            digest.assert_not_called()
 
     def test_native_observations_are_bounded_and_separate_from_package_queries(self):
         identity = 'sha256:' + '1' * 64

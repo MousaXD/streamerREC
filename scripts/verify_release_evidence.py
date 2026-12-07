@@ -39,7 +39,7 @@ def read_json(path):
     return json.loads(raw, object_pairs_hook=unique), raw
 
 
-def validate(row, kind, revision, *, require_native=False):
+def validate(row, kind, revision, *, require_native=False, require_signer_native=False):
     if (not isinstance(row, dict) or type(row.get('schema')) is not int
             or row['schema'] != 1 or row.get('kind') != kind
             or row.get('revision') != revision
@@ -102,6 +102,29 @@ def validate(row, kind, revision, *, require_native=False):
                 or not HASH.fullmatch(str(built.get('/src/Cargo.lock', '')))
                 or built.get('/src/target/release/ttl-live-api') != files['/usr/local/bin/ttl-live-api']):
             raise ValueError('Signer executable not bound to builder')
+        if require_signer_native or 'signer_native_source' in row or 'signer_notices' in row:
+            native=row.get('signer_native_source')
+            if not isinstance(native,dict) or set(native)!={'rquickjs-sys','aws-lc-sys'}:
+                raise ValueError('Missing signer native source evidence')
+            for name,component in native.items():
+                if (not isinstance(component,dict) or set(component)!={'crate_version','crate_sha256','native_version','source_header_sha256'}
+                        or not isinstance(component['crate_version'],str)
+                        or ('crates.io',name,component['crate_version']) not in identities
+                        or not isinstance(component['native_version'],str)
+                        or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',component['native_version'])
+                        or any(not isinstance(component[k],str) or not HASH.fullmatch(component[k]) for k in ('crate_sha256','source_header_sha256'))):
+                    raise ValueError('Invalid signer native source evidence')
+            notices=row.get('signer_notices')
+            if (not isinstance(notices,dict) or set(notices)!={'index_sha256','registry_packages','notice_files','notice_bytes','notice_gaps','distribution_approved'}
+                    or notices['distribution_approved'] is not False or not HASH.fullmatch(str(notices['index_sha256']))
+                    or any(type(notices[k]) is not int or not 0<notices[k]<=limit for k,limit in
+                           (('registry_packages',MAX_PACKAGES),('notice_files',1000),('notice_bytes',8*1024*1024)))
+                    or not isinstance(notices['notice_gaps'],list) or len(notices['notice_gaps'])>notices['registry_packages']
+                    or any(not isinstance(g,str) or not re.fullmatch(r'[A-Za-z0-9_.+\-]{1,256}',g) for g in notices['notice_gaps'])
+                    or len(set(notices['notice_gaps']))!=len(notices['notice_gaps'])):
+                raise ValueError('Missing or invalid signer notice evidence')
+    elif 'signer_native_source' in row or 'signer_notices' in row:
+        raise ValueError('Unexpected signer evidence on non-signer image')
     osv = row.get('osv')
     if (not isinstance(osv, dict) or osv.get('complete') is not True
             or type(osv.get('checked')) is not int or type(osv.get('total')) is not int
@@ -121,24 +144,24 @@ def validate(row, kind, revision, *, require_native=False):
         matched.add(ident)
 
 
-def load_bundle(directory, revision, *, require_native=False):
+def load_bundle(directory, revision, *, require_native=False, require_signer_native=False):
     if not REV.fullmatch(revision):
         raise ValueError('Exact reviewed revision required')
     reports, digest = {}, hashlib.sha256()
     for kind in KINDS:
         row, raw = read_json(directory / (kind + '-inventory.json'))
-        validate(row, kind, revision, require_native=require_native)
+        validate(row, kind, revision, require_native=require_native, require_signer_native=require_signer_native)
         reports[kind] = row
         # Domain-separated, length-framed exact bytes, including image IDs.
         digest.update(kind.encode('ascii') + b'\0' + len(raw).to_bytes(8, 'big') + raw)
     return reports, digest.hexdigest()
 
 
-def compare(reviewed, actual, revision, approved, *, require_native=False):
-    prior, digest = load_bundle(reviewed, revision, require_native=require_native)
+def compare(reviewed, actual, revision, approved, *, require_native=False, require_signer_native=False):
+    prior, digest = load_bundle(reviewed, revision, require_native=require_native, require_signer_native=require_signer_native)
     if not HASH.fullmatch(approved) or approved != digest:
         raise ValueError('Reviewed inventory bundle digest mismatch')
-    current, current_digest = load_bundle(actual, revision, require_native=require_native)
+    current, current_digest = load_bundle(actual, revision, require_native=require_native, require_signer_native=require_signer_native)
     for kind in KINDS:
         # OCI publication labels legitimately change image IDs. Compare all
         # observed evidence except image IDs; no claim of full layer equality.
@@ -158,13 +181,14 @@ def main():
     parser.add_argument('--actual', type=Path)
     parser.add_argument('--approved-digest')
     parser.add_argument('--require-native', action='store_true', help='Require selected mapped libraries and native identities in new review bundles')
+    parser.add_argument('--require-signer-native', action='store_true', help='Require new signer native source and notice identities')
     args = parser.parse_args()
     try:
         if args.actual is None and args.approved_digest is None:
-            print(load_bundle(args.reviewed, args.revision, require_native=args.require_native)[1])
+            print(load_bundle(args.reviewed, args.revision, require_native=args.require_native, require_signer_native=args.require_signer_native)[1])
         elif args.actual is not None and args.approved_digest is not None:
             print(json.dumps(compare(args.reviewed, args.actual, args.revision, args.approved_digest,
-                                     require_native=args.require_native), sort_keys=True))
+                                     require_native=args.require_native, require_signer_native=args.require_signer_native), sort_keys=True))
         else:
             raise ValueError('Actual bundle and approved digest must be supplied together')
     except (ValueError, OSError, TypeError, RecursionError) as error:
