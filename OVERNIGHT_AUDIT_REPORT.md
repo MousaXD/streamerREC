@@ -56,6 +56,14 @@ The hardened middleware parsed attacker-supplied Origin/Referer without handling
 
 Validation: all 9 API security tests passed in a disposable offline runtime container, including malformed Origin, TLS-terminated same authority, and oversized bounded reads. No production requests, account data or settings used.
 
+## Phase F — preserve measured like intervals when clipping
+
+Commit identifier: `Preserve millisecond precision in engagement analytics`.
+
+The canonical like sampler stores milliseconds, but binary floating-point subtraction rejected some exact coverage-limit intervals and clipping rounded observations to tenths of seconds, sometimes turning an unobserved gap into a measured interval. `live_features.py` now compares elapsed integer milliseconds and shifts clipped observations by a common millisecond offset. Measured zero remains zero; missing intervals remain missing. Previously rounded historical clips cannot regain lost precision. No provider or analytics schema change.
+
+Validation: 3 new precision tests and 22 existing like, engagement and live-feature tests passed with the isolated runtime dependencies. No fabricated or live provider data was used.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.

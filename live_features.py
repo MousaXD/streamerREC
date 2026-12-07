@@ -95,15 +95,21 @@ def like_analytics(samples: list, interval: float) -> dict:
     missing intervals are not attributed to a particular moment.
     """
     windows = []
+    covered_ms = 0
     for a, b in zip(samples, samples[1:]):
-        elapsed = b['seconds'] - a['seconds']
+        # Like observations are stored on millisecond boundaries. Compare
+        # those boundaries exactly so floating-point subtraction cannot turn
+        # an interval at the coverage limit into a missing interval.
+        elapsed_ms = round(b['seconds'] * 1000) - round(a['seconds'] * 1000)
         delta = b['total'] - a['total']
         if (a['room_id'] != b['room_id'] or a.get('field', 'like_count') != b.get('field', 'like_count')
-                or not 0 < elapsed <= interval * 2 or delta < 0):
+                or not 0 < elapsed_ms <= interval * 2000 or delta < 0):
             continue
+        elapsed = elapsed_ms / 1000
+        covered_ms += elapsed_ms
         windows.append({'start': a['seconds'], 'end': b['seconds'], 'likes': delta,
                         'per_second': delta / elapsed, 'per_minute': delta * 60 / elapsed})
-    covered = sum(w['end'] - w['start'] for w in windows)
+    covered = covered_ms / 1000
     likes = sum(w['likes'] for w in windows)
     peak = max(windows, key=lambda w: w['per_minute'], default=None)
     return {'observations': len(samples), 'windows': windows, 'covered_seconds': covered,
@@ -182,7 +188,12 @@ def compare_room_user_totals(samples: list, gauges: list) -> dict:
 
 
 def clip_samples(samples: list, start: float, end: float) -> list:
-    return [{**s, 'seconds': round(s['seconds'] - start, 1)} for s in samples if start <= s['seconds'] <= end]
+    # Shift every included observation by the same millisecond offset.
+    # Rounding likes to tenths would distort rates and can collapse a gap
+    # just beyond the coverage limit into an apparently measured interval.
+    offset_ms = round(start * 1000)
+    return [{**s, 'seconds': (round(s['seconds'] * 1000) - offset_ms) / 1000}
+            for s in samples if start <= s['seconds'] <= end]
 
 
 def scoped_cookie_text(platform: str, cookies: list[dict]) -> str:
