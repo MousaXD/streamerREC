@@ -428,6 +428,37 @@ class UploadBodyLimitMiddleware:
                 self.active -= 1
 
 
+class MediaAdmissionMiddleware:
+    """Bound media requests through preflight, streaming and disconnect.
+
+    Slow clients retain file descriptors or prefetched remote range buffers.
+    Reserve application capacity for non-media requests even for self-hosted
+    ASGI servers without the canonical Uvicorn concurrency setting.
+    """
+    def __init__(self, app, *, slots=12):
+        self.app = app
+        self.slots = slots
+        self.active = 0
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        root = scope.get("root_path", "").rstrip("/")
+        if root and path.startswith(root + "/"):
+            path = path[len(root):]
+        if (scope["type"] != "http" or scope.get("method") not in ("GET", "HEAD")
+                or not re.fullmatch(r"/api/(?:preview|download)/[^/]+/?", path)):
+            return await self.app(scope, receive, send)
+        # No suspension between admission and increment: one ASGI event loop.
+        if self.active >= self.slots:
+            return await JSONResponse({"detail": "Too many concurrent media streams; retry shortly"},
+                                      status_code=503, headers={"Retry-After": "2", "Cache-Control": "no-store"})(scope, receive, send)
+        self.active += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.active -= 1
+
+
 async def _bounded_request_body(request, limit, too_large):
     """Read a capability-authorized stream with absolute time/size limits."""
     body = bytearray()
@@ -443,7 +474,8 @@ async def _bounded_request_body(request, limit, too_large):
 
 
 # Authentication is outermost (apart from the trusted-host check), so rejected
-# sessions cannot occupy the upload admission pool or force body buffering.
+# sessions cannot occupy the upload/media admission pools or force body buffering.
+app.add_middleware(MediaAdmissionMiddleware)
 app.add_middleware(UploadBodyLimitMiddleware)
 app.add_middleware(AuthMiddleware)
 if HARDENED:
