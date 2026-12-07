@@ -264,18 +264,28 @@ def _is_auth_exempt(method: str, path: str) -> bool:
     return False
 
 
+def _origin_authority_ok(request: Request) -> bool:
+    origin = request.headers.get("origin") or request.headers.get("referer") or ""
+    if not origin:
+        return True  # non-browser client
+    try:
+        parsed = urlparse(origin)
+        # Keep authority-based compatibility with a trusted TLS terminator,
+        # but reject malformed URLs rather than raising from middleware.
+        _ = parsed.port  # accessing this validates malformed or out-of-range ports
+        return (parsed.scheme in ("http", "https") and parsed.hostname is not None
+                and parsed.username is None and parsed.password is None
+                and parsed.netloc == request.url.netloc)
+    except (ValueError, TypeError):
+        return False
+
+
 def _client_origin_ok(request: Request) -> bool:
     if request.method in ("GET", "HEAD", "OPTIONS"):
         return True
     if not request.cookies.get("streamrec_session"):
         return True  # Bearer-token or guest clients carry no cookie
-    origin = request.headers.get("origin") or request.headers.get("referer") or ""
-    if not origin:
-        return True  # non-browser client
-    try:
-        return urlparse(origin).netloc == request.url.netloc
-    except Exception:
-        return False
+    return _origin_authority_ok(request)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -287,8 +297,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             # not by a browser cookie. The endpoint independently checks that capability.
             pairing = path == "/api/platform-accounts/connect" and method == "POST"
             if HARDENED and not pairing and method not in ("GET", "HEAD", "OPTIONS"):
-                origin = request.headers.get("origin") or request.headers.get("referer")
-                if (origin and urlparse(origin).netloc != request.url.netloc) or request.headers.get("sec-fetch-site") == "cross-site":
+                if not _origin_authority_ok(request) or request.headers.get("sec-fetch-site") == "cross-site":
                     return JSONResponse({"detail": "Cross-origin request rejected"}, status_code=403)
             if not pairing and not _is_auth_exempt(method, path):
                 acc = _load_account()
@@ -6501,7 +6510,7 @@ MAX_COOKIES_SIZE = 5 * 1024 * 1024   # 5 MiB — cookies files are tiny in pract
 
 @app.post("/api/cookies/upload")
 async def upload_cookies(file: UploadFile = File(...)):
-    content = await file.read()
+    content = await file.read(MAX_COOKIES_SIZE + 1)
     if not content:
         raise HTTPException(400, "Empty file")
     if len(content) > MAX_COOKIES_SIZE:
@@ -7575,7 +7584,7 @@ async def upload_avatar(file: UploadFile = File(...)):
     if not acc:
         raise HTTPException(404, "No account exists")
 
-    content = await file.read()
+    content = await file.read(MAX_AVATAR_SIZE + 1)
     if not content:
         raise HTTPException(400, "Empty file")
     if len(content) > MAX_AVATAR_SIZE:

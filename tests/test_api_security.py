@@ -14,6 +14,36 @@ def request(headers):
 
 
 class ApiSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_malformed_origins_fail_closed_in_hardened_middleware(self):
+        for origin in (b'http://[', b'null', b'ftp://localhost', b'http://evil.example', b'http://localhost:99999', b'http://user@localhost'):
+            with self.subTest(origin=origin):
+                req = Request({'type':'http','method':'POST','path':'/api/account/logout','headers':[(b'host',b'localhost'),(b'origin',origin)],'scheme':'http','server':('localhost',80)})
+                handler=AsyncMock(return_value=Response())
+                with patch.object(main,'HARDENED',True):
+                    response=await main.AuthMiddleware(main.app).dispatch(req,handler)
+                self.assertEqual(response.status_code,403)
+                handler.assert_not_awaited()
+
+    async def test_trusted_authority_accepts_tls_termination_and_native_clients(self):
+        for headers in ([],[(b'origin',b'https://localhost:8080')],[(b'referer',b'https://localhost:8080/settings')]):
+            req=Request({'type':'http','method':'POST','path':'/api/account/logout','headers':[(b'host',b'localhost:8080'),*headers],'scheme':'http','server':('localhost',8080)})
+            handler=AsyncMock(return_value=Response())
+            with patch.object(main,'HARDENED',True):
+                response=await main.AuthMiddleware(main.app).dispatch(req,handler)
+            self.assertEqual(response.status_code,200)
+            handler.assert_awaited_once()
+
+    async def test_upload_endpoints_bound_read_before_rejecting_oversized_file(self):
+        for endpoint,limit in ((main.upload_cookies,main.MAX_COOKIES_SIZE),(main.upload_avatar,main.MAX_AVATAR_SIZE)):
+            file=AsyncMock()
+            file.read.return_value=b'x'*(limit+1)
+            with patch.object(main,'_load_account',return_value={'username':'fixture'}), patch.object(main,'_save_account') as save:
+                with self.assertRaises(main.HTTPException) as error:
+                    await endpoint(file)
+            self.assertEqual(error.exception.status_code,413)
+            file.read.assert_awaited_once_with(limit+1)
+            save.assert_not_called()
+
     async def test_operations_status_is_protected_and_contains_only_summary(self):
         path = "/api/operations/status"
         self.assertFalse(main._is_auth_exempt("GET", path))

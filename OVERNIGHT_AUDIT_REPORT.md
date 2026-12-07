@@ -48,6 +48,14 @@ Commit identifier: `Release stalled and closed ingress connections`.
 
 Validation: all 6 synthetic ingress tests passed on the host, covering EOF, half-close, cancellation, idle, blocked write and blocked shutdown. No network service was contacted. No schema change; ingress image needs separate operator-controlled build/replacement to activate.
 
+## Phase G — reject malformed origins and bound upload reads
+
+Commit identifier: `Reject malformed browser origins and bound upload reads`.
+
+The hardened middleware parsed attacker-supplied Origin/Referer without handling URL parse failures. It now shares an authority validation helper with cookie-authenticated requests; malformed URLs, userinfo, invalid ports, non-HTTP schemes and foreign authorities fail closed. Native clients without Origin/Referer and same-authority TLS termination retain their prior behavior. Cookie and avatar uploads now read at most their existing size limit plus one byte, instead of materializing an arbitrary spooled upload in memory before rejecting it. This does not impose a transport-level multipart size cap, so oversized requests can still consume temporary disk before endpoint validation.
+
+Validation: all 9 API security tests passed in a disposable offline runtime container, including malformed Origin, TLS-terminated same authority, and oversized bounded reads. No production requests, account data or settings used.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.
