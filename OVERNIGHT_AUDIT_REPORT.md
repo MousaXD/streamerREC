@@ -40,6 +40,14 @@ The restart and collision fallback paths indexed private `.capture-*` media dire
 
 Validation: 64 capture/recovery/evidence/remux tests passed using isolated runtime dependencies (including real FFmpeg on synthetic FLV); final ownership (27) and backup API (30) regression tests passed. Both synthetic browser smoke tests passed, including stale candidate, cancellation, session invalidation and mixed backup selection. No production media was inspected or changed. Historical records without sufficient journal evidence or with occupied destinations require manual review; a retained staging link after export/cleanup failure can continue consuming disk space. No schema migration.
 
+## Phase G/J — bound ingress connection lifetime
+
+Commit identifier: `Release stalled and closed ingress connections`.
+
+`ingress.py` previously waited for both relay directions after upstream EOF, allowing an idle client to hold one of the 64 connection slots indefinitely. It also waited for serial socket shutdown without a deadline. The relay now releases upstream-closed sessions promptly, preserves client half-close and response bytes, bounds stalled writes (120 seconds), idle sessions (600 seconds), and concurrent shutdown (5 seconds), and aborts transport on timed-out close. The idle allowance exceeds the existing five-minute backup range-read budget. These bounds may disconnect exceptionally slow or idle clients; no production ingress restart occurred.
+
+Validation: all 6 synthetic ingress tests passed on the host, covering EOF, half-close, cancellation, idle, blocked write and blocked shutdown. No network service was contacted. No schema change; ingress image needs separate operator-controlled build/replacement to activate.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.
