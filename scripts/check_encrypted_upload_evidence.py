@@ -92,17 +92,12 @@ def scoped_receipt_commitment(receipt_digest, scope_digest):
                                   + bytes.fromhex(scope_digest)).hexdigest()
 
 
-def validate_mapping(receipt, manifest, observation, expected, scope, scope_digest, *, not_before):
-    require(timestamp(not_before) and isinstance(scope_digest,str) and SHA.fullmatch(scope_digest) is not None)
-    for bundle in (manifest, observation):
-        require(bundle.get('scope_sha256') == scope_digest
-                and bundle.get('namespace_id') == scope['namespace_id'])
+def validate_mapping(receipt, manifest, expected, scope, scope_digest):
+    require(isinstance(scope_digest,str) and SHA.fullmatch(scope_digest) is not None)
+    require(manifest.get('scope_sha256') == scope_digest
+            and manifest.get('namespace_id') == scope['namespace_id'])
     require(manifest['root_id'] == scope['root_id']
             and manifest.get('mapping_profile_sha256') == scope['mapping_profile_sha256'])
-    require(observation.get('collector_principal') == scope['collector_principal']
-            and observation.get('collection_method') == 'drive_v3_files_get'
-            and timestamp(observation.get('started_at'))
-            and max(not_before,manifest['completed_at']) <= observation['started_at'] <= observation['observed_at'])
     mapping = manifest.get('mapping')
     require(isinstance(mapping,list) and len(mapping) == 2)
     roles = {row['id']:row['role'] for row in manifest['objects']}
@@ -118,6 +113,15 @@ def validate_mapping(receipt, manifest, observation, expected, scope, scope_dige
         ids = row['object_ids']
         require(isinstance(ids,list) and 0 < len(ids) <= MAX_OBJECTS and all(valid_id(i) for i in ids))
         require(len(set(ids)) == len(ids) and set(ids) == {i for i in expected if roles[i] == role})
+
+
+def validate_collection(manifest, observation, scope, scope_digest, *, not_before):
+    require(timestamp(not_before) and observation.get('scope_sha256') == scope_digest
+            and observation.get('namespace_id') == scope['namespace_id'])
+    require(observation.get('collector_principal') == scope['collector_principal']
+            and observation.get('collection_method') == 'drive_v3_files_get'
+            and timestamp(observation.get('started_at'))
+            and max(not_before,manifest['completed_at']) <= observation['started_at'] <= observation['observed_at'])
     # Every observation is explicitly tied to an exact requested provider ID
     # and its own collection time, not just a batch-completion timestamp.
     for row in observation['files']:
@@ -159,8 +163,7 @@ def compare(receipt_path, manifest_path, observation_path, *, manifest_digest, o
                           now=now, max_age=max_age)
 
 
-def compare_values(receipt, receipt_digest, manifest, manifest_digest, observation, *, now, max_age,
-                   scope=None, scope_digest=None, not_before=None):
+def validate_manifest(receipt, receipt_digest, manifest, *, scope=None, scope_digest=None):
     require(isinstance(receipt, dict))
     for name, digest, size in (('media', 'md5', 'bytes'), ('metadata', 'metadata_md5', 'metadata_bytes')):
         require(isinstance(receipt.get(name), str) and 0 < len(receipt[name]) <= 1024
@@ -170,25 +173,18 @@ def compare_values(receipt, receipt_digest, manifest, manifest_digest, observati
     require(isinstance(manifest, dict) and type(manifest.get('schema')) is int and manifest['schema'] == schema
             and manifest.get('receipt_sha256') == receipt_digest and manifest.get('complete_object_set') is True
             and valid_id(manifest.get('root_id')) and timestamp(manifest.get('completed_at')))
-    require(isinstance(observation, dict) and type(observation.get('schema')) is int and observation['schema'] == schema
-            and observation.get('manifest_sha256') == manifest_digest and timestamp(observation.get('observed_at')))
-    current = int(time.time()) if now is None else now
-    require(timestamp(current) and manifest['completed_at'] <= observation['observed_at'] <= current
-            and current - observation['observed_at'] <= max_age)
-    expected, observed, roles = {}, {}, set()
-    for bundle, key, target in ((manifest, 'objects', expected), (observation, 'files', observed)):
-        rows = bundle.get(key)
-        require(isinstance(rows, list) and 0 < len(rows) <= MAX_OBJECTS)
-        for row in rows:
-            entry = object_fields(row)
-            require(entry['id'] not in target)
-            target[entry['id']] = entry
-            if key == 'objects':
-                role = row.get('role')
-                require(role in ('media', 'metadata', 'ancillary', 'folder'))
-                require((role == 'folder') == (entry['mimeType'] == FOLDER))
-                roles.add(role)
-    require({'media', 'metadata', 'folder'} <= roles and expected == observed)
+    expected, roles = {}, set()
+    rows = manifest.get('objects')
+    require(isinstance(rows,list) and 0 < len(rows) <= MAX_OBJECTS)
+    for row in rows:
+        entry=object_fields(row)
+        require(entry['id'] not in expected)
+        expected[entry['id']]=entry
+        role=row.get('role')
+        require(role in ('media','metadata','ancillary','folder'))
+        require((role=='folder') == (entry['mimeType']==FOLDER))
+        roles.add(role)
+    require({'media','metadata','folder'} <= roles)
     root = manifest['root_id']
     require(root in expected and expected[root]['mimeType'] == FOLDER)
     require(not any(parent in expected for parent in expected[root]['parents']))
@@ -205,7 +201,28 @@ def compare_values(receipt, receipt_digest, manifest, manifest_digest, observati
             object_id = parents[0]
     if scope is not None:
         validate_scope(scope,receipt_digest)
-        validate_mapping(receipt,manifest,observation,expected,scope,scope_digest,not_before=not_before)
+        validate_mapping(receipt,manifest,expected,scope,scope_digest)
+    return expected
+
+
+def compare_values(receipt, receipt_digest, manifest, manifest_digest, observation, *, now, max_age,
+                   scope=None, scope_digest=None, not_before=None):
+    expected = validate_manifest(receipt,receipt_digest,manifest,scope=scope,scope_digest=scope_digest)
+    schema = 2 if scope is not None else 1
+    require(isinstance(observation,dict) and type(observation.get('schema')) is int and observation['schema']==schema
+            and observation.get('manifest_sha256')==manifest_digest and timestamp(observation.get('observed_at')))
+    current=int(time.time()) if now is None else now
+    require(timestamp(current) and manifest['completed_at'] <= observation['observed_at'] <= current
+            and current-observation['observed_at']<=max_age)
+    rows=observation.get('files'); observed={}
+    require(isinstance(rows,list) and 0<len(rows)<=MAX_OBJECTS)
+    for row in rows:
+        entry=object_fields(row)
+        require(entry['id'] not in observed)
+        observed[entry['id']]=entry
+    require(expected==observed)
+    if scope is not None:
+        validate_collection(manifest,observation,scope,scope_digest,not_before=not_before)
     return {'comparison': 'matched_supplied_evidence', 'objects': len(expected),
             'cloud_durability': 'unknown', 'deletion_authorized': False}
 

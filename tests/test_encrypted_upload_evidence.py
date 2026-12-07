@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from scripts import check_encrypted_upload_evidence as evidence
 from scripts import upload_evidence_session as session
+from scripts import collect_upload_observation as collector
 
 
 class EncryptedUploadEvidenceTests(unittest.TestCase):
@@ -279,3 +280,73 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             with self.subTest(fault=fault),self.assertRaises(ValueError):attempt(p,o,**kw)
         # Legacy session can't accept scoped input, even when signed correctly.
         with self.assertRaises(ValueError):attempt(issue_scope=None)
+
+    @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL CLI needed for independent signature fixture')
+    def test_collector_adapter_authenticates_manifest_before_metadata_and_fences_identity(self):
+        root=self.receipt.parent; scope_path=root/'scope.json'; ledger=root/'collector.sqlite3'
+        scope={'schema':1,'provider':'google_drive_v3','namespace_id':'fixture_namespace',
+               'root_id':'vault','collector_principal':'fixture_collector','mapping_profile_sha256':'c'*64,
+               'receipt_sha256':self.plan['receipt_sha256'],'plaintext_sha256':{'media':'d'*64,'metadata':'e'*64}}
+        scope_digest=self.write(scope_path,scope)
+        plan={**self.plan,'schema':2,'scope_sha256':scope_digest,'namespace_id':scope['namespace_id'],
+              'mapping_profile_sha256':scope['mapping_profile_sha256'],
+              'mapping':[{'role':'media','plaintext_sha256':'d'*64,'plaintext_bytes':10,'object_ids':['video']},
+                         {'role':'metadata','plaintext_sha256':'e'*64,'plaintext_bytes':20,'object_ids':['sidecar']}]}
+        # Intentionally put a child before its ancestors in the signed file.
+        plan['objects']=list(reversed(plan['objects'])); self.write(self.manifest,plan)
+        keys={};pins=[]
+        def openssl(*values):
+            subprocess.run(['openssl',*map(str,values)],check=True,timeout=5,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for role in ('manifest','observation'):
+            priv=root/(role+'.pem');pub=root/(role+'.der');sig=root/(role+'.sig')
+            openssl('genpkey','-algorithm','ED25519','-out',priv);openssl('pkey','-in',priv,'-pubout','-outform','DER','-out',pub)
+            pins.append(hashlib.sha256(pub.read_bytes()).hexdigest());keys.update({role+'_key':pub,role+'_signature':sig})
+        challenge=session.issue(ledger,self.receipt,*pins,now=1000,ttl=60,scope_path=scope_path)['challenge']
+        def sign(role,path):
+            message=root/'message';message.write_bytes(b'StreamRec encrypted upload evidence v1\0'+role.encode()+b'\0'
+                +bytes.fromhex(challenge)+hashlib.sha256(path.read_bytes()).digest())
+            openssl('pkeyutl','-sign','-inkey',root/(role+'.pem'),'-rawin','-in',message,'-out',keys[role+'_signature'])
+        sign('manifest',self.manifest)
+        identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
+        objects={r['id']:evidence.object_fields(r) for r in plan['objects']}
+        class Adapter:
+            def __init__(self,fault=None):self.calls=[];self.identities=0;self.fault=fault
+            def identity(self,*,timeout):
+                self.identities+=1
+                return {**identity,'collector_principal':'other'} if (self.fault=='identity' or self.fault=='final_identity' and self.identities==2) else dict(identity)
+            def metadata(self,object_id,*,fields,timeout):
+                self.calls.append(object_id)
+                assert fields==collector.FIELDS and 0<timeout<=5
+                row={'identity':dict(identity),'requested_id':object_id,'redirected':False,'http_status':200,'file':copy.deepcopy(objects[object_id])}
+                if self.fault=='redirect':row['redirected']=True
+                if self.fault=='status':row['http_status']=403
+                if self.fault=='response_identity':row['identity']['namespace_id']='other'
+                if self.fault=='requested_id':row['requested_id']='other'
+                if self.fault=='root':row['file']['name']='foreign'
+                return row
+        def collect(adapter,**overrides):
+            args=dict(challenge=challenge,scope_digest=scope_digest,manifest_key=keys['manifest_key'],manifest_fingerprint=pins[0],
+                      manifest_signature=keys['manifest_signature'],issued=1000,expires=1060,adapter=adapter,clock=lambda:1010)
+            return collector.collect(self.receipt,self.manifest,scope_path,**{**args,**overrides})
+        for overrides in ({'manifest_fingerprint':'0'*64},{'challenge':'0'*64},{'scope_digest':'0'*64},{'clock':lambda:1061}):
+            adapter=Adapter()
+            with self.assertRaises(ValueError):collect(adapter,**overrides)
+            self.assertEqual((adapter.identities,adapter.calls),(0,[]))
+        for fault in ('identity','redirect','status','response_identity','requested_id','root','final_identity'):
+            adapter=Adapter(fault)
+            with self.subTest(fault=fault),self.assertRaises(ValueError):collect(adapter)
+            self.assertEqual(len(adapter.calls),0 if fault=='identity' else 5 if fault=='final_identity' else 1)
+        adapter=Adapter(); elapsed=[0]
+        def slow_identity(*,timeout):
+            elapsed[0]+=6
+            return identity
+        adapter.identity=slow_identity
+        with self.assertRaises(ValueError):collect(adapter,monotonic=lambda:elapsed[0])
+        self.assertEqual(adapter.calls,[])
+        adapter=Adapter();observation=collect(adapter)
+        self.assertEqual(adapter.calls[:2],['vault','nested']);self.assertEqual(len(adapter.calls),5)
+        self.assertEqual(adapter.identities,2)
+        self.write(self.observation,observation);sign('observation',self.observation)
+        result=session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,scope_path=scope_path,now=1020,**keys)
+        self.assertEqual(result,{'comparison':'matched_scoped_authenticated_statements','objects':5,'cloud_durability':'unknown','deletion_authorized':False})
+        with self.assertRaises(ValueError):session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,scope_path=scope_path,now=1020,**keys)

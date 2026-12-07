@@ -205,3 +205,26 @@ collector authentication, key custody, and completeness of ancillary vault
 objects. No real provider requests, media reads, credentials, signing keys,
 or automatic deletion path are introduced. Never fabricate a scope from
 untrusted evidence or use the old unscoped mode as a scoped-session fallback.
+
+## Collector adapter boundary (no provider implementation)
+
+`scripts.collect_upload_observation.collect` prepares an unsigned schema-2
+observation from a separately reviewed adapter. Its scope digest, challenge,
+uploader pin and issue/expiry window must arrive from the trusted verifier,
+not from the uploader. It authenticates the exact uploader manifest, verifies
+the complete declared ancestry and mapping against the verifier's scope, and
+only then calls the adapter. The adapter must obtain the expected provider,
+namespace and collector principal from an actual independently authenticated
+context. The interface accepts no endpoint URL or credential. It requests only
+the fixed metadata fields of declared IDs in parent-first order, checks the
+identity and exact requested ID on each response, refuses redirects/non-200
+responses, checks each object's expected metadata, and rechecks identity at
+the end. Calls receive a maximum five-second timeout within the monotonic and
+wall-clock session window; a trusted adapter must enforce timeouts and metadata
+only access itself. A malicious or kernel-blocked adapter cannot be made safe
+by this interface. No partial observation is returned on failure. Independent
+collector signing and the existing verifier session consumption are still
+required. The synthetic adapter exercises this boundary, but is not a provider
+authentication implementation or a remote durability attestation. No real
+provider requests or content reads are introduced; never deploy a mock adapter
+as a trust source or grant it live credentials without separate owner review.
