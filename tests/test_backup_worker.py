@@ -185,7 +185,10 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
                 client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
                 with client.makefile('rb') as stream:return json.loads(stream.readline())
-        def execute(req):return blocked(0 if req['op']=='sync' else 1,{'fixture':True})
+        original_execute=self.worker.execute
+        def execute(req):
+            if req['op']=='discard_stage':return original_execute(req)
+            return blocked(0 if req['op']=='sync' else 1,{'fixture':True})
         def read(ref,offset,count):return blocked(3+offset,{'data':'fixture'})
         results=[];errors=[];clients=[]
         def launch(req,index):
@@ -209,6 +212,13 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 launch({'op':'read_range','ref':{},'offset':1,'count':1},4)
                 launch({'op':'worker_status'},5)
                 self.assertFalse(send({'op':'browse'})['ok'])
+                # The explicitly named, regular single-link staged token is
+                # reclaimable even with every ordinary work slot occupied.
+                self.stage.mkdir();token='a'*32
+                staged=self.stage/(token+'.media');staged.write_bytes(b'x'*4096)
+                unrelated=self.stage/('b'*32+'.media');unrelated.write_bytes(b'keep')
+                self.assertEqual(send({'op':'discard_stage','token':token}),{'ok':True})
+                self.assertFalse(staged.exists());self.assertEqual(unrelated.read_bytes(),b'keep')
                 for _ in range(3):
                     self.assertTrue(send({'op':'ping'})['ok'])
                     status=send({'op':'worker_status'})
@@ -221,6 +231,83 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 server.shutdown();thread.join(3)
             self.assertFalse(errors);self.assertEqual(len(results),6)
             self.assertTrue(all(result['ok'] for result in results))
+
+    def test_discard_stage_cannot_race_restore_and_retries_after_release(self):
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'staging-lock.sock';token='c'*32
+        self.stage.mkdir();path=self.stage/(token+'.media')
+        started=threading.Event();release=threading.Event();results=[];errors=[]
+        original=self.worker.execute
+        def execute(req):
+            if req['op']=='restore':
+                started.set()
+                if not release.wait(5):raise RuntimeError('fixture deadline')
+                path.write_bytes(b'fixture media')
+                return {'restored':True}
+            return original(req)
+        def send(req):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        def restore():
+            try:results.append(send({'op':'restore','token':token}))
+            except Exception as exc:errors.append(exc)
+        with BoundedBackupServer(str(sock),Handler) as server,patch.object(self.worker,'execute',side_effect=execute):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            client=threading.Thread(target=restore,daemon=True);client.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertIn('staging is busy',send({'op':'discard_stage','token':token})['error'])
+                self.assertFalse(path.exists())
+                release.set();client.join(3)
+                self.assertFalse(errors);self.assertEqual(results,[{'ok':True,'restored':True}])
+                self.assertEqual(path.read_bytes(),b'fixture media')
+                self.assertEqual(send({'op':'discard_stage','token':token}),{'ok':True})
+                self.assertFalse(path.exists())
+            finally:release.set();client.join(3);server.shutdown();thread.join(3)
+
+    def test_staging_only_discard_reports_transfer_busy(self):
+        import socket
+        import threading
+        import time
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'staging-busy.sock';token='d'*32
+        self.stage.mkdir();path=self.stage/(token+'.media');path.write_bytes(b'fixture')
+        started=threading.Event();release=threading.Event();results=[];errors=[]
+        original=self.worker.execute
+        def execute(req):
+            if req['op']=='discard_stage':
+                started.set()
+                if not release.wait(5):raise RuntimeError('fixture deadline')
+            return original(req)
+        def send(req):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        def discard():
+            try:results.append(send({'op':'discard_stage','token':token}))
+            except Exception as exc:errors.append(exc)
+        with BoundedBackupServer(str(sock),Handler) as server,patch.object(self.worker,'execute',side_effect=execute):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            client=threading.Thread(target=discard,daemon=True);client.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertFalse(server.transfer_lock.locked());self.assertTrue(server.staging_lock.locked())
+                self.assertTrue(send({'op':'ping'})['busy'])
+                self.assertEqual(send({'op':'worker_status'})['busy'],{'transfer':True,'transcription':False,'playback':False})
+                self.assertTrue(path.exists())
+                release.set();client.join(3)
+                self.assertFalse(client.is_alive());self.assertFalse(errors);self.assertEqual(results,[{'ok':True}])
+                deadline=time.monotonic()+2
+                while server.staging_lock.locked() and time.monotonic()<deadline:time.sleep(.01)
+                self.assertFalse(server.staging_lock.locked());self.assertFalse(path.exists())
+                self.assertFalse(send({'op':'ping'})['busy'])
+                self.assertFalse(send({'op':'worker_status'})['busy']['transfer'])
+            finally:release.set();client.join(3);server.shutdown();thread.join(3)
 
     def test_rclone_stdout_limit_and_deadline(self):
         import sys
@@ -731,6 +818,24 @@ class FastMountedPlaybackTests(unittest.TestCase):
               patch.object(self.worker,'identity',side_effect=changed)):
             with self.assertRaisesRegex(RuntimeError,'Restored file changed before publication'):
                 self.worker.restore(self.ref,token)
+        self.assertEqual(list(stage.iterdir()),[])
+
+    def test_restore_checks_headroom_before_remote_io_and_again_before_copy(self):
+        from collections import namedtuple
+        Usage=namedtuple('Usage','total used free')
+        required=self.ref['bytes']+backup_worker.RESTORE_HEADROOM_BYTES
+        stage=self.control/'staging';token='e'*32
+        with (patch('backup_worker.shutil.disk_usage',return_value=Usage(required,1,required-1)),
+              patch.object(self.worker,'checked_destination_snapshot',side_effect=AssertionError('remote accessed before disk check'))):
+            with self.assertRaisesRegex(RuntimeError,'restore headroom'):
+                self.worker.restore(self.ref,token)
+        self.assertFalse(stage.exists())
+        with (patch('backup_worker.shutil.disk_usage',side_effect=[Usage(required,0,required),Usage(required,1,required-1)]) as usage,
+              patch.object(self.worker,'_verify_target',return_value=True),
+              patch.object(self.worker,'run',side_effect=AssertionError('copy started despite low space'))):
+            with self.assertRaisesRegex(RuntimeError,'restore headroom'):
+                self.worker.restore(self.ref,token)
+        self.assertEqual([call.args[0] for call in usage.call_args_list],[self.control,stage])
         self.assertEqual(list(stage.iterdir()),[])
 
     def test_restore_rejects_token_replacement_during_workspace_cleanup(self):

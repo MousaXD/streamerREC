@@ -43,6 +43,7 @@ CATALOG_RECORD_FAST_PROTOCOL = 1
 FAST_METADATA_CACHE_LIMIT = 64
 FAST_METADATA_CACHE_TTL = 60
 STAGING_SCAN_LIMIT = 256
+RESTORE_HEADROOM_BYTES = 64 * 1024 * 1024
 STAGE_TOKEN = re.compile(r'[0-9a-f]{32}\.media\Z')
 STAGE_WORKSPACE = re.compile(r'\.restore-[a-zA-Z0-9_-]{1,64}\Z')
 _WORKER_SOURCES = ('backup_worker.py', 'offline_transcription.py',
@@ -946,6 +947,16 @@ class BackupWorker:
         if not isinstance(token,str) or not DIGEST.fullmatch(token):
             raise ValueError('Invalid restore token')
         self.validate_receipt(ref)
+        # Fail before touching a potentially unavailable remote when local
+        # staging already lacks space. Leave modest headroom for filesystem
+        # metadata and unrelated local work; this is not a disk reservation.
+        stage=self.stage_directory()
+        if stage is not None:
+            path=stage/(token+'.media')
+            if path.exists() or path.is_symlink():
+                raise RuntimeError('Restore already exists')
+        if shutil.disk_usage(stage if stage is not None else self.control).free<ref['bytes']+RESTORE_HEADROOM_BYTES:
+            raise RuntimeError('Not enough temporary space above restore headroom')
         target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
         deadline=time.monotonic()+7450
         if not self._verify_target(ref,target) or self.identity(target)!=identity:
@@ -956,8 +967,8 @@ class BackupWorker:
         path=stage/(token+'.media')
         if path.exists() or path.is_symlink():
             raise RuntimeError('Restore already exists')
-        if shutil.disk_usage(stage).free<ref['bytes']:
-            raise RuntimeError('Not enough temporary space for restore')
+        if shutil.disk_usage(stage).free<ref['bytes']+RESTORE_HEADROOM_BYTES:
+            raise RuntimeError('Not enough temporary space above restore headroom')
         # Never send rclone directly to the published token. On failure,
         # cleanup is confined to this fresh private workspace.
         workspace=tempfile.TemporaryDirectory(prefix='.restore-',dir=stage)
@@ -1238,19 +1249,28 @@ class BackupWorker:
 class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
     # Bound concurrent host requests. Read-only browsing/ping do not wait for
-    # a long rclone transfer; writes and staging cleanup stay serialized.
+    # a long rclone transfer; remote writes and local staging mutations
+    # each stay serialized, without coupling unrelated staging cleanup to
+    # an unavailable remote.
     def __init__(self, *args, **kwargs):
         self.slots = threading.BoundedSemaphore(8)
-        # Reserve three connections for short diagnostic requests. A stalled
+        # Reserve three connections for diagnostics and explicit staging
+        # cleanup. A stalled
         # kernel filesystem call cannot be cancelled by a socket deadline.
         self.work_slots = threading.BoundedSemaphore(5)
         self.inventory_lock = threading.Lock()
         self.discovery_lock = threading.Lock()
         self.transfer_lock = threading.Lock()
+        self.staging_lock = threading.Lock()
         self.catalog_lock = threading.Lock()
         self.playback_activity_lock = threading.Lock()
         self.playback_active = 0
         super().__init__(*args, **kwargs)
+
+    def transfer_busy(self):
+        # Preserve the legacy diagnostic meaning: staging mutations are
+        # busy even when isolated from the remote transfer lock.
+        return self.transfer_lock.locked() or self.staging_lock.locked()
 
     def worker_status(self):
         # At most one status request may enter a potentially blocked staging
@@ -1266,7 +1286,7 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
             playback = self.playback_active > 0
         return {'protocol_version':WORKER_PROTOCOL_VERSION,
                 'source_fingerprint':WORKER_SOURCE_FINGERPRINT,
-                'busy':{'transfer':self.transfer_lock.locked(),
+                'busy':{'transfer':self.transfer_busy(),
                         'transcription':self.worker.transcription_lock.locked(),
                         'playback':playback},
                 'staging':inventory}
@@ -1330,9 +1350,12 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         self.work_admitted=False
+        self.staging_admitted=False
         try:
             self.handle_request()
         finally:
+            if self.staging_admitted:
+                self.server.staging_lock.release()
             if self.work_admitted:
                 self.server.work_slots.release()
 
@@ -1341,7 +1364,7 @@ class Handler(socketserver.StreamRequestHandler):
         try:
             req=self.read_request()
             if not isinstance(req,dict): raise ValueError('Invalid backup request')
-            if req.get('op') not in ('ping','worker_status'):
+            if req.get('op') not in ('ping','worker_status','discard_stage'):
                 if not self.server.work_slots.acquire(blocking=False):
                     raise RuntimeError('Backup worker busy; retry after current operation')
                 self.work_admitted=True
@@ -1349,7 +1372,7 @@ class Handler(socketserver.StreamRequestHandler):
                 # Legacy ping bypasses execute too. Advertise capability here
                 # so callers never probe unsupported operations on an older
                 # worker whose execute path implicitly reaps staged files.
-                result={'busy':self.server.transfer_lock.locked(),'transfer':self.server.worker.progress(),
+                result={'busy':self.server.transfer_busy(),'transfer':self.server.worker.progress(),
                         'worker_status_protocol':WORKER_PROTOCOL_VERSION,
                         'read_range_fast_protocol':READ_RANGE_FAST_PROTOCOL,
                         'catalog_record_fast_protocol':CATALOG_RECORD_FAST_PROTOCOL}
@@ -1377,10 +1400,23 @@ class Handler(socketserver.StreamRequestHandler):
                 result=self.server.worker.execute(req)
             elif req.get('op') in ('read_range','read_range_fast'):
                 result=self.server.read_range(req)
+            elif req.get('op')=='discard_stage':
+                # Only the existing explicit token cleanup is allowed here.
+                # Keep one reserved slot available even when the remote
+                # transfer is stuck. Never race an active restore.
+                if not self.server.staging_lock.acquire(blocking=False):
+                    raise RuntimeError('Restore staging is busy; retry after current operation')
+                self.staging_admitted=True
+                result=self.server.worker.execute(req)
             else:
                 if not self.server.transfer_lock.acquire(blocking=False):
                     raise RuntimeError('Backup transfer already running; retry after current file')
-                try: result=self.server.worker.execute(req)
+                try:
+                    if req.get('op')=='restore':
+                        if not self.server.staging_lock.acquire(blocking=False):
+                            raise RuntimeError('Restore staging is busy; retry after current operation')
+                        self.staging_admitted=True
+                    result=self.server.worker.execute(req)
                 finally: self.server.transfer_lock.release()
             response={'ok':True,**result}
         except (ValueError,KeyError,TypeError,RuntimeError,OSError,subprocess.TimeoutExpired,RecursionError) as exc:
