@@ -28,7 +28,11 @@ All existing license, reachable-source privacy and no-cost review gates remain.
    successful run-attempt evidence and rejects a mismatching digest before build.
 4. The hosted publication build independently inventories its actual immutable
    local image IDs. Complete advisory results, package lists, file hashes and
-   signer lock/executable hashes must equal the reviewed evidence. The expected
+   signer lock/executable hashes must equal the reviewed evidence. New Python
+   image inventories also bind the exact interpreter and selected loaded native
+   extension file hashes; backported wheel changes may leave version banners
+   identical. These hashes do not establish the entire dynamic-library closure.
+   The expected
    OCI labels change local image IDs, so the comparison does not equate those
    IDs or prove all image layers reproducible. Any observed drift, even a newly
    fixed package or a changed advisory result, requires a new review. This can

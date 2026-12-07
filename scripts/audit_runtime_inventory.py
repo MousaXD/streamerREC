@@ -153,6 +153,52 @@ data['lxml_libxslt'] = '.'.join(map(str, etree.LIBXSLT_VERSION))
     return result
 
 
+def native_python_file_inventory(image, *, recorder=False):
+    """Bind selected imported extension binaries, including backported wheels.
+
+    Version banners can remain identical after a security backport. Record
+    bounded exact hashes by public component name, never by runtime path.
+    This is not a complete dynamic dependency closure or a native SBOM.
+    """
+    probe = '''import hashlib, json, pathlib, stat, sys, _ssl, _sqlite3, zlib
+paths = {'python': sys.executable, 'ssl_extension': _ssl.__file__,
+         'sqlite_extension': _sqlite3.__file__, 'zlib_extension': zlib.__file__}
+'''
+    keys = {'python', 'ssl_extension', 'sqlite_extension', 'zlib_extension'}
+    if recorder:
+        probe += '''from curl_cffi import _wrapper
+from lxml import etree
+paths.update(curl_cffi_extension=_wrapper.__file__, lxml_etree_extension=etree.__file__)
+'''
+        keys.update(('curl_cffi_extension', 'lxml_etree_extension'))
+    probe += '''result = {}
+for name, filename in paths.items():
+    path = pathlib.Path(filename).resolve(strict=True)
+    with path.open('rb') as stream:
+        import os
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 64*1024*1024:
+            raise ValueError('Invalid native artifact size/type')
+        remaining = before.st_size
+        digest = hashlib.sha256()
+        while remaining:
+            block = stream.read(min(1024*1024, remaining))
+            if not block: raise ValueError('Incomplete native artifact')
+            digest.update(block)
+            remaining -= len(block)
+        after = os.fstat(stream.fileno())
+        if stream.read(1) or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError('Native artifact changed')
+        result[name] = digest.hexdigest()
+print(json.dumps(result))
+'''
+    result = json.loads(in_image(image, 'python', '-B', '-c', probe))
+    if (not isinstance(result, dict) or set(result) != keys or
+            any(not isinstance(value, str) or not SHA.fullmatch(value) for value in result.values())):
+        raise ValueError('Invalid native artifact digest observation')
+    return result
+
+
 def rust_inventory(lock):
     entries = tomllib.loads(lock)['package']
     if not entries or len(entries) > MAX_PACKAGES:
@@ -225,6 +271,7 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         queries |= python_inventory(raw, images.source(revision, 'requirements.lock').decode())
         queries.add(package('PyPI', 'yt-dlp', version[1].decode()))
         report['native_runtime_versions'] = native_python_inventory(image, recorder=True)
+        report['native_runtime_file_sha256'] = native_python_file_inventory(image, recorder=True)
     elif kind == 'signer':
         builder = immutable_id(builder or '')
         lock = images.source(revision, 'signer/Cargo.lock')
@@ -247,6 +294,7 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         raw = in_image(image, 'python', '-c', 'import importlib.metadata as m,json; print(json.dumps([(d.metadata["Name"],d.version) for d in m.distributions()]))')
         queries |= python_inventory(raw)
         report['native_runtime_versions'] = native_python_inventory(image)
+        report['native_runtime_file_sha256'] = native_python_file_inventory(image)
     else:
         raise ValueError('Unknown image kind')
     report['public_package_versions'] = sorted(queries)

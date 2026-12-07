@@ -89,6 +89,23 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'differs'):
             self.compare()
 
+    def test_native_binary_drift_rejected_even_when_versions_unchanged(self):
+        row = report('recorder')
+        row['native_runtime_file_sha256'] = {k: 'c' * 64 for k in ('python', 'ssl_extension',
+            'sqlite_extension', 'zlib_extension', 'curl_cffi_extension', 'lxml_etree_extension')}
+        self.write(self.reviewed, row)
+        self.write(self.actual, row)
+        self.digest = gate.load_bundle(self.reviewed, REVISION)[1]
+        self.compare()
+        row['native_runtime_file_sha256']['lxml_etree_extension'] = 'd' * 64
+        self.write(self.actual, row)
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            self.compare()
+        del row['native_runtime_file_sha256']['lxml_etree_extension']
+        self.write(self.actual, row)
+        with self.assertRaisesRegex(ValueError, 'native artifact identity'):
+            self.compare()
+
     def test_duplicate_json_keys_and_duplicate_package_rows_rejected(self):
         path = self.actual / 'egress-inventory.json'
         path.write_text('{"schema":1,"schema":1}')

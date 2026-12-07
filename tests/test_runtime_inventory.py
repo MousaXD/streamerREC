@@ -56,6 +56,7 @@ class RuntimeInventoryTests(unittest.TestCase):
                         'ii \tlibzstd1:amd64\t1\tlibzstd\t1\n',
                         json.dumps([['pip', '26.3']]),
                     ]), patch.object(audit, 'native_python_inventory', return_value={'python': '3.12.16'}) as native, \
+                    patch.object(audit, 'native_python_file_inventory', return_value={'python': '1' * 64}) as native_files, \
                     patch.object(audit, 'digest_files', return_value=expected) as digest:
                 report = audit.inspect(kind, identity, revision)
                 read.assert_called_once_with(revision, source)
@@ -66,6 +67,8 @@ class RuntimeInventoryTests(unittest.TestCase):
                 self.assertFalse(report['osv']['complete'])
                 native.assert_called_once_with(identity)
                 self.assertEqual(report['native_runtime_versions'], {'python': '3.12.16'})
+                native_files.assert_called_once_with(identity)
+                self.assertEqual(report['native_runtime_file_sha256'], {'python': '1' * 64})
             with self.subTest(kind=kind, wrong_hash=True), \
                     patch.object(audit.images, 'revision', return_value=revision), \
                     patch.object(audit.images, 'git', return_value=revision.encode()), \
@@ -128,3 +131,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                         {**base, 'unknown': '1'}):
             with patch.object(audit, 'in_image', return_value=json.dumps(invalid)), self.assertRaises(ValueError):
                 audit.native_python_inventory(identity)
+
+    def test_native_artifact_hashes_are_exact_bounded_and_component_labeled(self):
+        identity = 'sha256:' + '1' * 64
+        base = {k: 'a' * 64 for k in ('python', 'ssl_extension', 'sqlite_extension', 'zlib_extension')}
+        recorder = {**base, 'curl_cffi_extension': 'b' * 64, 'lxml_etree_extension': 'c' * 64}
+        for extended, expected in ((False, base), (True, recorder)):
+            with patch.object(audit, 'in_image', return_value=json.dumps(expected)) as probe:
+                self.assertEqual(audit.native_python_file_inventory(identity, recorder=extended), expected)
+                self.assertEqual(probe.call_args.args[:4], (identity, 'python', '-B', '-c'))
+        for invalid in ({}, {**base, 'python': '/private/path'}, {**base, 'extra': 'a' * 64}):
+            with patch.object(audit, 'in_image', return_value=json.dumps(invalid)), self.assertRaises(ValueError):
+                audit.native_python_file_inventory(identity)

@@ -72,6 +72,14 @@ def validate(row, kind, revision):
     if (not isinstance(files, dict) or not required <= set(files)
             or any(not HASH.fullmatch(str(v)) for v in files.values())):
         raise ValueError('Missing verified file identity')
+    if 'native_runtime_file_sha256' in row:
+        native = row['native_runtime_file_sha256']
+        keys = {'python', 'ssl_extension', 'sqlite_extension', 'zlib_extension'}
+        if kind == 'recorder':
+            keys.update(('curl_cffi_extension', 'lxml_etree_extension'))
+        if (kind == 'signer' or not isinstance(native, dict) or set(native) != keys
+                or any(not isinstance(value, str) or not HASH.fullmatch(value) for value in native.values())):
+            raise ValueError('Incomplete native artifact identity')
     if kind == 'signer':
         built = row.get('builder_file_sha256')
         if (not IMAGE.fullmatch(str(row.get('builder_image_id', '')))
