@@ -5,7 +5,7 @@ import hmac
 import json
 import math
 import state_store
-from recovery import recover_record
+from recovery import recover_record, publish_recovered_capture
 from library_annotations import normalize_labels
 from highlight_suggestions import suggestions as suggest_highlights
 from transcript_tools import MAX_TRANSCRIPT_BYTES, parse_subtitles, validate_cues, render_vtt
@@ -784,6 +784,7 @@ def _load_state():
             for key in ("proxy", "extra_args", "webhook_url"):
                 settings[key] = ""
         capture_recovery_changed = False
+        recovered_publications = []
         for rid, rec in data.get("recordings", {}).items():
             # Strip any in-progress state fields that no longer apply
             rec.pop("pid", None)
@@ -809,9 +810,16 @@ def _load_state():
                 # a public destination or a recursive directory search.
                 recovered = _recover_capture_journal(rid, rec)
                 if recovered:
-                    path, size = recovered
-                    rec.update(filepath=str(path), filename=path.name, bytes=size)
-                    rec["capture_stage_review"] = rec["capture_journal"]
+                    path, size, identity = recovered
+                    journal = rec["capture_journal"]
+                    rec["capture_stage_review"] = {**journal, "staged_identity": identity}
+                    try:
+                        target, size = _publish_staged_capture(rid, journal, path, identity)
+                        rec.update(filepath=str(target), filename=target.name, bytes=size)
+                        recovered_publications.append((rec, path, identity, journal))
+                    except (OSError, ValueError):
+                        rec.update(filepath=str(path), filename=path.name, bytes=size)
+                        rec.setdefault("log", []).append("[StreamRec] Recovered media remains private; publication requires review")
                 else:
                     rec.pop("filepath", None)
                     rec.pop("filename", None)
@@ -863,8 +871,14 @@ def _load_state():
         # Do not let a later restart re-evaluate an ambiguous workspace that
         # has already been retired to manual review, even if its contents
         # change. Likewise retire verified capture identities before eviction.
-        if capture_recovery_changed and not _save_state_sync(durable=True):
-            raise OSError("Could not commit interrupted capture recovery")
+        if capture_recovery_changed:
+            if not _save_state_sync(durable=True):
+                raise OSError("Could not commit interrupted capture recovery")
+            if _state_export_current:
+                for rec, path, identity, journal in recovered_publications:
+                    _cleanup_published_stage(rec, path, identity, journal)
+                if recovered_publications:
+                    _save_state_sync(durable=True)
     except Exception as e:
         _state_load_failed = True
         logger.error("Metadata load failed; refusing to start with an empty index: %s", e)
@@ -1746,6 +1760,61 @@ def _capture_file_matches(path, identity, *, allow_links=False):
     return info is not None and info[0] == identity
 
 
+def _capture_publication_targets(path):
+    return (path.parent.parent / path.name,
+            path.parent.parent / (path.stem + "-recovered" + path.suffix))
+
+
+def _capture_recovery_links_ok(path, identity):
+    # A second link is admissible only at an exact, deterministic publication
+    # target, e.g. after a crash between link creation and SQLite commit.
+    try:
+        info = path.lstat()
+        return (stat.S_ISREG(info.st_mode) and [info.st_dev, info.st_ino] == identity
+                and (info.st_nlink == 1 or (info.st_nlink == 2 and any(
+            _capture_file_matches(target, identity, allow_links=True)
+            for target in _capture_publication_targets(path)))))
+    except OSError:
+        return False
+
+
+def _publish_staged_capture(rid, journal, source, identity):
+    if _capture_workspace(journal, rid) != source.parent:
+        raise OSError("Capture workspace changed")
+    targets = _capture_publication_targets(source)
+    for target in targets:
+        if _capture_file_matches(target, identity, allow_links=True):
+            return target, publish_recovered_capture(source, identity, target)
+    for target in targets:
+        try:
+            return target, publish_recovered_capture(source, identity, target)
+        except FileExistsError:
+            continue
+    raise FileExistsError("Capture publication names are occupied")
+
+
+def _cleanup_published_stage(rec, source, identity, journal):
+    """Retire only the verified source after both durable index copies exist."""
+    try:
+        target = Path(rec["filepath"])
+        if (_capture_workspace(journal, rec["id"]) != source.parent
+                or target not in _capture_publication_targets(source)
+                or not _capture_file_matches(target, identity, allow_links=True)
+                or not _capture_file_matches(source, identity, allow_links=True)
+                or source.lstat().st_nlink != 2):
+            return
+        if "evidence_nonce" in journal:
+            from capture_evidence import remove_open_evidence
+            if not remove_open_evidence(source, journal["evidence_nonce"], journal["workspace_identity"], media_identity=identity):
+                return
+        _unlink_owned_capture(source, identity)
+        source.parent.rmdir()
+        rec.pop("capture_stage_review", None)
+    except (OSError, ValueError, TypeError, KeyError):
+        # Unknown artifacts are never recursively deleted.
+        pass
+
+
 def _capture_workspace(journal, rid):
     """Validate the journal's private namespace without scanning other paths."""
     try:
@@ -1796,35 +1865,44 @@ def _recover_capture_journal(rid, rec):
             # Before first size poll, require an unambiguous exact-stem file.
             # Format fragments, directories, symlinks, hardlinks and empty
             # files are not sufficient ownership evidence.
-            candidates = [p for p in workspace.iterdir() if p.stem == stem and p.suffix.lower() in MEDIA_SUFFIXES]
+            candidates = []
+            for index, path in enumerate(workspace.iterdir()):
+                if index >= _CAPTURE_REVIEW_MAX_ENTRIES:
+                    return None
+                if path.stem == stem and path.suffix.lower() in MEDIA_SUFFIXES:
+                    candidates.append(path)
+                    if len(candidates) > 1:
+                        return None
             if len(candidates) != 1:
                 return None
             path = candidates[0]
-            info = _capture_file_info(path)
+            info = _capture_file_info(path, allow_links=True)
             if not info:
                 return None
+        if not _capture_recovery_links_ok(path, info[0]):
+            return None
         if engine in ("bigo", "streamlink") and path.name != stem + (".ts" if engine == "bigo" else ".flv"):
             return None
-        if engine == "bigo":
+        if engine == "bigo" or "evidence_nonce" in journal:
             if "evidence_nonce" in journal:
                 from capture_evidence import read_open_evidence
-                opened = read_open_evidence(path, journal["evidence_nonce"], journal["workspace_identity"], allow_links=identity is not None)
+                opened = read_open_evidence(path, journal["evidence_nonce"], journal["workspace_identity"], allow_links=True)
             else:
                 # Cycle 4 journals predate the child-written evidence.
                 opened = journal.get("opened_identity")
             if opened != info[0] or (journal.get("opened_identity") is not None and journal["opened_identity"] != opened):
                 return None
-        return path, info[1]
+        return path, info[1], info[0]
     except (OSError, ValueError, TypeError):
         return None
 
 
-def _persist_capture_journal(rec, workspace, stem, engine):
+def _persist_capture_journal(rec, workspace, stem, engine, *, require_evidence=False):
     info = workspace.lstat()
     journal = {"version": 1, "workspace": str(workspace),
                "workspace_identity": [info.st_dev, info.st_ino],
                "stem": stem, "engine": engine, "opened_identity": None}
-    if engine == "bigo":
+    if engine == "bigo" or require_evidence:
         journal["evidence_nonce"] = secrets.token_hex(16)
     if _capture_workspace(journal, rec["id"]) != workspace:
         raise OSError("Invalid private capture workspace")
@@ -2286,7 +2364,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         if _capture_workspace(journal, rec_id) != workspace:
             return None
         path = _capture_candidate(workspace, stem, preferred_ext, exact=platform == "bigo" or capture_engine == "streamlink")
-        if platform == "bigo":
+        if journal.get("evidence_nonce"):
             if path is None:
                 return None
             from capture_evidence import read_open_evidence
@@ -2325,9 +2403,11 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         return
 
     try:
-        journal = _persist_capture_journal(rec, workspace, stem, "bigo" if platform == "bigo" else capture_engine)
+        journal = _persist_capture_journal(rec, workspace, stem, "bigo" if platform == "bigo" else capture_engine, require_evidence=used_resolved_video)
         if platform == "bigo":
             cmd += ["--ownership-nonce", journal["evidence_nonce"]]
+        elif used_resolved_video:
+            cmd.append(journal["evidence_nonce"])
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             **({"stdin": asyncio.subprocess.PIPE} if resolved_video is not None else {}),
@@ -2608,9 +2688,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 # Do not remove the staged copies until the authoritative
                 # index names the published media. On failure preserve both.
                 if _save_state_sync(durable=True) and _state_export_current:
-                    if platform == "bigo":
+                    if "evidence_nonce" in journal:
                         from capture_evidence import remove_open_evidence
-                        remove_open_evidence(bigo_output, journal["evidence_nonce"], journal["workspace_identity"], media_identity=original[1])
+                        remove_open_evidence(original[0], journal["evidence_nonce"], journal["workspace_identity"], media_identity=original[1])
                     for path, expected in cleanup:
                         try:
                             _unlink_owned_capture(path, expected)
@@ -2619,19 +2699,27 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                         except OSError:
                             pass
             except OSError:
-                # The public name may have appeared while recording. Keep our
-                # own media at its private path, never adopt the other file.
+                # Prefer publishing the original without overwriting either
+                # public name. Preserve all unresolved staged artifacts.
                 original_path, original_identity = original
                 if _capture_file_matches(original_path, original_identity, allow_links=True):
                     rec["filepath"] = str(original_path)
                     rec["filename"] = original_path.name
                     rec["bytes"] = original_path.stat().st_size
-                    rec["capture_stage_review"] = journal
+                    rec["capture_stage_review"] = {**journal, "staged_identity": original_identity}
                     # This is now the final indexed path, not an interrupted
                     # capture. Backup restore may later legitimately change
                     # its inode, just like any published recording.
                     rec.pop("capture_path", None)
                     rec.pop("capture_identity", None)
+                    try:
+                        target, size = _publish_staged_capture(rec_id, journal, original_path, original_identity)
+                        rec.update(filepath=str(target), filename=target.name, bytes=size)
+                        rec.pop("capture_journal", None)
+                        if _save_state_sync(durable=True) and _state_export_current:
+                            _cleanup_published_stage(rec, original_path, original_identity, journal)
+                    except (OSError, ValueError):
+                        pass
                 else:
                     rec.pop("filepath", None)
                     rec.pop("filename", None)
@@ -2639,7 +2727,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     rec.pop("capture_identity", None)
                     rec["capture_recovery_review"] = journal
                     rec["bytes"] = 0
-                rec["log"].append("[StreamRec] Capture publication failed; staged media retained")
+                rec["log"].append("[StreamRec] Preferred capture publication failed; original media preserved")
         else:
             rec.pop("capture_path", None)
             rec.pop("capture_identity", None)
@@ -3963,7 +4051,16 @@ async def _sync_mirrors(rec, primary, *, targets=None):
             raise RuntimeError("Could not persist secondary backup receipt")
 
 
+def _private_capture_indexed(rec):
+    try:
+        return any(part.startswith(".capture-") for part in Path(rec.get("filepath") or "").parts[:-1])
+    except (TypeError, ValueError):
+        return False
+
+
 def _backup_record_status(rec, *, ignore_working=False):
+    if _private_capture_indexed(rec):
+        return "unverified"
     ref = rec.get("backup")
     local = bool(_library_media_path(rec))
     if not ignore_working and rec.get("id") in _backup_busy:
@@ -4179,6 +4276,8 @@ def _check_eviction_policy(rec, job):
 
 async def _backup_one(rec, destination, action, *, eviction_job=None):
     rid = rec.get("id")
+    if _private_capture_indexed(rec):
+        raise RuntimeError("Publish staged capture in Operations first")
     if not _backup_eligible(rec):
         raise RuntimeError("Recording is still active or has no media")
     local = _library_media_path(rec)
@@ -4504,7 +4603,9 @@ def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=Fa
     destination = settings.get("backup_destination", "")
     if not BACKUP_SOCKET.exists() or (action in ("sync", "evict") and not destination):
         raise HTTPException(409, "Choose a destination and start the host backup worker")
-    ids = list(dict.fromkeys(ids)) if ids is not None else [rid for rid, rec in recordings.items() if _backup_eligible(rec)]
+    ids = list(dict.fromkeys(ids)) if ids is not None else [rid for rid, rec in recordings.items() if _backup_eligible(rec) and not _private_capture_indexed(rec)]
+    if action != "recover" and any(_private_capture_indexed(recordings.get(rid, {})) for rid in ids):
+        raise HTTPException(409, "Publish staged capture in Operations first")
     if action=="check":
         ids=[rid for rid in ids if recordings.get(rid,{}).get("backup")]
     if not ids:
@@ -4690,7 +4791,7 @@ async def _backup_monitor():
             # sweep, so an unavailable remote cannot cause a tight retry loop.
             pending = []
             for rid, rec in recordings.items():
-                if not _backup_eligible(rec):
+                if not _backup_eligible(rec) or _private_capture_indexed(rec):
                     continue
                 status = _backup_record_status(rec)
                 if status == "pending" or (periodic and status not in ("verified", "backup_only", "working") and (status != "quick_checked" or not _fast_mounted_backup_enabled())):
@@ -4712,7 +4813,7 @@ async def backup_status():
                      "account": meta.get("account_display_name"), "username": meta.get("account_username"),
                      "bytes": rec.get("bytes", 0), "status": _backup_record_status(rec), "local_available": bool(_library_media_path(rec)),
                      "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite")),
-                     "quick_removal_ready": _quick_removal_ready(rec)})
+                     "publication_required": _private_capture_indexed(rec), "quick_removal_ready": _quick_removal_ready(rec)})
     counts = {s: sum(r["status"] == s for r in rows) for s in ("pending", "verified", "backup_only", "quick_checked", "unverified", "working", "different_destination", "outdated")}
     worker_available = BACKUP_SOCKET.exists()
     transfer=None
@@ -5669,6 +5770,8 @@ async def archive_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    if _private_capture_indexed(rec):
+        raise HTTPException(409, "Publish staged capture in Operations first")
     if rec_id in _backup_busy or rec.get("backup") or _recording_finalizing(rec_id, rec):
         raise HTTPException(409, "Backup-managed recordings cannot be moved; use Backup instead")
     if rec.get("status") not in ("completed", "error"):
@@ -5701,6 +5804,8 @@ async def restore_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    if _private_capture_indexed(rec):
+        raise HTTPException(409, "Publish staged capture in Operations first")
     if rec_id in _backup_busy or rec.get("backup") or _recording_finalizing(rec_id, rec):
         raise HTTPException(409, "Backup-managed recordings cannot be moved; use Backup instead")
     if rec.get("status") != "archived":
@@ -6829,6 +6934,79 @@ async def capture_review():
         items.extend(rows[:remaining])
         truncated = truncated or limited or len(rows) > remaining
     return {"items": items, "total": len(items), "truncated": truncated}
+
+
+def _historical_capture_candidate(rid, rec):
+    """Only offer indexed, finished media with a still-verifiable journal."""
+    if (rec.get("status") not in FINISHED or rec.get("id") != rid
+            or rid in _backup_busy or _recording_finalizing(rid, rec)
+            or not rec.get("filepath") or not isinstance(rec.get("capture_stage_review"), dict)):
+        return None
+    journal = rec["capture_stage_review"]
+    workspace = _capture_workspace(journal, rid)
+    try:
+        source = Path(rec["filepath"])
+    except (TypeError, ValueError):
+        return None
+    if workspace is None or source.parent != workspace:
+        return None
+    evidence = {"capture_journal": journal}
+    if "staged_identity" in journal:
+        evidence.update(capture_path=str(source), capture_identity=journal["staged_identity"])
+    recovered = _recover_capture_journal(rid, evidence)
+    return recovered if recovered and recovered[0] == source else None
+
+
+@app.get("/api/operations/capture-publication")
+async def capture_publication_candidates():
+    items = []
+    truncated = False
+    inspected = 0
+    for rid, rec in recordings.items():
+        if not rec.get("capture_stage_review"):
+            continue
+        if len(items) >= _CAPTURE_REVIEW_MAX_ROWS or inspected >= _CAPTURE_REVIEW_MAX_ENTRIES:
+            truncated = True
+            break
+        inspected += 1
+        candidate = _historical_capture_candidate(rid, rec)
+        if candidate:
+            source, size, _ = candidate
+            items.append({"id": rid, "filename": source.name, "bytes": size})
+    return {"items": items, "truncated": truncated}
+
+
+class CapturePublicationRequest(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    confirm: bool
+    expected_bytes: int = Field(gt=0)
+
+
+@app.post("/api/operations/capture-publication/{rid}")
+async def publish_historical_capture(rid: str, req: CapturePublicationRequest):
+    if not req.confirm:
+        raise HTTPException(400, "Explicit capture publication confirmation required")
+    rec = recordings.get(rid)
+    candidate = _historical_capture_candidate(rid, rec) if rec else None
+    if not candidate or candidate[1] != req.expected_bytes:
+        raise HTTPException(409, "Capture changed or ownership is uncertain; refresh review")
+    source, size, identity = candidate
+    journal = rec["capture_stage_review"]
+    previous = dict(rec)
+    try:
+        target, size = _publish_staged_capture(rid, journal, source, identity)
+    except (OSError, ValueError):
+        raise HTTPException(409, "Could not publish without overwriting media; staged media retained") from None
+    rec.update(filepath=str(target), filename=target.name, bytes=size)
+    rec["capture_stage_review"] = {**journal, "staged_identity": identity}
+    if not _save_state_sync(durable=True):
+        rec.clear()
+        rec.update(previous)
+        raise HTTPException(507, "Could not persist publication; both links retained for retry")
+    if _state_export_current:
+        _cleanup_published_stage(rec, source, identity, journal)
+        _save_state_sync(durable=True)
+    return {"ok": True, "filename": target.name, "stage_retained": source.exists()}
 
 
 def _storage_totals(sizes):

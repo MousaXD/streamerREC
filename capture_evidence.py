@@ -1,4 +1,4 @@
-"""Durable child-created ownership evidence for an exclusive BIGO output."""
+"""Durable child-created ownership evidence for an exclusive capture output."""
 from __future__ import annotations
 
 import json
@@ -107,7 +107,12 @@ def _read_verified(output, nonce, workspace_identity, *, allow_links=False):
     for key in ('identity','workspace_identity'):
         if not isinstance(evidence[key], list) or len(evidence[key]) != 2 or any(type(x) is not int for x in evidence[key]):
             return None
-    if _identity(path.lstat()) != _identity(opened) or _identity(_workspace(output)) != workspace_identity:
+    # Media can grow during capture, but its identity and link policy must
+    # still hold after reading the sidecar. Never return a stale inode proof.
+    current_media = output.lstat()
+    if (not stat.S_ISREG(current_media.st_mode) or _identity(current_media) != _identity(media)
+            or (not allow_links and current_media.st_nlink != 1)
+            or _identity(path.lstat()) != _identity(opened) or _identity(_workspace(output)) != workspace_identity):
         return None
     return _identity(media), _identity(opened)
 

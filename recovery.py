@@ -1,5 +1,7 @@
 """Validate untrusted recovered metadata before inserting it in the local library."""
 import re
+import os
+import stat
 from pathlib import Path
 from recording_library import MEDIA_SUFFIXES
 from network_policy import approved_url
@@ -9,6 +11,76 @@ from engagement import validate_windows
 from live_features import validate_viewer_refusal
 from recording_library import media_duration
 from media_metadata import validate_media_metadata
+
+
+def publish_recovered_capture(source, identity, target):
+    """Publish verified staged media, retaining the source until index commit.
+
+    The public destination may use the original name or the deterministic
+    recovery suffix. An existing target is accepted only if it is the exact
+    second link to the verified source (a retry after interrupted publication).
+    """
+    source, target = Path(source), Path(target)
+    public_parent = source.parent.parent
+    allowed_targets = (public_parent / source.name,
+                       public_parent / (source.stem + '-recovered' + source.suffix))
+    if (not source.is_absolute() or not source.parent.name.startswith('.capture-')
+            or target not in allowed_targets
+            or source.suffix.lower() not in MEDIA_SUFFIXES
+            or not isinstance(identity, list) or len(identity) != 2
+            or any(type(value) is not int for value in identity)):
+        raise ValueError('Invalid recovery publication path or identity')
+
+    def verify_workspace():
+        info = source.parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or source.parent.resolve(strict=True) != source.parent
+                or (os.name != 'nt' and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077))):
+            raise OSError('Invalid recovery workspace')
+        return info.st_dev, info.st_ino
+
+    workspace_identity = verify_workspace()
+
+    def verified(info, links):
+        return (stat.S_ISREG(info.st_mode) and info.st_size > 0
+                and info.st_nlink == links and [info.st_dev, info.st_ino] == identity)
+
+    def check_paths(links):
+        if verify_workspace() != workspace_identity or not verified(source.lstat(), links):
+            raise OSError('Recovery source changed')
+        if links == 2 and not verified(target.lstat(), 2):
+            raise OSError('Recovery publication target changed')
+
+    flags = (os.O_RDWR if os.name == 'nt' else os.O_RDONLY)
+    flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+    # Reject special files before opening, including on platforms without
+    # O_NONBLOCK. The descriptor check also detects replacement before open.
+    before = source.lstat()
+    if not any(verified(before, links) for links in (1, 2)):
+        raise OSError('Recovery source is unverified')
+    fd = os.open(source, flags)
+    try:
+        info = os.fstat(fd)
+        if not any(verified(info, links) for links in (1, 2)):
+            raise OSError('Recovery source changed')
+        links = info.st_nlink
+        check_paths(links)
+        os.fsync(fd)
+        if links == 1:
+            check_paths(1)
+            os.link(source, target, follow_symlinks=False)
+        check_paths(2)
+        if not verified(os.fstat(fd), 2):
+            raise OSError('Recovery source changed during publication')
+        if os.name != 'nt':
+            directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        check_paths(2)
+        return os.fstat(fd).st_size
+    finally:
+        os.close(fd)
 
 def recover_record(payload, root):
     if not isinstance(payload,dict) or not isinstance(payload.get('recording'),dict) or not isinstance(payload.get('ref'),dict):
@@ -85,7 +157,16 @@ def recover_record(payload, root):
     if type(record.get('bytes')) is not int or record['bytes']!=ref['bytes'] or not record.get('created_at'):raise ValueError('Invalid recorded size or date')
     path=Path(root)/'_recovered'/rid/filename
     try:
-        if path.resolve()!=path or path.exists():raise ValueError('Recovery path is already occupied or unsafe')
+        # lstat also rejects dangling links, and a regular file occupying an
+        # intermediate directory must not produce an unusable recovery entry.
+        for directory in (path.parent.parent, path.parent):
+            try: info=directory.lstat()
+            except FileNotFoundError: continue
+            if not stat.S_ISDIR(info.st_mode):raise ValueError('Recovery directory is unsafe')
+        if path.resolve()!=path:raise ValueError('Recovery path is unsafe')
+        try: path.lstat()
+        except FileNotFoundError: pass
+        else: raise ValueError('Recovery path is already occupied')
     except (OSError,RuntimeError) as exc:
         raise ValueError('Recovery path is unsafe') from exc
     record.update(filepath=str(path),filename=filename,backup=ref,local_removed_at=ref['verified_at'])

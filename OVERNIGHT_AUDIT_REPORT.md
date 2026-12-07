@@ -32,6 +32,14 @@ Commit identifier: `Make backup actions respect mixed selection eligibility`.
 
 Validation: `node tests/smoke_backup_browser.mjs` passed with synthetic fixtures covering mixed payloads, skipped selection, backup-only filtering, focus, deep links and canceled favorite removal. `git diff --check` passed. No production browser, provider request or backup operation was used.
 
+## Phase A/G — publish recovered captures safely
+
+Commit identifier: `Publish verified recovered captures without exposing staging directories`.
+
+The restart and collision fallback paths indexed private `.capture-*` media directly, making the host worker unable to access it. Resolved TikTok captures also lacked durable child-created inode evidence. `main.py`, `recovery.py`, `capture_evidence.py` and `tiktok_capture.py` now publish verified interrupted media to the normal dated parent using an exclusive hard link, with a deterministic alternate on collision. The source remains until the SQLite index and JSON export are durable; an interrupted publication can retry the same inode. New resolved TikTok capture writes ownership evidence before media bytes. No workspace permission changes, recursive removal or overwrite. Unknown artifacts remain for review. Historical finished entries are not automatically migrated: Operations offers explicitly confirmed publication for journal-verified candidates, and the backup dashboard and API exclude still-private paths from backup actions. Archive/restore cannot bypass that review. A publication request itself starts no backup; normal configured automatic backup can subsequently pick up the recording.
+
+Validation: 64 capture/recovery/evidence/remux tests passed using isolated runtime dependencies (including real FFmpeg on synthetic FLV); final ownership (27) and backup API (30) regression tests passed. Both synthetic browser smoke tests passed, including stale candidate, cancellation, session invalidation and mixed backup selection. No production media was inspected or changed. Historical records without sufficient journal evidence or with occupied destinations require manual review; a retained staging link after export/cleanup failure can continue consuming disk space. No schema migration.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.

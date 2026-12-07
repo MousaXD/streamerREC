@@ -1,8 +1,10 @@
 import tempfile
 import unittest
+import os
 from pathlib import Path
+from unittest.mock import patch
 
-from recovery import recover_record
+from recovery import recover_record, publish_recovered_capture
 
 
 class RecoveryValidationTests(unittest.TestCase):
@@ -41,9 +43,106 @@ class RecoveryValidationTests(unittest.TestCase):
         (self.root/'_recovered').symlink_to(self.root/'_recovered',target_is_directory=True)
         with self.assertRaises(ValueError):self.recover()
 
+    def test_recovery_rejects_regular_file_instead_of_directory(self):
+        occupied=self.root/'_recovered'
+        occupied.write_bytes(b'preserve')
+        with self.assertRaises(ValueError):self.recover()
+        self.assertEqual(occupied.read_bytes(),b'preserve')
+        occupied.unlink()
+        occupied.mkdir()
+        (occupied/'r1').write_bytes(b'preserve')
+        with self.assertRaises(ValueError):self.recover()
+
+    def test_recovery_rejects_dangling_target(self):
+        folder=self.root/'_recovered'/'r1'
+        folder.mkdir(parents=True)
+        (folder/'test.mp4').symlink_to(folder/'absent.mp4')
+        with self.assertRaises(ValueError):self.recover()
+
     def test_nested_media_duration_matches_authoritative_record_duration(self):
         media={'duration_seconds':12.5,'width':1920,'height':1080}
         self.assertEqual(self.recover(raw={**self.raw,'duration_seconds':12.5,'media_metadata':media})['media_metadata'],media)
         for raw in ({**self.raw,'media_metadata':media},
                     {**self.raw,'duration_seconds':12,'media_metadata':media}):
             with self.assertRaises(ValueError):self.recover(raw=raw)
+
+
+class RecoveryPublicationTests(unittest.TestCase):
+    def setUp(self):
+        fixture=tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root=Path(fixture.name).resolve()
+        self.workspace=self.root/'.capture-fixture'
+        self.workspace.mkdir(mode=0o700)
+        self.source=self.workspace/'fixture.mp4'
+        self.source.write_bytes(b'verified fixture')
+        self.target=self.root/self.source.name
+        info=self.source.stat()
+        self.identity=[info.st_dev,info.st_ino]
+
+    def publish(self):
+        return publish_recovered_capture(self.source,self.identity,self.target)
+
+    def test_publication_and_retry_keep_source_until_commit(self):
+        self.assertEqual(self.publish(),len(b'verified fixture'))
+        self.assertEqual(self.publish(),len(b'verified fixture'))
+        self.assertTrue(self.source.samefile(self.target))
+        self.assertEqual(self.target.read_bytes(),b'verified fixture')
+
+    def test_never_adopts_or_overwrites_foreign_destination(self):
+        self.target.write_bytes(b'foreign fixture')
+        with self.assertRaises(OSError):self.publish()
+        self.assertEqual(self.target.read_bytes(),b'foreign fixture')
+        self.assertEqual(self.source.read_bytes(),b'verified fixture')
+
+    def test_deterministic_alternate_publication_and_retry(self):
+        self.target.write_bytes(b'foreign fixture')
+        alternate=self.root/'fixture-recovered.mp4'
+        with self.assertRaises(OSError):self.publish()
+        for _ in range(2):
+            self.assertEqual(publish_recovered_capture(self.source,self.identity,alternate),len(b'verified fixture'))
+        self.assertTrue(self.source.samefile(alternate))
+        self.assertEqual(self.source.stat().st_nlink,2)
+        self.assertEqual(self.target.read_bytes(),b'foreign fixture')
+        with self.assertRaises(OSError):self.publish()
+
+    def test_alternate_never_overwrites_foreign_destination(self):
+        alternate=self.root/'fixture-recovered.mp4'
+        alternate.write_bytes(b'foreign fixture')
+        with self.assertRaises(OSError):publish_recovered_capture(self.source,self.identity,alternate)
+        self.assertEqual(alternate.read_bytes(),b'foreign fixture')
+        self.assertEqual(self.source.stat().st_nlink,1)
+
+    def test_alternate_rejects_wrong_second_link_and_arbitrary_targets(self):
+        self.publish()
+        alternate=self.root/'fixture-recovered.mp4'
+        with self.assertRaises(OSError):publish_recovered_capture(self.source,self.identity,alternate)
+        self.assertFalse(alternate.exists())
+        for invalid in (self.root/'fixture-recovered-2.mp4',self.workspace/alternate.name):
+            with self.assertRaises(ValueError):publish_recovered_capture(self.source,self.identity,invalid)
+            self.assertFalse(invalid.exists())
+
+    def test_rejects_linked_source_without_matching_destination(self):
+        unrelated=self.root/'unrelated.mp4'
+        os.link(self.source,unrelated)
+        with self.assertRaises(OSError):self.publish()
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.source.samefile(unrelated))
+
+    def test_rejects_symlink_even_when_it_points_to_source(self):
+        self.target.symlink_to(self.source)
+        with self.assertRaises(OSError):self.publish()
+        self.assertTrue(self.target.is_symlink())
+
+    def test_source_replacement_fails_before_publication(self):
+        self.source.rename(self.workspace/'original.mp4')
+        self.source.write_bytes(b'replaced')
+        with self.assertRaises(OSError):self.publish()
+        self.assertFalse(self.target.exists())
+
+    @unittest.skipIf(os.name=='nt','Directory fsync is POSIX-only')
+    def test_interrupted_directory_sync_leaves_retryable_copy(self):
+        with patch('recovery.os.fsync',side_effect=[None,OSError('fixture directory sync failure')]):
+            with self.assertRaises(OSError):self.publish()
+        self.assertTrue(self.source.samefile(self.target))
+        self.assertEqual(self.publish(),len(b'verified fixture'))

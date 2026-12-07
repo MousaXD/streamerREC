@@ -95,7 +95,8 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(public[0].read_bytes(),b'unrelated media')
         own=Path(rec['filepath'])
         self.assertNotEqual(own,public[0]); self.assertEqual(own.read_bytes(),b'own media')
-        self.assertTrue(own.parent.name.startswith('.capture-'))
+        self.assertEqual(own.parent, public[0].parent)
+        self.assertTrue(own.stem.endswith('-recovered'))
 
     async def test_failed_json_export_preserves_staged_link(self):
         rec=self.record('exportfail');staged=[]
@@ -238,7 +239,11 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.records.clear();main._load_state()
         recovered=self.records['early']
         self.assertEqual(recovered['status'],'error')
-        self.assertEqual((recovered['filepath'],recovered['bytes']),(str(media),len(media.read_bytes())))
+        target = public.with_name(public.stem+'-recovered'+public.suffix)
+        self.assertEqual((recovered['filepath'],recovered['bytes']),(str(target),len(b'owned early capture')))
+        self.assertEqual(target.read_bytes(),b'owned early capture')
+        self.assertFalse(media.exists())
+        self.assertTrue((workspace/(stem+'.f140.m4a')).exists())
         self.assertNotIn('capture_journal',recovered)
         self.assertEqual(public.read_bytes(),b'unrelated public file')
 
@@ -297,11 +302,13 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(journal['opened_identity'])
         self.records.clear();main._load_state()
         recovered=self.records['early-bigo']
-        self.assertEqual(recovered['filepath'],str(media))
+        target = workspace.parent/media.name
+        self.assertEqual(recovered['filepath'],str(target))
         self.assertEqual(recovered['bytes'],len(b'owned before marker'))
         self.assertNotIn('capture_journal',recovered)
-        self.assertTrue((workspace/EVIDENCE_NAME).exists())
-        self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['early-bigo']['filepath'],str(media))
+        self.assertFalse(workspace.exists())
+        self.assertEqual(target.read_bytes(),b'owned before marker')
+        self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['early-bigo']['filepath'],str(target))
 
     async def test_new_bigo_journal_never_falls_back_to_marker_inode(self):
         rec,workspace,stem,journal=self.journal_fixture('no-evidence','bigo')
@@ -363,6 +370,63 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(main._state_load_failed)
         self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['recovery-failure']['capture_journal'],journal)
         self.assertEqual(media.read_bytes(),b'owned')
+        target=workspace.parent/media.name
+        self.assertTrue(target.samefile(media))
+        main._state_load_failed=False
+        self.records.clear();main._load_state()
+        self.assertEqual(self.records['recovery-failure']['filepath'],str(target))
+        self.assertEqual(target.read_bytes(),b'owned')
+        self.assertFalse(media.exists())
+
+    async def test_resolved_tiktok_recovery_requires_child_evidence(self):
+        for rid,confirmed in [('tiktok-unverified',False),('tiktok-confirmed',True)]:
+            rec,workspace,stem,journal=self.journal_fixture(rid,'streamlink')
+            journal['evidence_nonce']='f'*32
+            media=workspace/(stem+'.flv')
+            with media.open('xb') as stream:
+                if confirmed:
+                    write_open_evidence(media,stream.fileno(),journal['evidence_nonce'])
+                stream.write(b'fixture FLV')
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.records.clear();main._load_state()
+        self.assertFalse(self.records['tiktok-unverified'].get('filepath'))
+        recovered=Path(self.records['tiktok-confirmed']['filepath'])
+        self.assertEqual(recovered.parent,workspace.parent)
+        self.assertEqual(recovered.read_bytes(),b'fixture FLV')
+
+    async def test_historical_publication_requires_explicit_confirmation_and_preserves_metadata(self):
+        rec,workspace,stem,journal=self.journal_fixture('historical','streamlink')
+        media=workspace/(stem+'.flv');media.write_bytes(b'fixture FLV')
+        rec.update(status='completed',filepath=str(media),filename=media.name,bytes=11,
+                   capture_stage_review=journal,viewer_samples=[{'seconds':0,'viewers':12}],is_favorite=True)
+        rec.pop('capture_journal')
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.records.clear();main._load_state()
+        rec=self.records['historical']
+        self.assertTrue(media.exists()) # no automatic migration of finished entries
+        self.assertTrue(main._private_capture_indexed(rec))
+        self.assertEqual(main._backup_record_status(rec),'unverified')
+        with patch.object(main,'call_backup',new_callable=AsyncMock) as worker:
+            for action in ('sync','check','evict','restore'):
+                with self.assertRaisesRegex(RuntimeError,'Publish staged capture'):
+                    await main._backup_one(rec,'fixture',action)
+            worker.assert_not_awaited()
+        items=(await main.capture_publication_candidates())['items']
+        self.assertEqual(items,[{'id':'historical','filename':media.name,'bytes':11}])
+        for confirm,size in [(False,11),(True,10)]:
+            with self.assertRaises(main.HTTPException) as error:
+                await main.publish_historical_capture('historical',main.CapturePublicationRequest(confirm=confirm,expected_bytes=size))
+            self.assertIn(error.exception.status_code,(400,409))
+        self.assertTrue(media.exists())
+        result=await main.publish_historical_capture('historical',main.CapturePublicationRequest(confirm=True,expected_bytes=11))
+        self.assertFalse(result['stage_retained'])
+        target=workspace.parent/media.name
+        self.assertEqual(rec['filepath'],str(target))
+        self.assertFalse(main._private_capture_indexed(rec))
+        self.assertEqual(target.read_bytes(),b'fixture FLV')
+        self.assertTrue(rec['is_favorite'])
+        self.assertEqual(rec['viewer_samples'],[{'seconds':0,'viewers':12}])
+        self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['historical']['filepath'],str(target))
 
     async def test_observed_inode_mismatch_never_falls_back(self):
         rec,workspace,stem,journal=self.journal_fixture('observed')

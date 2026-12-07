@@ -1,0 +1,51 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from capture_evidence import EVIDENCE_NAME, read_open_evidence
+from tiktok_capture import capture
+
+
+class PrivateTikTokEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        fixture=tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root=Path(fixture.name).resolve()
+        self.output=self.root/'capture.flv'
+        info=self.root.stat()
+        self.workspace=[info.st_dev,info.st_ino]
+        self.nonce='a'*32
+        self.stream={'type':'http','method':'GET','url':'https://media.example/live','headers':{},'body':None}
+        self.response=MagicMock(status_code=200)
+        self.session=MagicMock()
+        self.session.__enter__.return_value=self.session
+        self.session.get.return_value.__enter__.return_value=self.response
+        self.response.iter_content.return_value=iter([b'FLV\x01\x05\x00\x00\x00\x09',b'fixture'])
+
+    def run_capture(self):
+        with patch('tiktok_capture.requests.Session',return_value=self.session):
+            capture(self.stream,self.output,'http://egress:3128',ownership_nonce=self.nonce)
+
+    def test_child_proves_inode_before_continuing_media_stream(self):
+        def chunks():
+            yield b'FLV\x01\x05\x00\x00\x00\x09'
+            info=self.output.stat()
+            self.assertEqual(read_open_evidence(self.output,self.nonce,self.workspace),[info.st_dev,info.st_ino])
+            yield b'fixture'
+        self.response.iter_content.return_value=chunks()
+        self.run_capture()
+        self.assertEqual(self.output.read_bytes(),b'FLV\x01\x05\x00\x00\x00\x09fixture')
+
+    def test_evidence_failure_stops_before_first_media_write(self):
+        with patch('tiktok_capture.write_open_evidence',side_effect=OSError('fixture evidence failure')):
+            with self.assertRaises(OSError):self.run_capture()
+        self.assertEqual(self.output.stat().st_size,0)
+        self.assertFalse((self.root/EVIDENCE_NAME).exists())
+
+    def test_existing_output_never_gains_child_evidence(self):
+        self.output.write_bytes(b'foreign')
+        with self.assertRaises(FileExistsError):self.run_capture()
+        self.assertEqual(self.output.read_bytes(),b'foreign')
+        self.assertFalse((self.root/EVIDENCE_NAME).exists())

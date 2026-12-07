@@ -17,6 +17,7 @@ import requests
 
 from network_policy import approved_url
 from live_features import extractor_viewer_refusal
+from capture_evidence import write_open_evidence
 
 _ALLOWED_HEADERS = {"user-agent", "accept", "accept-encoding", "accept-language",
                     "referer", "origin", "cookie", "connection"}
@@ -47,7 +48,7 @@ def validate_stream(value):
         return None
 
 
-def capture(stream, output, proxy):
+def capture(stream, output, proxy, *, ownership_nonce=None):
     stream = validate_stream(stream)
     if stream is None or not proxy:
         raise ValueError("Invalid capture handoff")
@@ -70,6 +71,8 @@ def capture(stream, output, proxy):
             if len(first) < 9 or first[:4] != b"FLV\x01":
                 raise ValueError("Unexpected media format")
             with Path(output).open("xb", buffering=0) as target:
+                if ownership_nonce is not None:
+                    write_open_evidence(Path(output), target.fileno(), ownership_nonce)
                 target.write(first)
                 print("[StreamRec] Recording resolved TikTok FLV", flush=True)
                 for chunk in chunks:
@@ -158,12 +161,13 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "probe":
         return probe_main(sys.argv[2:])
     try:
-        if len(sys.argv) != 2 or os.environ.get("STREAMREC_HARDENED") != "1":
+        if (len(sys.argv) != 3 or not re.fullmatch(r"[0-9a-f]{32}", sys.argv[2])
+                or os.environ.get("STREAMREC_HARDENED") != "1"):
             raise ValueError("Invalid capture mode")
         raw = sys.stdin.buffer.read(MAX_PAYLOAD + 1)
         if len(raw) > MAX_PAYLOAD:
             raise ValueError("Oversized capture handoff")
-        capture(json.loads(raw), sys.argv[1], os.environ.get("STREAMREC_EGRESS_PROXY", ""))
+        capture(json.loads(raw), sys.argv[1], os.environ.get("STREAMREC_EGRESS_PROXY", ""), ownership_nonce=sys.argv[2])
         return 0
     except requests.exceptions.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else None

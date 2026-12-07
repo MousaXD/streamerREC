@@ -72,6 +72,15 @@ try {
     const favoriteStart=requests.length;window.confirm=message=>{confirmation=message;return false};await backupRecord('favorite','evict');
     if(requests.length!==favoriteStart||!confirmation.includes('This recording is a favorite')||!confirmation.includes('Saved destination:'))throw Error('Explicit favorite removal confirmation omitted context');
     backupSelected=new Set(['large-0','large-1']);await openBackup('large-2');if(backupSelected.size||$('backupSearch').value!=='large-2')throw Error('Opening a recording retained unrelated bulk selection');
+    const staged={id:'staged',filename:'staged.mp4',publication_required:true,local_available:true,status:'unverified',backup:ref,bytes:100};
+    const stagedReceiptOnly={...staged,id:'staged-receipt',local_available:false};
+    backupData={...backupData,recordings:[staged,stagedReceiptOnly]};backupSelected=new Set(backupData.recordings.map(r=>r.id));$('backupSearch').value='';$('backupFilter').value='';renderBackupRows();
+    if(!$('backupRows').textContent.includes('Publish staged capture in Operations first')||[...$('backupRows').querySelectorAll('button')].some(b=>!b.disabled)||['backupSync','backupCheck','backupBulkSync','backupBulkCheck','backupBulkRestore','backupBulkEvict'].some(id=>!$(id).disabled))throw Error('Private staged backup actions exposed');
+    const stagedStart=requests.length;window.confirm=()=>true;for(const action of ['sync','evict','restore']){await backupRecord('staged',action);await backupRecord('staged-receipt',action)}for(const action of ['sync','check','restore','evict'])await runBackupBulk(action);
+    if(requests.length!==stagedStart)throw Error('Private staged backup mutation dispatched');
+    const ordinary={id:'ordinary',local_available:true,status:'verified',backup:ref,bytes:200};backupData.recordings.push(ordinary);backupSelected.add(ordinary.id);renderBackupRows();
+    if($('backupBulkSync').disabled||$('backupBulkCheck').disabled||$('backupBulkEvict').disabled||!$('backupBulkRestore').disabled)throw Error('Private staged selection blocked eligible copies');
+    await runBackupBulk('sync');const stagedBulk=JSON.parse(requests.slice(stagedStart).find(r=>r[0]==='/api/backup/bulk')[2]);if(stagedBulk.ids.join(',')!=='ordinary')throw Error('Mixed backup included private staged media');
     document.body.dataset.backupSmoke='PASS';
   }catch(e){document.body.dataset.backupSmoke='FAIL';document.body.dataset.backupError=String(e)}})();</script>`;
   const path=join(dir,'fixture.html');writeFileSync(path,html.replace('<script>',mock+'<script>').replace('</body>',test+'</body>'));
