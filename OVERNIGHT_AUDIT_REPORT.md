@@ -100,12 +100,108 @@ Commit identifier: `Exercise viewer HTTP status validation in offline media smok
 
 The complete offline recording smoke recorded and finalized real synthetic MP4 but failed its expected room-info/likes assertions. The fixture curl executable supplied JSON without the HTTP/proxy status emitted by curl's `--write-out`; the existing production probe correctly rejected this incomplete evidence and fell back to yt-dlp. `tests/smoke_live_features.py` now emits the successful synthetic status and timing fields. No production probe, refusal handling or test assertion was relaxed. Rerun passed pairing/replay protection, actual FFmpeg recording, concurrent viewer and like observations, authenticated range playback, drain with active media, restart persistence and generation-matched release. No external provider contacted.
 
-## Prioritized backlog
+## Final integration review
 
-1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.
-2. Mounted backup receipt continuity and timestamp changes: keep quick operations metadata-only; distinguish mount evidence from cryptographic integrity and provider upload completion. No cloud durability attestation available from the mount alone.
-3. Library backup actions: mixed-selection eligibility, clear skip reasons and safe confirmation, particularly favorites and backup-only media.
-4. Security: review malformed origin handling, upload bounds and filesystem publication; review legacy non-hardened egress separately.
-5. Broader integration and deployment review; provider-specific reliability, signer build, actual cloud upload completion, sustained load and browser coverage need separate evidence.
+- Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.
+- All **50** host backup-worker tests passed separately with an empty isolated rclone configuration. These overlap the Python suite and are not additional unique tests. Full worker paths were exercised on synthetic files, not the real mount.
+- Four standalone frontend tests passed: backup controls, library/session/operations, viewer/playback and responsive frontend design. The separate account browser smoke requires a dedicated browser debug port and disposable server/account; a bare invocation failed before connecting because the required port was absent. It was not run against production. Account and API security unit tests and isolated pairing/media HTTP smoke passed.
+- Hardened startup/HTTP health, graceful shutdown and empty SQLite integrity passed. Full recording/analytics/restart smoke passed after correcting the stale curl fixture, committed as `e361496`. No production response, cookie or provider data was used.
+- Reviewed the combined source diff, compatibility of full/quick receipts and persisted jobs, maintenance admission, no schema migrations, and worker capability negotiation. `git diff --check` passed with the repository's CRLF convention. No Dockerfile, dependency, Compose or GitHub Actions changes. No secrets or runtime data staged. Hosted CI completion, canonical image build, cross-version image rehearsal, signer build and live-provider behavior have not been established.
+- Final read-only production sample: recorder container ID and start timestamp match the initial sample; recorder healthy with zero restarts, ingress and egress healthy, host backup user service active. Last 200 recorder log lines within ten minutes had zero matched warning/error/critical/traceback markers. Root filesystem had approximately 45 GiB free and host retained several GiB available memory; swap was still in use. These are point-in-time observations, not an uninterrupted recording or upload guarantee. No production service, configuration, database, recording, encrypted backup, or mount was restarted, redeployed, edited, transferred or moved by this audit.
 
-Deployment is deferred to the operator. Follow `docs/deployment-runbook.md`, preserving the current image, worker source and a fresh private state snapshot; never restore stale state automatically. No automatic deployment added.
+## Commit ledger
+
+| Commit | Independently validated improvement |
+| --- | --- |
+| `9f931b9` | SQLite snapshot write amplification |
+| `cccea59` | Preserve mounted timestamp evidence on retry |
+| `d4645fc` | Mixed backup selection and action eligibility |
+| `d0057e0` | Safe recovered capture publication and historical review |
+| `4856d55` | Ingress relay shutdown and idle bounds |
+| `533dbc4` | Malformed origin handling and bounded uploads |
+| `5e319a5` | Millisecond analytics precision |
+| `05f5a09` | Avoid expensive historical checks between backup sweeps |
+| `a88e6b4` | Candidate build local-daemon storage headroom |
+| `471a2f0` | Mounted backup range playback without full-video checks |
+| `4ba0640` | Metadata-only mounted catalog recovery |
+| `e361496` | Correct offline viewer HTTP status fixture |
+
+Each listed commit was pushed without force and remote `main` was checked against the committed revision. The handover documentation commit follows these engineering commits.
+
+## Prioritized remaining work
+
+1. **Deployment provenance and safe admission (blocker).** The running recorder image's source revision does not resolve in local Git history. Preserve its actual image and loaded worker version; recover and verify their source before choosing a source-layer upgrade. The running Compose service uses configuration beyond the repository-default file. Review all original Compose files, environment and overrides privately. Never replace them with guessed defaults. An independently built canonical candidate, with a reviewed compatibility/rollback procedure, is an alternative if exact source cannot be recovered. No candidate image was built in this audit; the local base was used only as a dependency runtime for offline source-overlay tests. Do not bypass provenance validation.
+2. **Historical capture publication.** After a safe upgrade, use Operations review only for entries with verified staging ownership and explicit operator confirmation. Ambiguous artifacts need separate review; do not chmod, scan or bulk relocate private production directories. Existing production media remains untouched.
+3. **Cloud completion.** The Cryptomator-mounted filesystem alone cannot reliably attest that encrypted objects finished uploading to Google Drive. A trustworthy future solution needs a documented provider/client completion signal bound to the exact encrypted objects and relevant revision, with unknown state failing closed. Do not infer cloud durability from mount health, elapsed time, size, timestamp or a local receipt; retain explicit operator confirmation for quick local removal. Actual FUSE/network performance and remount behavior need separate approved testing.
+4. **Long-running recording/provider coverage.** Synthetic capture and interruption tests are green, but real TikTok/BIGO provider changes, live disconnects, prolonged disk pressure, audiovisual drift, prolonged cloud outages, and signer/event collection require nonproduction fixtures or an authorized validation window. Do not bypass provider refusals. Missing analytics remain unavailable rather than zero.
+5. **Further performance/security/UX.** Profile JSON compatibility export and historical periodic scans with larger synthetic libraries; bound multipart transport-level temporary-disk usage; review legacy guest/egress paths and dependencies with an updated vulnerability inventory; exercise real browser account flows, accessibility and prolonged concurrent playback. A full supply-chain/security audit, canonical build and sustained-load comparison remain outstanding. Avoid broad rewrites without measurements.
+
+## Operator-only deployment and rollback procedure
+
+**Do not deploy immediately.** The provenance blocker above is unresolved. No commands in this section were executed against production. These are conditional instructions for a separately approved maintenance window, not a new deployment or a waiver of the audit's production safety restrictions. See [deployment runbook](docs/deployment-runbook.md) and [operator checklist](docs/operator-upgrade-checklist.md). The checklist's example historical revision is not a statement about the current running image.
+
+Preparation in the repository (Bash), after ensuring the host can spare the resources:
+
+```sh
+set -euo pipefail
+git switch main
+git pull --ff-only origin main
+test -z "$(git status --porcelain)"
+rev=$(git rev-parse HEAD)
+running_image=$(docker inspect --format '{{.Image}}' streamrec)
+base_rev=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$running_image")
+# This check currently FAILS. Stop until the exact source is recovered.
+git cat-file -e "$base_rev^{commit}"
+base="streamerrec-streamrec:rollback-${base_rev:0:7}"
+# Preserve a new rollback tag, never overwrite an existing different tag.
+if docker image inspect "$base" >/dev/null 2>&1; then
+  test "$(docker image inspect --format '{{.Id}}' "$base")" = "$running_image"
+else
+  docker tag "$running_image" "$base"
+fi
+python3 scripts/build_candidate.py --base-image "$base" --base-revision "$base_rev" --revision "$rev"
+candidate="streamerrec-streamrec:candidate-${rev:0:7}"
+python3 scripts/rehearse_upgrade.py --base-image "$base" --base-revision "$base_rev" --candidate-revision "$rev"
+```
+
+If any check fails, leave production running. After candidate lifecycle/media tests and verified rehearsal, agree a maintenance window, prevent new admissions with supported controls, allow active recordings, finalizers, transfers, playback and other jobs to finish naturally, and verify quiescence. Use the existing maintenance gate if actually supported; never fake it in legacy state. The host worker's exact previously loaded source and service configuration must be preserved before restart. The four source fingerprint files are `backup_worker.py`, `offline_transcription.py`, `recording_library.py`, `transcript_tools.py`. Do not assume the files currently in the checkout are the running worker version. If that version cannot be verified, defer replacement.
+
+Make a private online SQLite snapshot before any replacement (set `STATE_DB` privately to the verified existing SQLite file; do not infer its path from a guess):
+
+```sh
+umask 077
+mkdir -p -m 700 .deployment-snapshots
+snapshot_dir=$(mktemp -d .deployment-snapshots/upgrade.XXXXXXXX)
+python3 scripts/snapshot_database.py "$STATE_DB" --output "$snapshot_dir/before.sqlite3"
+python3 scripts/snapshot_database.py "$snapshot_dir/before.sqlite3" --check
+python3 scripts/deployment_preflight.py --candidate-revision "$rev" --rollback-image "$base" --rollback-revision "$base_rev"
+```
+
+Preflight is advisory and may legitimately report a blocker for a legacy recorder or worker. Never bypass it by changing production state outside supported operator controls. Verify worker idle/source compatibility in the agreed window; only then may the operator restart the existing reviewed user service with `systemctl --user restart streamrec-backup.service`. Do not run the installer merely to upgrade source; it also rewrites service configuration and ACLs. Require the expected worker fingerprint, `worker_status_protocol: 1`, `read_range_fast_protocol: 1` and `catalog_record_fast_protocol: 1` before using the new quick operations.
+
+For recorder replacement, use the **exact existing reviewed Compose invocation** in a Bash array `compose_cmd`, retaining all original project, environment and configuration-file arguments. Because production has extra Compose configuration, a literal default-file invocation cannot safely be supplied. Append a private temporary image-only override, verify its effective recorder image and otherwise unchanged effective configuration, then replace only the recorder during the approved idle window:
+
+```sh
+printf 'services:\n  streamrec:\n    image: "%s"\n' "$candidate" > "$snapshot_dir/candidate.yml"
+"${compose_cmd[@]}" -f "$snapshot_dir/candidate.yml" config --quiet
+# Privately compare the full effective configuration before proceeding.
+"${compose_cmd[@]}" -f "$snapshot_dir/candidate.yml" up -d --no-deps --no-build --pull never streamrec
+docker inspect --format '{{.State.Health.Status}}' streamrec
+test "$(docker inspect --format '{{.Image}}' streamrec)" = "$(docker image inspect --format '{{.Id}}' "$candidate")"
+python3 scripts/snapshot_database.py "$STATE_DB" --output "$snapshot_dir/after.sqlite3"
+python3 scripts/verify_continuity.py "$snapshot_dir/before.sqlite3" "$snapshot_dir/after.sqlite3"
+```
+
+Verify maintenance and worker status again, SQLite/JSON export, receipt identity continuity, health and reviewed topology; only release drain after explicit operator approval. The ingress fix needs a separately built and reviewed ingress image and replacement window; do not recreate ingress/egress/signer with the recorder.
+
+Rollback, only after safely preventing new work and confirming all admitted work has ended, uses the preserved exact image and the same reviewed Compose arguments:
+
+```sh
+printf 'services:\n  streamrec:\n    image: "%s"\n' "$base" > "$snapshot_dir/rollback.yml"
+"${compose_cmd[@]}" -f "$snapshot_dir/rollback.yml" config --quiet
+"${compose_cmd[@]}" -f "$snapshot_dir/rollback.yml" up -d --no-deps --no-build --pull never streamrec
+test "$(docker inspect --format '{{.Image}}' streamrec)" = "$running_image"
+docker inspect --format '{{.State.Health.Status}}' streamrec
+```
+
+If worker rollback is required, restore its separately verified prior source files and reviewed service definition, then restart only the idle worker using the same service command above. Preserve fresh state and validate continuity after rollback. No schema migration is required by this change set; do not automatically replace newer state with the pre-upgrade snapshot. Any state restoration is a separate reviewed recovery operation. Quick catalog receipts and publication metadata should be reviewed before rolling back to a version that does not understand their newer semantics.
