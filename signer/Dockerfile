@@ -27,9 +27,20 @@ RUN --network=none python3 scripts/collect_registry_notices.py --output /src/reg
 # The runtime carries the broker, trust roots, healthcheck client and notices.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
+# Debian 12 security fixes verified against the public security index. Keep
+# this runtime-specific, separate from the compiler environment above.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        libzstd1 libpam-modules-bin libpam-modules libpam-runtime libpam0g zlib1g \
+    && for spec in libzstd1=1.5.4+dfsg2-5+deb12u1 \
+        libpam-modules-bin=1.5.2-6+deb12u3 libpam-modules=1.5.2-6+deb12u3 \
+        libpam-runtime=1.5.2-6+deb12u3 libpam0g=1.5.2-6+deb12u3 \
+        zlib1g=1:1.2.13.dfsg-1+deb12u1; do \
+        installed="$(dpkg-query -W -f='${Version}' "${spec%%=*}")" \
+        && dpkg --compare-versions "$installed" ge "${spec#*=}" || exit 1; \
+    done \
     && apt-get clean
 
 COPY --from=builder /src/target/release/ttl-live-api /usr/local/bin/ttl-live-api

@@ -1,4 +1,7 @@
 FROM python:3.12.16-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+# Same verified pip wheel as the recorder's pinned Python base.
+RUN printf '%s\n' 'pip==26.3 --hash=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13' \
+    | python -m pip install --no-cache-dir --require-hashes --no-deps --only-binary=:all: -r /dev/stdin
 WORKDIR /app
 COPY ingress.py .
 USER 65534:65534
