@@ -332,6 +332,14 @@ class BackupWorker:
             raise RuntimeError('Destination filesystem changed; reconnect the original drive or choose the destination again')
         return destination
 
+    def checked_destination_snapshot(self, target, expected=None):
+        """Never replace an approved identity with a later mount snapshot."""
+        destination=self.checked_destination(target,expected)
+        identity=self.identity(destination)
+        if expected is not None and identity!=expected:
+            raise RuntimeError('Destination filesystem changed; reconnect the original drive or choose the destination again')
+        return destination,identity
+
     def target_file(self, destination, relative):
         if not isinstance(relative,str) or len(relative)>1024:
             raise ValueError('Invalid backup object path')
@@ -431,23 +439,26 @@ class BackupWorker:
 
     def verify(self, ref):
         self.validate_receipt(ref)
-        target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
-        identity=self.identity(target)
+        target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
         return self._verify_target(ref,target) and self.identity(target)==identity
 
     def replicate(self, ref, destination, identity=None):
         """Copy an existing verified backup to another configured destination."""
         self.validate_receipt(ref)
-        source=self.checked_destination(ref['destination'],ref.get('destination_identity'))
-        target=self.checked_destination(destination,identity)
+        source,source_identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
+        target,target_identity=self.checked_destination_snapshot(destination,identity)
+        def check_destinations():
+            if self.identity(source)!=source_identity or self.identity(target)!=target_identity:
+                raise RuntimeError('Destination filesystem changed')
         if not self._verify_target(ref,source): raise RuntimeError('Source backup failed verification')
-        target_identity=self.identity(target)
+        check_destinations()
         for path, md5, size in ((ref['media'],ref['md5'],ref['bytes']),(ref['metadata'],ref['metadata_md5'],ref['metadata_bytes'])):
             if not self.stat_matches(target,path,md5,size):
+                check_destinations()
                 self.run('copyto','--immutable','--checksum','--',self.target_file(source,path),self.target_file(target,path),timeout=7200)
             if not self.stat_matches(target,path,md5,size):
                 raise RuntimeError('Secondary copy verification failed')
-        if self.identity(target)!=target_identity: raise RuntimeError('Destination filesystem changed')
+            check_destinations()
         return {'ref':{**ref,'destination':target,'destination_identity':target_identity,'verified_at':time.time(),'verification_method':'checksum','remote_mtime_ns':None}}
 
     @staticmethod
@@ -462,7 +473,7 @@ class BackupWorker:
 
     def catalog(self, destination, identity=None, offset=0):
         if type(offset) is not int or not 0<=offset<=100000: raise ValueError('Invalid catalog offset')
-        target=self.checked_destination(destination,identity)
+        target,identity=self.checked_destination_snapshot(destination,identity)
         latest={}
         if target.startswith('/'):
             root=Path(target)/'StreamRec'
@@ -490,6 +501,7 @@ class BackupWorker:
                 latest[parts[3]]=entry
             if len(latest)>100000: raise RuntimeError('Catalog too large; split destination into smaller folders')
         ordered=sorted(latest.values(),key=lambda x:x['id'])
+        if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during catalog scan')
         return {'entries':ordered[offset:offset+200],'total':len(ordered),'next_offset':offset+200 if offset+200<len(ordered) else None}
 
     def parse_catalog_record(self, payload, relative, parts, target, identity):
@@ -511,7 +523,7 @@ class BackupWorker:
 
     def catalog_record(self, destination, relative, identity=None):
         parts=self.catalog_parts(relative)
-        target=self.checked_destination(destination,identity)
+        target,identity=self.checked_destination_snapshot(destination,identity)
         obj=self.target_file(target,relative)
         if target.startswith('/'):
             path=Path(obj)
@@ -520,7 +532,8 @@ class BackupWorker:
         else:
             # Limit the provider response to the largest supported metadata document.
             payload=self._bounded_output(('cat','--count',str(MAX_REQUEST+1),'--',obj),timeout=120,limit=MAX_REQUEST)
-        result=self.parse_catalog_record(payload,relative,parts,target,self.identity(target))
+        if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during catalog recovery')
+        result=self.parse_catalog_record(payload,relative,parts,target,identity)
         ref=result['ref'];ref['verified_at']=time.time()
         if not self.verify(ref): raise RuntimeError('Recovered media or metadata failed checksum verification')
         return result
@@ -575,6 +588,8 @@ class BackupWorker:
         self.validate_receipt(ref,playback=True)
         if offset>=ref['bytes']:
             raise ValueError('Invalid media receipt')
+        if not isinstance(ref.get('destination'),str) or ref['destination'].startswith('/'):
+            raise ValueError('Remote playback requires a configured remote')
         target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
         media=self.target_file(target,ref['media'])
         meta=self.target_file(target,ref['metadata'])
@@ -706,28 +721,40 @@ class BackupWorker:
         self.validate_receipt(ref,playback=True)
         if offset>=ref['bytes']:
             raise ValueError('Invalid media receipt')
-        target = self.checked_destination(ref['destination'], ref.get('destination_identity'))
+        target,identity = self.checked_destination_snapshot(ref['destination'], ref.get('destination_identity'))
         if not target.startswith('/'):
             raise ValueError('Direct playback requires a mounted folder')
         media = Path(self.target_file(target,ref['media']))
         meta = Path(self.target_file(target,ref['metadata']))
-        key=(str(media),str(meta),ref['md5'],ref['metadata_md5'])
+        key=(str(media),str(meta),ref['md5'],ref['metadata_md5'],identity['device'],identity['inode'])
         deadline=time.monotonic()+270
-        identity=self.identity(target)
-        with pinned_file(media,ref['bytes']) as (f,media_info), pinned_file(meta,ref['metadata_bytes']) as (m,meta_info):
-            before=(file_identity(media_info),file_identity(meta_info))
-            with self.playback_lock: cached=self.playback_cache.get(key)
-            if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
-                if bounded_digest(f,ref['bytes'],deadline)!=ref['md5'] or bounded_digest(m,ref['metadata_bytes'],deadline)!=ref['metadata_md5']:
-                    raise RuntimeError('Backup checksum mismatch')
-            f.seek(offset);data=f.read(min(count,ref['bytes']-offset))
-        if self.identity(target)!=identity or len(data)!=min(count,ref['bytes']-offset):
-            raise RuntimeError('Backup changed during playback')
-        with self.playback_lock:
-            if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
-                if len(self.playback_cache)>=64:self.playback_cache.clear()
-                self.playback_cache[key]=(before,time.monotonic())
-        return {'data':base64.b64encode(data).decode('ascii')}
+        def check_paths(before):
+            if (self.checked_destination(target,identity)!=target
+                    or Path(self.target_file(target,ref['media']))!=media
+                    or Path(self.target_file(target,ref['metadata']))!=meta
+                    or (file_identity(media.lstat()),file_identity(meta.lstat()))!=before):
+                raise RuntimeError('Backup changed during playback')
+        try:
+            with pinned_file(media,ref['bytes']) as (f,media_info), pinned_file(meta,ref['metadata_bytes']) as (m,meta_info):
+                before=(file_identity(media_info),file_identity(meta_info))
+                check_paths(before)
+                with self.playback_lock: cached=self.playback_cache.get(key)
+                if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
+                    if bounded_digest(f,ref['bytes'],deadline)!=ref['md5'] or bounded_digest(m,ref['metadata_bytes'],deadline)!=ref['metadata_md5']:
+                        raise RuntimeError('Backup checksum mismatch')
+                check_paths(before)
+                f.seek(offset);data=f.read(min(count,ref['bytes']-offset))
+            check_paths(before)
+            if len(data)!=min(count,ref['bytes']-offset):
+                raise RuntimeError('Backup changed during playback')
+            with self.playback_lock:
+                if not cached or cached[0]!=before or time.monotonic()-cached[1]>300:
+                    if len(self.playback_cache)>=64:self.playback_cache.clear()
+                    self.playback_cache[key]=(before,time.monotonic())
+            return {'data':base64.b64encode(data).decode('ascii')}
+        except BaseException:
+            with self.playback_lock:self.playback_cache.pop(key,None)
+            raise
 
     def stage_directory(self, *, create=False):
         stage=self.control/'staging'
@@ -832,8 +859,7 @@ class BackupWorker:
         if not isinstance(token,str) or not DIGEST.fullmatch(token):
             raise ValueError('Invalid restore token')
         self.validate_receipt(ref)
-        target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
-        identity=self.identity(target)
+        target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
         deadline=time.monotonic()+7450
         if not self._verify_target(ref,target) or self.identity(target)!=identity:
             raise RuntimeError('Backup could not be verified')
@@ -908,24 +934,27 @@ class BackupWorker:
         if op=='verify': return {'verified':self.verify(req['ref']),'checked_at':time.time()}
         if op=='check_fast':
             ref=req['ref']; self.validate_receipt(ref)
-            target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
-            identity=self.identity(target)
+            target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
             stamp=self.mounted_media_stat(target,ref['media'],ref['bytes'],ref.get('remote_mtime_ns'))
             # Only read the small JSON sidecar, never the video bytes.
             if not self.stat_matches(target,ref['metadata'],ref['metadata_md5'],ref['metadata_bytes']):
                 raise RuntimeError('Backup metadata missing or changed; sync required')
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
             self.mounted_media_stat(target,ref['media'],ref['bytes'],stamp)
+            if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
             return {'ref':{**ref,'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}}
         if op=='replicate': return self.replicate(req['ref'],req['destination'],req.get('destination_identity'))
         if op=='catalog': return self.catalog(req['destination'],req.get('destination_identity'),req.get('offset',0))
         if op=='catalog_record': return self.catalog_record(req['destination'],req['metadata'],req.get('destination_identity'))
         if op=='catalog_record_fast': return self.catalog_record_fast(req['destination'],req['metadata'],req.get('destination_identity'))
         if op in ('check_metadata','sync_metadata','sync_metadata_fast'):
-            ref=req['ref']; target=self.checked_destination(ref['destination'],ref.get('destination_identity')); payload=self.metadata_payload(ref,req['metadata']); md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
-            if op=='check_metadata': return {'verified':md5==ref['metadata_md5']}
-            self.validate_receipt(ref)
-            identity=self.identity(target)
+            ref=req['ref']; self.validate_receipt(ref)
+            target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity')); payload=self.metadata_payload(ref,req['metadata']); md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
+            if op=='check_metadata':
+                # Compare the generated sidecar to its receipt, not the
+                # remote object. A changed mount still invalidates the check.
+                if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
+                return {'verified':md5==ref['metadata_md5'] and len(payload)==ref['metadata_bytes']}
             if op=='sync_metadata_fast':
                 stamp=self.mounted_media_stat(target,ref['media'],ref['bytes'],ref.get('remote_mtime_ns'))
                 # Check an existing small sidecar; reconstruct a missing one
@@ -938,11 +967,13 @@ class BackupWorker:
                         raise RuntimeError('Backup metadata could not be verified; video left untouched')
             elif not self.stat_matches(target,ref['media'],ref['md5'],ref['bytes']): raise RuntimeError('Backup media could not be verified')
             relative=ref['media'].rsplit('/',1)[0]+'/recording-'+md5+'.json'
+            if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             with tempfile.NamedTemporaryFile() as f:
                 f.write(payload);f.flush();self.copy_verified(Path(f.name),target,relative,md5,len(payload))
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             if op=='sync_metadata_fast':
                 self.mounted_media_stat(target,ref['media'],ref['bytes'],stamp)
+                if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
                 evidence={'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}
             else:
                 evidence={'verification_method':'checksum','verified_at':time.time(),'remote_mtime_ns':None}
@@ -971,7 +1002,7 @@ class BackupWorker:
             # Explicit eviction and full check always hash the local bytes afresh.
             md5=prior.get('md5') if prior.get('signature')==before and DIGEST.fullmatch(str(prior.get('md5',''))) else digest(source)
             if signature(source)!=before: raise RuntimeError('Recording changed during hashing')
-            target=self.checked_destination(req['destination'],req.get('destination_identity')); identity=self.identity(target); meta=req['metadata']; rid=meta['id']
+            target,identity=self.checked_destination_snapshot(req['destination'],req.get('destination_identity')); meta=req['metadata']; rid=meta['id']
             if not isinstance(rid,str) or not SAFE_ID.fullmatch(rid): raise ValueError('Invalid recording ID')
             base='StreamRec/'+component(meta.get('platform'))+'/'+component(meta.get('account_username') or meta.get('account_display_name'))+'/'+rid+'/'+md5
             name=component(source.name)
@@ -987,7 +1018,7 @@ class BackupWorker:
                 if (not target.startswith('/') or not isinstance(legacy,dict)
                         or legacy.get('destination')!=target.rstrip('/')+'/StreamRec' or not legacy.get('identity')):
                     raise ValueError('Invalid legacy nested backup folder')
-                old=self.checked_destination(legacy['destination'],legacy['identity'])
+                old,old_identity=self.checked_destination_snapshot(legacy['destination'],legacy['identity'])
                 # An interrupted earlier transfer may have no receipt. Reuse
                 # its exact content-addressed media rather than copying it again.
                 old_media=Path(self.target_file(old,media))
@@ -998,7 +1029,8 @@ class BackupWorker:
                         self.mounted_media_stat(old,media,before[0])
                     elif not self.stat_matches(old,media,md5,before[0]):
                         raise RuntimeError('Existing nested media could not be verified; no duplicate media uploaded')
-                    target=old; identity=self.identity(old); reused=True
+                    if self.identity(old)!=old_identity: raise RuntimeError('Destination filesystem changed during backup')
+                    target=old; identity=old_identity; reused=True
             # Immutable, content-addressed media and independently versioned metadata.
             payload=self.metadata_payload({'media':media,'md5':md5,'bytes':before[0]},meta)
             meta_md5=hashlib.md5(payload,usedforsecurity=False).hexdigest(); metadata=base+'/recording-'+meta_md5+'.json'
@@ -1020,6 +1052,7 @@ class BackupWorker:
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             if fast:
                 self.mounted_media_stat(target,media,before[0],stamp)
+                if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
                 evidence={'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}
             else:
                 evidence={'verification_method':'checksum','verified_at':time.time()}

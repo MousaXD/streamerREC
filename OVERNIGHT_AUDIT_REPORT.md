@@ -122,6 +122,14 @@ Commit identifier: `Include chat replay in the restricted Docker build context`.
 
 Hosted integration run `47898484186` at `763fb98` succeeded in source review, signer and Windows jobs but failed at the recorder Docker build: `/chat_replay.py` was missing from the context. `chat_replay.py` is tracked and explicitly copied by Dockerfile, but `.dockerignore` omitted it. Added the exact filename to the closed allowlist and a regression checking every explicit COPY input for recorder, ingress and egress recipes; broad inclusion rules remain forbidden. The new test passed. No runtime directory, credentials or recordings were added to the context. A later run `47899926957` reported startup failure with no jobs, so hosted validation of this correction is still required. Canonical build was not rerun on the production host.
 
+## Second pass — preserve approved mount identity throughout backup work
+
+Commit identifier: `Keep backup verification bound to the approved mount identity`.
+
+Worker operations first checked a receipt's expected filesystem identity, then independently sampled the mount and could inadvertently accept a different filesystem as the new baseline. Reproduced synthetically with expected identity A followed by B/B. `backup_worker.py` now binds the initial snapshot to the approved identity and rechecks after final media/metadata observations for verification, catalog, restore, sync, legacy reuse and replication. Both replication endpoints remain bound; checksum playback cache keys include mount identity and pinned-path checks surround range reads. Remote-range operation rejects mounted paths, avoiding accidental bypass. Metadata-only consistency checks now validate receipt and both generated digest and length, without claiming remote verification. Quick operations still do not hash the remote video. Legacy receipts without an identity retain their initial observation semantics. These checks cannot make mount identity atomic across an external rclone subprocess or detect an A-to-B-to-A transition between observations.
+
+Validation: all 58 host worker tests passed (19.245 s), including eight new regression methods across mount drift, full/quick playback, catalog, replication, metadata and final stat; empty temporary HOME/rclone configuration, synthetic local aliases, two permitted CPUs, bounded timeout. No actual remote or production mount access. No worker protocol or schema change.
+
 ## Final integration review
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.

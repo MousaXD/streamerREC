@@ -365,6 +365,97 @@ class FastMountedPlaybackTests(unittest.TestCase):
         self.assertIn('verified_at',result['ref'])
         self.assertNotIn('quick_checked_at',result['ref'])
 
+    def test_remount_between_approval_and_snapshot_is_not_adopted(self):
+        old=self.ref['destination_identity'];new={**old,'inode':old['inode']+1}
+        operations=(
+            {'op':'verify','ref':self.ref},
+            {'op':'check_fast','ref':self.ref},
+            {'op':'restore','ref':self.ref,'token':'a'*32},
+            {'op':'catalog_record','destination':str(self.dest),'destination_identity':old,'metadata':self.ref['metadata']},
+            {'op':'read_range','ref':self.ref,'offset':0,'count':1},
+            {'op':'check_metadata','ref':self.ref,'metadata':{'id':'r1'}},
+            {'op':'sync_metadata_fast','ref':self.ref,'metadata':{'id':'r1'}},
+        )
+        for request in operations:
+            with self.subTest(op=request['op']),patch.object(self.worker,'identity',side_effect=[old,new]), \
+                    patch.object(self.worker,'_verify_target',side_effect=AssertionError('unexpected verification')), \
+                    patch('backup_worker.pinned_file',side_effect=AssertionError('unexpected file open')):
+                with self.assertRaisesRegex(RuntimeError,'filesystem changed'):self.worker.execute(request)
+        self.assertFalse((self.control/'staging').exists())
+
+    def test_sync_does_not_write_to_replacement_destination(self):
+        source=self.source/'sample.mp4';source.write_bytes(self.payload)
+        old=self.ref['destination_identity'];new={**old,'inode':old['inode']+1}
+        for op in ('sync','sync_fast'):
+            with self.subTest(op=op),patch.object(self.worker,'identity',side_effect=[old,new]), \
+                    patch.object(self.worker,'copy_verified',side_effect=AssertionError('unexpected copy')), \
+                    patch.object(self.worker,'copy_mounted_quick',side_effect=AssertionError('unexpected quick copy')):
+                with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
+                    self.worker.execute({'op':op,'source':source.name,'destination':str(self.dest),
+                                         'destination_identity':old,'metadata':{'id':'r1'}})
+
+    def test_full_catalog_rejects_remount_after_metadata_read(self):
+        old=self.ref['destination_identity'];new={**old,'inode':old['inode']+1}
+        with patch.object(self.worker,'identity',side_effect=[old,old,new]), \
+                patch.object(self.worker,'verify',side_effect=AssertionError('unexpected verification')):
+            with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
+                self.worker.catalog_record(str(self.dest),self.ref['metadata'],old)
+
+    def test_catalog_scan_and_metadata_check_reject_final_remount(self):
+        old=self.ref['destination_identity'];new={**old,'inode':old['inode']+1}
+        for request in ({'op':'catalog','destination':str(self.dest),'destination_identity':old},
+                        {'op':'check_metadata','ref':self.ref,'metadata':{'id':'r1'}}):
+            with self.subTest(op=request['op']),patch.object(self.worker,'identity',side_effect=[old,old,new]):
+                with self.assertRaisesRegex(RuntimeError,'filesystem changed'):self.worker.execute(request)
+        request={'op':'check_metadata','ref':self.ref,'metadata':{'id':'r1'}}
+        self.assertEqual(self.worker.execute(request),{'verified':True})
+        self.assertEqual(self.worker.execute({**request,'ref':{**self.ref,'metadata_bytes':self.ref['metadata_bytes']+1}}),{'verified':False})
+        with self.assertRaises(ValueError):
+            self.worker.execute({**request,'ref':{**self.ref,'metadata':'../foreign.json'}})
+
+    def test_quick_check_rejects_remount_during_final_media_stat(self):
+        old=self.ref['destination_identity'];new={**old,'inode':old['inode']+1}
+        original_stat=self.worker.mounted_media_stat
+        with patch.object(self.worker,'identity',wraps=self.worker.identity) as identity, \
+                patch.object(self.worker,'stat_matches',return_value=True):
+            def stat_media(*args,**kwargs):
+                stamp=original_stat(*args,**kwargs)
+                if args[3]==self.ref['remote_mtime_ns'] and stat_check.call_count==2:identity.return_value=new
+                return stamp
+            with patch.object(self.worker,'mounted_media_stat',side_effect=stat_media) as stat_check:
+                with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
+                    self.worker.execute({'op':'check_fast','ref':self.ref})
+
+    def test_full_mounted_playback_rejects_remount_and_clears_cache(self):
+        request={'op':'read_range','ref':self.ref,'offset':0,'count':1}
+        self.worker.execute(request)
+        self.assertTrue(self.worker.playback_cache)
+        old=self.ref['destination_identity'];new={**old,'inode':old['inode']+1}
+        with patch.object(self.worker,'identity',side_effect=[old,old,old,old,new]):
+            with self.assertRaisesRegex(RuntimeError,'filesystem changed'):self.worker.execute(request)
+        self.assertFalse(self.worker.playback_cache)
+
+    def test_remote_read_cannot_bypass_mounted_playback_checks(self):
+        with patch.object(self.worker,'checked_destination',side_effect=AssertionError('unexpected destination access')):
+            with self.assertRaisesRegex(ValueError,'configured remote'):
+                self.worker.remote_read(self.ref,0,1)
+
+    def test_replication_rejects_mount_change_during_source_verification(self):
+        other=self.base/'secondary';other.mkdir()
+        source_identity=self.ref['destination_identity'];target_identity=self.worker.identity(str(other))
+        for changed in ('source','target'):
+            with self.subTest(changed=changed):
+                state={str(self.dest):source_identity,str(other):target_identity}
+                def verify_source(*args):
+                    path=str(self.dest if changed=='source' else other)
+                    state[path]={**state[path],'inode':state[path]['inode']+1}
+                    return True
+                with patch.object(self.worker,'identity',side_effect=lambda path:state[path]), \
+                        patch.object(self.worker,'_verify_target',side_effect=verify_source), \
+                        patch.object(self.worker,'stat_matches',side_effect=AssertionError('unexpected secondary I/O')):
+                    with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
+                        self.worker.replicate(self.ref,str(other),target_identity)
+
     def test_catalog_fast_socket_capability_and_transfer_lock(self):
         import socket
         import threading
