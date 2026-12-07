@@ -1337,8 +1337,9 @@ async function refreshPlayer(force=false){
   const id=playerId,generation=playerGeneration;if(!id||playerRequest&&!force)return;
   playerRequest?.controller.abort();
   const controller=new AbortController(),token={id,generation,controller};playerRequest=token;
+  const localPosition=pendingPlaybackPosition(id);
   const current=()=>playerId===id&&playerGeneration===generation&&playerRequest===token;
-  try{const data=await api(`/api/recordings/${id}/viewers`,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(!current())return;playerData=data;playerFetchFailed=false;$('viewerFetchError').hidden=true;
+  try{const data=await api(`/api/recordings/${id}/viewers`,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(!current())return;const pendingPosition=pendingPlaybackPosition(id)??localPosition;if(!playerPlayed&&pendingPosition!==undefined)data.playback_position=pendingPosition;playerData=data;playerFetchFailed=false;$('viewerFetchError').hidden=true;
     $('playerTitle').textContent=data.filename||'Live recording insights';
     const v=$('playerVideo'),download=$('playerDownload');
     if(data.playable){if(!v.getAttribute('src')&&!playerMediaError)v.src='/api/preview/'+id;$('playerMedia').hidden=playerMediaError;}
@@ -1654,17 +1655,31 @@ function showMoment(seconds,count){$('viewerSelected').textContent=`${fmtClock(s
 function jumpToPeak(){const s=playerData?.summary;if(s?.peak_seconds!=null)showMoment(s.peak_seconds,s.peak_viewers)}
 $('playerVideo').addEventListener('loadedmetadata',()=>{if(!playerId)return;renderViewerData();if(pendingSeek!=null)seekObservation(pendingSeek)});
 function resumePlayback(){if(!playerData?.playable)return;seekObservation(playerData.playback_position);$('resumePlayback').hidden=true}
+// Keep writes ordered even when the same recording is closed and reopened.
+// One active PUT and one latest pending position per recording; never abort a
+// submitted write, since cancellation cannot undo a server-side mutation.
+const playbackWrites=new Map();
+function pendingPlaybackPosition(id){const state=playbackWrites.get(id);return state?.generation===authGeneration?(state.pending||state.active)?.seconds:undefined}
+async function flushPlaybackPosition(id,state){
+  if(state.active||state.generation!==authGeneration||playbackWrites.get(id)!==state)return;
+  const write=state.pending;state.pending=null;state.active=write;
+  try{await api('/api/recordings/'+encodeURIComponent(id)+'/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds:write.seconds}),keepalive:true})}
+  catch{if(!state.pending&&playerId===id&&state.generation===authGeneration&&write.session===playerGeneration&&playerLastSeconds===write.seconds)playerLastSeconds=null}
+  finally{state.active=null;if(playbackWrites.get(id)===state){if(state.generation===authGeneration&&state.pending)flushPlaybackPosition(id,state);else playbackWrites.delete(id)}}
+}
 function savePlaybackPosition(force=false){
   const v=$('playerVideo'),id=playerId,seconds=v.currentTime;
   if(!id||!playerPlayed||playerAuthGeneration!==authGeneration||!playerData?.playable||playerMediaError||!Number.isFinite(seconds)||seconds<0)return;
   const now=Date.now();if(!force&&now-playerLastSave<15000)return;
   if(playerLastSeconds!==null&&Math.abs(playerLastSeconds-seconds)<1)return;
   playerLastSave=now;playerLastSeconds=seconds;
-  const generation=authGeneration,session=playerGeneration;
-  api('/api/recordings/'+encodeURIComponent(id)+'/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds}),keepalive:true}).catch(()=>{if(playerId===id&&generation===authGeneration&&session===playerGeneration&&playerLastSeconds===seconds)playerLastSeconds=null});
+  let state=playbackWrites.get(id);
+  if(!state||state.generation!==authGeneration){state={generation:authGeneration,active:null,pending:null};playbackWrites.set(id,state)}
+  state.pending={seconds,session:playerGeneration};flushPlaybackPosition(id,state);
 }
 $('playerVideo').addEventListener('playing',()=>{if(playerId&&playerData?.playable){playerPlayed=true;$('resumePlayback').hidden=true}});
 $('playerVideo').addEventListener('pause',()=>savePlaybackPosition(true));
+$('playerVideo').addEventListener('seeked',()=>savePlaybackPosition(true));
 $('playerVideo').addEventListener('timeupdate',()=>{updateChartCursor();renderChatReplay();savePlaybackPosition()});
 window.addEventListener('pagehide',()=>savePlaybackPosition(true));
 $('playerVideo').addEventListener('error',()=>{if(playerId&&$('playerVideo').getAttribute('src')){playerMediaError=true;pendingSeek=null;$('jumpPeak').disabled=true;updateChartCursor();$('playerError').hidden=false;$('playerError').textContent=playerData?.backup_playback?'Backup playback failed. The destination may be unavailable or too slow, or the format unsupported. Restore a local copy and try again.':'This recording format or codec is not supported by your browser. Download the original; the viewer timestamps are still available.'}});
@@ -2039,7 +2054,7 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){authGeneration++;platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
+function clearAccountViews(){authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}

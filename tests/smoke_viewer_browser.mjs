@@ -11,7 +11,7 @@ try {
     const heldViewerRequests=[],heldSecondary=[];let holdSecondary=false;
     window.fetch=(path,opt)=>{
       if(path.endsWith('/viewers'))return new Promise(resolve=>heldViewerRequests.push({signal:opt.signal,resolve:filename=>resolve(new Response(JSON.stringify({filename,status:'recording',playable:false,samples:[],summary:{}}),{status:200}))}));
-      if(holdSecondary&&(['/chat-replay','/transcript?','/highlights?','/transcription/status','/playback'].some(part=>path.includes(part))))return new Promise(resolve=>heldSecondary.push({path,signal:opt?.signal,release:(data,status=200)=>resolve(new Response(JSON.stringify(data),{status}))}));
+      if(holdSecondary&&(['/chat-replay','/transcript?','/highlights?','/transcription/status','/playback'].some(part=>path.includes(part))))return new Promise(resolve=>heldSecondary.push({path,body:opt?.body,signal:opt?.signal,release:(data,status=200)=>resolve(new Response(JSON.stringify(data),{status}))}));
       const data=path==='/api/channels'?[]:path==='/api/account'?{exists:false}:{};
       return Promise.resolve(new Response(JSON.stringify(data),{status:200}));
     };
@@ -136,11 +136,21 @@ try {
       checks.closedSecondary=!chatLoaded&&!chatRows.length&&!transcriptEngine&&$('highlightPanel').hidden;
       const playbackOpen=openPlayer('playback-fixture');heldViewerRequests.at(-1).resolve('Playback fixture');await playbackOpen;
       playerData.playable=true;playerPlayed=true;Object.defineProperty($('playerVideo'),'currentTime',{configurable:true,value:12});savePlaybackPosition(true);const oldPlayback=heldSecondary.at(-1);
+      const playbackRequests=()=>heldSecondary.filter(r=>r.path.endsWith('/playback'));
+      const waitFor=async predicate=>{for(let i=0;i<40&&!predicate();i++)await new Promise(r=>setTimeout(r,5));if(!predicate())throw Error('Playback fixture did not settle')};
+      const seekTo=seconds=>{Object.defineProperty($('playerVideo'),'currentTime',{configurable:true,value:seconds});$('playerVideo').dispatchEvent(new Event('seeked'))};
+      seekTo(85);seekTo(20);checks.coalescedSeeks=playbackRequests().length===1&&pendingPlaybackPosition('playback-fixture')===20;
+      oldPlayback.release({seconds:12});await waitFor(()=>playbackRequests().length===2);const latestSeek=playbackRequests().at(-1);
+      checks.orderedSeek=playbackRequests().length===2&&JSON.parse(latestSeek.body).seconds===20;
       const reopen=openPlayer('playback-fixture');heldViewerRequests.at(-1).resolve('Reopened playback');await reopen;
-      playerData.playable=true;playerPlayed=true;Object.defineProperty($('playerVideo'),'currentTime',{configurable:true,value:35});savePlaybackPosition(true);const newPlayback=heldSecondary.at(-1);
-      newPlayback.release({});oldPlayback.release({detail:'Old request failed'},503);await new Promise(r=>setTimeout(r,0));
-      checks.stalePlaybackFailure=playerLastSeconds===35&&playerPlayed;
-      delete $('playerVideo').currentTime;playerPlayed=false;closePlayer();
+      checks.pendingResume=playerData.playback_position===20;
+      playerData.playable=true;playerPlayed=true;seekTo(35);checks.reopenQueued=playbackRequests().length===2&&pendingPlaybackPosition('playback-fixture')===35;
+      latestSeek.release({detail:'Old request failed'},503);await waitFor(()=>playbackRequests().length===3);const newPlayback=playbackRequests().at(-1);
+      checks.stalePlaybackFailure=playerLastSeconds===35&&playerPlayed&&playbackRequests().length===3&&JSON.parse(newPlayback.body).seconds===35;
+      newPlayback.release({seconds:35});await waitFor(()=>!playbackWrites.size);checks.playbackQueueDrained=!playbackWrites.size;
+      seekTo(40);const logoutWrite=playbackRequests().at(-1);seekTo(60);const writesBeforeLogout=playbackRequests().length;
+      delete $('playerVideo').currentTime;playerPlayed=false;clearAccountViews();logoutWrite.release({seconds:40});await new Promise(r=>setTimeout(r,0));
+      checks.logoutDropsQueuedWrite=playbackRequests().length===writesBeforeLogout&&!playbackWrites.size;
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}})();
