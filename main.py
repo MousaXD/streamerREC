@@ -4515,6 +4515,27 @@ def _mounted_backup_available(rec, *, local_path=_UNOBSERVED_MEDIA):
     return _backup_playback_policy(rec, local_path=local_path)[0] is not None
 
 
+def _preview_byte_range(header, size, *, cap_explicit=False):
+    """Validate one bounded byte-range expression before any media read."""
+    if header is None:
+        return 0, size - 1
+    headers = {"Content-Range": f"bytes */{size}"}
+    match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", header.strip())
+    if not match or not any(match.groups()):
+        raise HTTPException(416, "Invalid Range header", headers=headers)
+    first, last = match.groups()
+    if first:
+        start = int(first)
+        end = min(int(last) if last else start + PREVIEW_RANGE_CHUNK - 1, size - 1)
+        if cap_explicit:
+            end = min(end, start + PREVIEW_RANGE_CHUNK - 1)
+    else:
+        start, end = max(0, size - int(last)), size - 1
+    if start >= size or end < start:
+        raise HTTPException(416, "Requested range not satisfiable", headers=headers)
+    return start, end
+
+
 async def _backup_preview(rec, request):
     ref = rec.get("backup")
     mode, reason = _backup_playback_policy(rec)
@@ -4523,19 +4544,7 @@ async def _backup_preview(rec, request):
     size = ref["bytes"]
     read_size = 512*1024 if ref["destination"].startswith("/") else 4*1024*1024
     header = request.headers.get("range")
-    start, end = 0, size - 1
-    if header:
-        m = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", header.strip())
-        if not m or not any(m.groups()):
-            raise HTTPException(416, "Invalid Range header", headers={"Content-Range": f"bytes */{size}"})
-        first, last = m.groups()
-        if first:
-            start = int(first)
-            end = min(int(last) if last else size-1, start+PREVIEW_RANGE_CHUNK-1, size-1)
-        else:
-            start = max(0,size-int(last))
-        if start >= size or end < start:
-            raise HTTPException(416, "Requested range not satisfiable", headers={"Content-Range": f"bytes */{size}"})
+    start, end = _preview_byte_range(header, size, cap_explicit=True)
     if mode == "mounted_quick":
         try:
             worker = await call_backup("ping", timeout=2)
@@ -6350,7 +6359,13 @@ async def preview_recording(rec_id: str, request: Request):
             raise HTTPException(409, reason)
         raise HTTPException(404, "File not found")
     file_path = Path(fp)
-    file_size = file_path.stat().st_size
+    try:
+        info = file_path.stat()
+    except OSError:
+        raise HTTPException(404, "File not found")
+    if not stat.S_ISREG(info.st_mode):
+        raise HTTPException(404, "File not found")
+    file_size = info.st_size
     suffix    = file_path.suffix.lower()
     content_type = (
         "video/mp4"        if suffix == ".mp4" else
@@ -6363,38 +6378,32 @@ async def preview_recording(rec_id: str, request: Request):
     )
 
     range_header = request.headers.get("range")
-    if range_header:
-        try:
-            spec = range_header.replace("bytes=", "").strip()
-            first, _, last = spec.partition("-")
-            if first:
-                start = int(first)
-                end   = min(int(last) if last else start + PREVIEW_RANGE_CHUNK - 1,
-                            file_size - 1)
-            else:
-                # suffix range: bytes=-N -> last N bytes
-                n = int(last)
-                start = max(0, file_size - n)
-                end   = file_size - 1
-        except (ValueError, TypeError):
-            raise HTTPException(416, "Invalid Range header")
-        if start > end or start >= file_size:
-            raise HTTPException(416, "Requested range not satisfiable")
+    if range_header is not None:
+        start, end = _preview_byte_range(range_header, file_size)
         length = end - start + 1
 
         def iterfile():
-            f = open(file_path, "rb")
+            # Open only when streaming begins. A replaced path must not serve
+            # a different recording under the earlier authorized response.
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            fd = os.open(file_path, flags)
             try:
-                f.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = f.read(min(PREVIEW_READ_CHUNK, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
+                opened = os.fstat(fd)
+                if (not stat.S_ISREG(opened.st_mode) or
+                        (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino) or
+                        opened.st_size < end + 1):
+                    raise OSError("Recording changed before playback")
+                with os.fdopen(fd, "rb", closefd=False) as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(PREVIEW_READ_CHUNK, remaining))
+                        if not chunk:
+                            raise OSError("Recording truncated during playback")
+                        remaining -= len(chunk)
+                        yield chunk
             finally:
-                f.close()
+                os.close(fd)
 
         return StreamingResponse(
             iterfile(), status_code=206, media_type=content_type,

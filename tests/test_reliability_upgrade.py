@@ -33,6 +33,31 @@ class TransactionalStoreTests(unittest.TestCase):
             self.assertEqual(path.read_text(),'invalid JSON')
 
 class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_playback_range_validation_and_pinned_identity(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); path=root/'fixture.mp4';path.write_bytes(b'0123456789')
+            rec={'id':'r','filepath':str(path),'status':'completed'}
+            with patch.object(main,'RECORDINGS_DIR',root),patch.object(main,'HARDENED',True),patch.object(main,'recordings',{'r':rec}):
+                for header in ('0-2','bytes=bytes=0-2','bytes=+0-2','bytes=0-1,3-4','bytes=-0','bytes=10-','bytes='+'9'*21+'-',''):
+                    with self.subTest(header=header),self.assertRaises(main.HTTPException) as err:
+                        await main.preview_recording('r',SimpleNamespace(headers={'range':header}))
+                    self.assertEqual(err.exception.status_code,416)
+                    self.assertEqual(err.exception.headers['Content-Range'],'bytes */10')
+                for header,expected in [('bytes=2-4',b'234'),('bytes=-3',b'789'),('bytes=7-',b'789')]:
+                    response=await main.preview_recording('r',SimpleNamespace(headers={'range':header}))
+                    self.assertEqual(response.status_code,206)
+                    self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),expected)
+                response=await main.preview_recording('r',SimpleNamespace(headers={'range':'bytes=0-2'}))
+                path.rename(root/'original.mp4');path.write_bytes(b'private!!!')
+                with self.assertRaises(OSError):
+                    async for chunk in response.body_iterator:
+                        self.fail('Replaced file must not be streamed')
+                path.unlink();path.mkdir()
+                with self.assertRaises(main.HTTPException) as err:
+                    await main.preview_recording('r',SimpleNamespace(headers={'range':'bytes=0-2'}))
+                self.assertEqual(err.exception.status_code,404)
+
     async def test_unreaped_child_preserves_active_ownership_until_exit(self):
         from types import SimpleNamespace
         release=asyncio.Event(); waiting=asyncio.Event()
