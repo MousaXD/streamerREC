@@ -20,6 +20,44 @@ STREAM = {"type": "http", "method": "GET", "body": None,
 
 
 class MonitorReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_short_capture_failures_share_cooldown_and_reset_on_offline(self):
+        ch={"id":"c","url":URL,"monitoring":True}
+        with patch.object(main,"channels",{"c":ch}),patch.object(main,"_monitor_runtime",{}), \
+             patch.object(main,"recordings",{}),patch.dict(main.settings,{"retry_delay":15}):
+            state=main._monitor_state("c",ch)
+            for i,delay in enumerate((15,30,60,120,240,300,300)):
+                rec={"status":"error" if i%2 else "completed","started_at":100,"ended_at":102,"bytes":10}
+                main._monitor_note_capture_end("c",ch,rec)
+                self.assertAlmostEqual(state["capture_retry_until"]-time.monotonic(),delay,delta=0.1)
+                main._monitor_request_recheck("c",ch)
+                self.assertGreaterEqual(state["due"],state["capture_retry_until"])
+                self.assertIsNone(await main._start_recording_for_channel("c",automatic=True))
+            main._note_live_evidence("c",ch,{},"offline")
+            self.assertEqual(state["capture_failures"],0)
+            self.assertTrue(main._automatic_capture_allowed("c",ch))
+            main._monitor_note_capture_end("c",ch,{"status":"error","started_at":100,"ended_at":101})
+            main._monitor_note_capture_end("c",ch,{"status":"completed","started_at":100,"ended_at":250,"bytes":50})
+            self.assertEqual(state["capture_retry_until"],0)
+
+    async def test_shutdown_and_failed_state_block_manual_and_auto_admission(self):
+        ch={"id":"c","url":URL,"monitoring":True}
+        with patch.object(main,"channels",{"c":ch}),patch.object(main,"recordings",{}),patch.object(main,"_monitor_runtime",{}):
+            for name in ("_capture_shutdown","_state_load_failed"):
+                with patch.object(main,name,True):
+                    self.assertIsNone(await main._start_recording_for_channel("c"))
+                    self.assertIsNone(await main._start_recording_for_channel("c",automatic=True))
+            self.assertFalse(main.recordings)
+
+    async def test_old_delayed_retry_cannot_start_after_newer_attempt(self):
+        ch={"id":"c","url":URL,"monitoring":True}
+        lock=asyncio.Lock();await lock.acquire()
+        with patch.object(main,"channels",{"c":ch}),patch.object(main,"recordings",{}), \
+             patch.object(main,"_monitor_runtime",{}),patch.object(main,"_recording_locks",{"c":lock}):
+            state=main._monitor_state("c",ch);state["capture_attempt"]="old"
+            task=asyncio.create_task(main._start_recording_for_channel("c",automatic=True,expected_capture_attempt="old"))
+            await asyncio.sleep(0);state["capture_attempt"]="new";lock.release()
+            self.assertIsNone(await task);self.assertFalse(main.recordings)
+
     async def test_slow_channel_does_not_block_next_channel_and_no_overlap(self):
         channels = {cid: {"id": cid, "url": URL, "monitoring": True}
                     for cid in ("slow", "fast", "next")}

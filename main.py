@@ -108,6 +108,8 @@ _LOGIN_COOLDOWN = 30  # seconds lockout
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _capture_shutdown
+    _capture_shutdown = False
     _load_state()
     _recover_backup_jobs()
     n = _sweep_orphan_recorders()
@@ -122,6 +124,8 @@ async def lifespan(app: FastAPI):
     duration_task = asyncio.create_task(_library_duration_worker())
     backup_monitor_task = asyncio.create_task(_backup_monitor())
     yield
+    # Reject admission before awaiting unrelated background shutdown work.
+    _capture_shutdown = True
     backup_monitor_task.cancel()
     if _transcription_task and not _transcription_task.done():
         _transcription_task.cancel()
@@ -1827,6 +1831,39 @@ async def _wait_media_process(proc, timeout):
 
 
 _CAPTURE_STOP_GRACE = 10.0
+_capture_shutdown = False
+
+
+async def _reap_capture_process(proc, rec):
+    """Do not retire the channel or journal until the child actually exits.
+
+    A process stuck in OS I/O may survive even forced termination. Keep its
+    ownership and visible stopping state while waiting without blocking the
+    event loop. Application shutdown has its own bounded drain deadline.
+    """
+    if proc.returncode is not None:
+        return
+    previous = rec.get("status")
+    # A second cancellation during cleanup must leave restart recovery an
+    # active capture, not an apparently finished record with a live child.
+    rec.update(status="recording", pid=proc.pid)
+    _kill_proc(proc.pid, force=False)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        if proc.returncode is None:
+            _kill_proc(proc.pid, force=True)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            if proc.returncode is None:
+                rec["stopping"] = True
+                rec.setdefault("log", []).append("[StreamRec] Recorder has not exited; retaining capture ownership until it is reaped")
+                _save_state_sync(durable=True)
+                await proc.wait()
+    if proc.returncode is None:
+        raise RuntimeError("Capture child exit was not confirmed")
+    rec["status"] = previous
 
 
 async def _watch_capture_stop(proc, rec):
@@ -1858,11 +1895,13 @@ _metadata_backfill_busy = set()
 async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoResolution | None = None,
                                        streamlink_resolution: _StreamlinkResolution | None = None,
                                        automatic: bool = False, expected_channel: dict | None = None,
-                                       expected_generation: int | None = None) -> Optional[str]:
+                                       expected_generation: int | None = None,
+                                       expected_capture_attempt: str | None = None,
+                                       retry_attempt: int = 0) -> Optional[str]:
     # Per-channel lock prevents double-recording from concurrent calls
     lock = _get_recording_lock(ch_id)
     async with lock:
-        if _maintenance_enabled():
+        if _maintenance_enabled() or _capture_shutdown or _state_load_failed:
             return None
         ch = channels.get(ch_id)
         if not ch:
@@ -1870,6 +1909,8 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
         if automatic and (not _automatic_capture_allowed(ch_id, ch)
                           or (expected_channel is not None and ch is not expected_channel)
                           or (expected_generation is not None and _maintenance_state["generation"] != expected_generation)):
+            return None
+        if expected_capture_attempt is not None and _monitor_state(ch_id, ch).get("capture_attempt") != expected_capture_attempt:
             return None
         existing = ch.get("recording_id")
         if existing and existing in recordings:
@@ -1898,6 +1939,9 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
             "viewer_target_interval_seconds": min(15, SAMPLE_INTERVAL) if platform_key(ch["url"]) == "tiktok" else SAMPLE_INTERVAL,
         }
         channels[ch_id]["recording_id"] = rec_id
+        if retry_attempt:
+            recordings[rec_id]["_retry_attempt"] = retry_attempt
+        _monitor_state(ch_id, ch)["capture_attempt"] = rec_id
         asyncio.create_task(run_recording(rec_id, bigo_resolution=bigo_resolution, streamlink_resolution=streamlink_resolution))
         return rec_id
 
@@ -1926,12 +1970,20 @@ async def run_recording(rec_id: str, *, bigo_resolution: _BigoResolution | None 
         rec = recordings.get(rec_id)
         if rec is None:
             return
+        if rec.get("pid") and rec.get("capture_journal"):
+            # An exception during reaping is not proof of child exit. Leave
+            # the journal and ownership intact for recovery, not a new start.
+            rec.update(status="recording", stopping=True)
+            _save_state()
+            logger.exception("Capture cleanup failed before child exit was confirmed")
+            return
         rec["status"] = "error"
         rec["ended_at"] = time.time()
         rec["error"] = str(exc)
         rec.setdefault("log", []).append(f"[StreamRec] Recording failed: {exc}")
         ch = channels.get(rec.get("channel_id"), {})
         if ch.get("recording_id") == rec_id:
+            _monitor_note_capture_end(rec.get("channel_id"), ch, rec)
             ch["recording_id"] = None
         _save_state()
         logger.exception("Recording %s failed before cleanup", rec_id)
@@ -2243,7 +2295,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     rec = recordings[rec_id]
     ch  = channels.get(rec["channel_id"], {})
     def defer_start():
-        if not _maintenance_enabled():
+        if not (_maintenance_enabled() or _capture_shutdown or _state_load_failed):
             return False
         rec.update(status="error", ended_at=time.time(), error="Recording start deferred by maintenance drain")
         if ch.get("recording_id") == rec_id:
@@ -2308,6 +2360,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 ch["last_checked"] = time.time()
                 _set_channel_viewers(ch, None, time.time())
                 if not rec.get("stopping"):
+                    _monitor_note_capture_end(rec["channel_id"], ch, rec)
                     _monitor_request_recheck(rec["channel_id"], ch)
                 _save_state()
                 return
@@ -2383,6 +2436,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             rec["live_check_status"] = status
             rec["error"] = message
             rec["log"] = [f"[StreamRec] {message}"]
+            _monitor_note_capture_end(rec["channel_id"], ch, rec)
             ch["recording_id"] = None
             _set_channel_viewers(ch, None, time.time())
             _save_state()
@@ -2820,18 +2874,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             await asyncio.gather(*background, return_exceptions=True)
         # Make sure we never leave an orphaned recorder subprocess running
         if proc is not None and proc.returncode is None:
-            try:
-                _kill_proc(proc.pid, force=False)
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    _kill_proc(proc.pid, force=True)
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2)
-                    except asyncio.TimeoutError:
-                        pass
-            except Exception:
-                pass
+            await _reap_capture_process(proc, rec)
         rec["ended_at"] = time.time()
         rec.pop("pid", None)
 
@@ -2993,6 +3036,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 # A completed segment or uncertain startup warrants a prompt status
                 # recheck, not blind capture retry. Explicit refusal takes precedence.
                 if not rec.get("stopping") or rec.get("capture_interruption") == "stalled":
+                    _monitor_note_capture_end(ch_id, ch_entry, rec)
                     _monitor_request_recheck(ch_id, ch_entry)
 
         _save_state()
@@ -3026,7 +3070,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         natural_end = run_duration > 30 and file_captured and platform != "bigo"
         should_retry = (
             not rec.get("stopping")
-            and not _maintenance_enabled()
+            and not _maintenance_enabled() and not _capture_shutdown
             and not natural_end
             and rec.get("status") == "error"
             and rec.get("live_check_status") != "unknown"
@@ -3047,16 +3091,17 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 )
                 retry_channel = channels[retry_ch_id]
                 retry_generation = _maintenance_state["generation"]
-                await asyncio.sleep(delay)
+                retry_state = _monitor_state(retry_ch_id, retry_channel)
+                await asyncio.sleep(max(delay, retry_state.get("capture_retry_until", 0) - time.monotonic()))
                 if (settings.get("auto_retry", True) and channels.get(retry_ch_id) is retry_channel
                         and retry_channel.get("monitoring", True) and not retry_channel.get("recording_id")
+                        and _monitor_runtime.get(retry_ch_id) is retry_state
+                        and retry_state.get("capture_attempt") == rec_id
                         and _automatic_capture_allowed(retry_ch_id, retry_channel)
                         and _maintenance_state["generation"] == retry_generation):
                     new_id = await _start_recording_for_channel(retry_ch_id, automatic=True,
-                        expected_channel=retry_channel, expected_generation=retry_generation)
-                    if new_id:
-                        recordings[new_id]["_retry_attempt"] = attempt
-                        recordings[new_id]["auto"] = True
+                        expected_channel=retry_channel, expected_generation=retry_generation,
+                        expected_capture_attempt=rec_id, retry_attempt=attempt)
 
 
 # ── Monitor loop ──────────────────────────────────────────────────────────────
@@ -3276,11 +3321,11 @@ async def _check_one_channel(ch_id: str) -> None:
 
 
 def _automatic_capture_allowed(ch_id, ch):
-    if (_maintenance_enabled() or _state_load_failed or channels.get(ch_id) is not ch
+    if (_maintenance_enabled() or _capture_shutdown or _state_load_failed or channels.get(ch_id) is not ch
             or not (ch.get("monitoring", True) or settings.get("record_on_add", False))):
         return False
     state = _monitor_runtime.get(ch_id)
-    return not state or state["channel"] is not ch or state["refusal_until"] <= time.monotonic()
+    return not state or state["channel"] is not ch or max(state["refusal_until"], state.get("capture_retry_until", 0)) <= time.monotonic()
 
 
 def _monitor_state(ch_id, ch):
@@ -3306,6 +3351,8 @@ def _note_live_evidence(ch_id, ch, info, status):
     if status in ("live", "offline"):
         state["last_verified_status"] = status
         state["last_verified_at"] = time.time()
+    if status == "offline":
+        state.update(capture_failures=0, capture_retry_until=0)
 
 
 def _monitor_interval():
@@ -3330,7 +3377,39 @@ def _monitor_note_refusal(ch_id, ch):
 
 def _monitor_request_recheck(ch_id, ch):
     state = _monitor_state(ch_id, ch)
-    state["due"] = max(state["refusal_until"], time.monotonic() + 15)
+    state["due"] = max(state["refusal_until"], state.get("capture_retry_until", 0), time.monotonic() + 15)
+
+
+def _monitor_note_capture_end(ch_id, ch, rec):
+    """Share one bounded reconnect cooldown across monitor and delayed retry.
+
+    Repeated short captures (including a clean EOF with only a few bytes)
+    must not restart at a fixed tight cadence during a provider outage.
+    A longer capture resets the streak; explicit stop/offline is not a failure.
+    """
+    if channels.get(ch_id) is not ch:
+        return
+    state = _monitor_state(ch_id, ch)
+    now = time.monotonic()
+    if rec.get("stopping") and rec.get("capture_interruption") != "stalled":
+        return
+    if rec.get("live_check_status") == "offline":
+        state.update(capture_failures=0, capture_retry_until=0)
+        return
+    elapsed = (rec.get("ended_at") or time.time()) - (rec.get("media_started_at") or rec.get("started_at") or rec.get("created_at") or time.time())
+    if elapsed >= 120 and rec.get("bytes", 0) > 0:
+        state.update(capture_failures=0, capture_retry_until=0)
+        return
+    if rec.get("status") not in ("error", "completed"):
+        return
+    failures = min(8, state.get("capture_failures", 0) + 1)
+    try:
+        base = max(15, min(300, int(settings.get("retry_delay", 15))))
+    except (ValueError, TypeError, OverflowError):
+        base = 15
+    delay = min(300, base * 2 ** (failures - 1))
+    state.update(capture_failures=failures, capture_retry_until=now + delay)
+    state["due"] = max(state["due"], state["refusal_until"], now + delay)
 
 
 async def _monitor_check(ch_id, ch, state):
@@ -3351,7 +3430,7 @@ async def _monitor_check(ch_id, ch, state):
         state["duration_ms"] = round((finished - started) * 1000)
         interval = _monitor_interval()
         # Start-to-start cadence, without immediate retries after slow checks.
-        state["due"] = max(state["refusal_until"], started + interval, finished + 5)
+        state["due"] = max(state["refusal_until"], state.get("capture_retry_until", 0), started + interval, finished + 5)
         logger.info("Monitor %s: %s via %s in %dms", ch_id, ch.get("live_check_status") or "unknown",
                     state.get("check_source") or "unknown", state["duration_ms"])
 
@@ -3371,7 +3450,7 @@ async def monitor_loop():
             for cid, state in list(_monitor_runtime.items()):
                 if channels.get(cid) is not state["channel"]:
                     _monitor_runtime.pop(cid, None)
-            if not _maintenance_enabled() and not _state_load_failed:
+            if not _maintenance_enabled() and not _capture_shutdown and not _state_load_failed:
                 candidates = []
                 for cid, ch in list(channels.items()):
                     if not (ch.get("monitoring", True) or settings.get("record_on_add", False)):
@@ -3379,7 +3458,7 @@ async def monitor_loop():
                     if cid in pending or ch.get("recording_id"):
                         continue
                     state = _monitor_state(cid, ch)
-                    if max(state["due"], state["refusal_until"]) <= time.monotonic():
+                    if max(state["due"], state["refusal_until"], state.get("capture_retry_until", 0)) <= time.monotonic():
                         candidates.append((state["due"], cid, ch, state))
                 for _, cid, ch, state in sorted(candidates, key=lambda item: item[:2])[:max(0, _MONITOR_CONCURRENCY - len(pending))]:
                     pending[cid] = asyncio.create_task(_monitor_check(cid, ch, state))
@@ -3754,6 +3833,8 @@ async def update_channel(ch_id: str, req: UpdateChannelRequest):
 @app.post("/api/channels/{ch_id}/record")
 async def record_channel(ch_id: str):
     _require_new_work_allowed()
+    if _capture_shutdown or _state_load_failed:
+        raise HTTPException(503, "Recording admission is unavailable during shutdown or state recovery")
     ch = channels.get(ch_id)
     if not ch:
         raise HTTPException(404, "Channel not found")

@@ -33,6 +33,28 @@ class TransactionalStoreTests(unittest.TestCase):
             self.assertEqual(path.read_text(),'invalid JSON')
 
 class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unreaped_child_preserves_active_ownership_until_exit(self):
+        from types import SimpleNamespace
+        release=asyncio.Event(); waiting=asyncio.Event()
+        rec={'id':'r','status':'error','capture_journal':{'fixture':True},'pid':12345}
+        proc=SimpleNamespace(pid=12345,returncode=None)
+        async def wait():
+            waiting.set();await release.wait();proc.returncode=-9
+        proc.wait=wait
+        async def timeout_wait(coro,timeout):
+            coro.close();raise asyncio.TimeoutError
+        with patch.object(main.asyncio,'wait_for',side_effect=timeout_wait), \
+             patch.object(main,'_kill_proc') as kill,patch.object(main,'_save_state_sync') as save:
+            task=asyncio.create_task(main._reap_capture_process(proc,rec))
+            await waiting.wait()
+            self.assertEqual(rec['status'],'recording');self.assertTrue(rec['stopping'])
+            self.assertEqual(rec['pid'],12345);self.assertIn('capture_journal',rec)
+            save.assert_called_once_with(durable=True)
+            self.assertFalse(task.done())
+            release.set();await task
+        self.assertEqual(rec['status'],'error');self.assertEqual(proc.returncode,-9)
+        self.assertEqual(kill.call_count,2)
+
     async def test_silent_capture_stop_escalates_once(self):
         from types import SimpleNamespace
         proc=SimpleNamespace(pid=12345,returncode=None)
