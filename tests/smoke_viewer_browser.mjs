@@ -162,6 +162,50 @@ try {
       checks.logoutDropsQueuedWrite=playbackRequests().length===writesBeforeLogout&&!playbackWrites.size;
       const legacyOpen=openPlayer('legacy-fixture');heldViewerRequests.at(-1).resolve('Legacy playback');await legacyOpen;playerData.playable=true;playerPlayed=true;seekTo(18);const legacyWrite=playbackRequests().at(-1);
       checks.legacyPlaybackRequest=!('expected_revision' in JSON.parse(legacyWrite.body));legacyWrite.release({seconds:18});await waitFor(()=>!playbackWrites.size);delete $('playerVideo').currentTime;playerPlayed=false;closePlayer();
+      // Native media errors do not expose HTTP response status. Use actual
+      // DOM video nodes, but mock media I/O and the bounded retry timers.
+      const proto=HTMLMediaElement.prototype,media=new WeakMap(),sources=[],plays=[];
+      const state=v=>{if(!media.has(v))media.set(v,{time:0,ready:0,paused:true,error:null});return media.get(v)};
+      Object.defineProperties(proto,{
+        src:{configurable:true,get(){return state(this).src||''},set(value){state(this).src=value;sources.push(value)}},
+        currentTime:{configurable:true,get(){return state(this).time},set(value){state(this).time=value}},
+        duration:{configurable:true,get(){return 100}},readyState:{configurable:true,get(){return state(this).ready}},
+        paused:{configurable:true,get(){return state(this).paused}},seeking:{configurable:true,get(){return false}},
+        ended:{configurable:true,get(){return false}},error:{configurable:true,get(){return state(this).error}},
+        play:{configurable:true,value:function(){state(this).paused=false;plays.push(this);this.dispatchEvent(new Event('play'));return Promise.resolve()}},
+        pause:{configurable:true,value:function(){state(this).paused=true;this.dispatchEvent(new Event('pause'))}},
+        load:{configurable:true,value:function(){state(this).ready=0;state(this).time=0}}
+      });
+      const realTimeout=window.setTimeout,realClear=window.clearTimeout,mediaTimers=new Map();let nextTimer=-1;
+      window.setTimeout=(fn,delay,...args)=>{if([2000,5000,20000,330000].includes(delay)){const id=nextTimer--;mediaTimers.set(id,{fn,delay});return id}return realTimeout(fn,delay,...args)};
+      window.clearTimeout=id=>{if(mediaTimers.has(id))mediaTimers.delete(id);else realClear(id)};
+      const fire=id=>{const timer=mediaTimers.get(id);if(!timer)throw Error('Missing media timer');mediaTimers.delete(id);timer.fn()};
+      const fail=(v,code=2)=>{state(v).error={code};v.dispatchEvent(new Event('error'))};
+      const metadata=v=>{state(v).ready=1;v.dispatchEvent(new Event('loadedmetadata'))};
+      const openMedia=async id=>{const opening=openPlayer(id);heldViewerRequests.at(-1).resolve(id,{playable:true,media_duration_seconds:100});await opening;return $('playerVideo')};
+      let v=await openMedia('media-fixture');metadata(v);v.volume=.25;v.muted=true;v.defaultPlaybackRate=1.25;v.playbackRate=1.25;await v.play();state(v).time=12;fail(v,4);
+      const firstRetry=mediaAttempt.retryTimer;fail(v,2);checks.mediaRetrySingleFlight=mediaAttempt.retryTimer===firstRetry&&mediaTimers.get(firstRetry).delay===2000;
+      seekObservation(32);v.dispatchEvent(new Event('seeked'));v.pause();fire(firstRetry);const oldVideo=v;v=$('playerVideo');
+      checks.mediaPauseAndSeek=oldVideo!==v&&state(v).paused&&plays.length===1&&pendingSeek===32;
+      checks.mediaPreferences=v.volume===.25&&v.muted&&v.defaultPlaybackRate===1.25&&v.playbackRate===1.25;
+      const writesBeforeRestore=playbackRequests().length;playerPlayed=true;v.dispatchEvent(new Event('timeupdate'));checks.mediaRestoreNoZeroWrite=playbackRequests().length===writesBeforeRestore;
+      metadata(v);checks.mediaRestoreSeek=state(v).time===32&&pendingSeek===null;
+      playerPlayed=false;oldVideo.dispatchEvent(new Event('loadedmetadata'));fail(oldVideo);checks.mediaOldSourceFenced=mediaAttempt.video===v&&!mediaAttempt.retryTimer;
+      fail(v);const secondRetry=mediaAttempt.retryTimer;checks.mediaBackoff=mediaTimers.get(secondRetry).delay===5000;fire(secondRetry);v=$('playerVideo');fail(v);
+      checks.mediaRetryBound=mediaRetryCount===2&&sources.length===3&&playerMediaError&&!mediaAttempt&&!$('playerRetryMedia').hidden;
+      const unchanged=refreshPlayer();heldViewerRequests.at(-1).resolve('still available',{playable:true,media_duration_seconds:100});await unchanged;checks.mediaPollNoLoop=sources.length===3;
+      retryMediaManually();v=$('playerVideo');checks.mediaManualRetry=sources.length===4&&mediaRetryCount===0&&state(v).paused;
+      metadata(v);await v.play();v.dispatchEvent(new Event('waiting'));const stallTimer=mediaAttempt.stallTimer,staleStall=mediaTimers.get(stallTimer).fn;v.pause();checks.mediaPausedStallCancelled=!mediaTimers.has(stallTimer)&&!mediaAttempt.stallTimer;
+      await v.play();playerData.backup_playback=true;v.dispatchEvent(new Event('waiting'));const slowRange=mediaAttempt.stallTimer;staleStall();checks.mediaBackupStallBudget=mediaAttempt.stallTimer===slowRange&&mediaTimers.get(slowRange).delay===330000&&!mediaAttempt.retryTimer;
+      v.pause();playerData.backup_playback=false;
+      await v.play();v.dispatchEvent(new Event('stalled'));fire(mediaAttempt.stallTimer);const stallRetry=mediaAttempt.retryTimer;v.dispatchEvent(new Event('playing'));checks.mediaStallRecovered=!mediaTimers.has(stallRetry)&&!mediaAttempt.retryTimer;
+      v.dispatchEvent(new Event('waiting'));fire(mediaAttempt.stallTimer);fire(mediaAttempt.retryTimer);v=$('playerVideo');checks.mediaActiveResume=!state(v).paused&&plays.at(-1)===v;
+      fail(v,3);checks.mediaDecodeTerminal=playerMediaError&&!mediaAttempt&&!$('playerRetryMedia').hidden;
+      retryMediaManually();v=$('playerVideo');fail(v);const staleTimer=mediaAttempt.retryTimer,staleCallback=mediaTimers.get(staleTimer).fn;playerPlayed=false;closePlayer();
+      const next=await openMedia('media-fixture');staleCallback();fail(v);checks.mediaSameIdReopenFenced=mediaAttempt.video===next&&!mediaAttempt.retryTimer;
+      fail(next);const policyTimer=mediaAttempt.retryTimer,policyCallback=mediaTimers.get(policyTimer).fn;const unavailable=refreshPlayer();heldViewerRequests.at(-1).resolve('unavailable',{playable:false});await unavailable;policyCallback();const available=refreshPlayer();heldViewerRequests.at(-1).resolve('available',{playable:true});await available;checks.mediaPolicyChangeFenced=!mediaAttempt&&playerMediaError&&!$('playerRetryMedia').hidden;
+      retryMediaManually();fail($('playerVideo'));const authTimer=mediaAttempt.retryTimer,authCallback=mediaTimers.get(authTimer).fn;clearAccountViews();authCallback();checks.mediaLogoutFenced=!mediaAttempt&&!mediaTimers.has(authTimer)&&!playerId;
+      window.setTimeout=realTimeout;window.clearTimeout=realClear;
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}})();

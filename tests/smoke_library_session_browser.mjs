@@ -162,7 +162,9 @@ try {
     document.body.dataset.librarySmoke='PASS';
   }catch(e){document.body.dataset.librarySmoke='FAIL';document.body.dataset.libraryError=String(e)}})();</script>`;
   const path=join(dir,'fixture.html');writeFileSync(path,html.replace('<script>',mock+'<script>').replace('</body>',test+'</body>'));
-  const result=spawnSync(process.env.CHROME_BIN||'google-chrome',['--headless','--disable-gpu','--no-sandbox','--disable-background-networking','--no-first-run','--no-default-browser-check','--user-data-dir='+join(dir,'profile'),'--window-size=375,812','--virtual-time-budget=3000','--dump-dom',pathToFileURL(path).href],{encoding:'utf8',timeout:20000,maxBuffer:8*1024*1024});
-  if(result.status!==0||!result.stdout?.includes('data-library-smoke="PASS"'))throw Error('Library browser test failed: '+(result.stdout?.match(/data-library-error="([^"]*)"/)?.[1]||result.error||result.stderr?.slice(-500)));
+  // Allow cold Chromium startup and rendering on loaded CI hosts, while
+  // preserving the fixture's 3s virtual-time budget and all assertions.
+  const result=spawnSync(process.env.CHROME_BIN||'google-chrome',['--headless','--disable-gpu','--no-sandbox','--disable-background-networking','--no-first-run','--no-default-browser-check','--user-data-dir='+join(dir,'profile'),'--window-size=375,812','--virtual-time-budget=3000','--dump-dom',pathToFileURL(path).href],{encoding:'utf8',timeout:35000,maxBuffer:8*1024*1024});
+  if(result.status!==0||!result.stdout?.includes('data-library-smoke="PASS"'))throw Error('Library browser test failed: '+(result.stdout?.match(/data-library-error="([^"]*)"/)?.[1]||[result.error,result.stderr?.slice(-1000)].filter(Boolean).join('\n')||'Missing PASS marker'));
   console.log('Dashboard, maintenance, storage/capture review, transcripts, account/recording pagination, session recovery, narrow layout: PASS');
 } finally {rmSync(dir,{recursive:true,force:true})}
