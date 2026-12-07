@@ -1062,6 +1062,7 @@ function renderStorageReview(d){
   if(worker?.protocol_version!==1||!staging){add('Backup worker staging','Diagnostics unavailable or unsupported. No conclusion about staging contents.');return}
   const busy=worker.busy;const state=k=>typeof busy?.[k]==='boolean'?(busy[k]?'busy':'idle'):'unknown';
   add('Backup worker activity','Transfer '+state('transfer')+' · Transcription '+state('transcription')+' · Playback '+state('playback'));
+  add('Backup worker requests',storageCount(worker.active_work_requests)&&worker.active_work_requests<=5?worker.active_work_requests+' active ordinary requests (including response delivery)':'Request activity unknown (older worker or unavailable evidence)');
   if(staging.state==='missing'){add('Backup staging','Staging area not present at observation time.');return}
   if(staging.state!=='available'||typeof staging.truncated!=='boolean'){add('Backup staging','Staging diagnostics unavailable.');return}
   const limited=staging.truncated;

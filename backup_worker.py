@@ -73,6 +73,9 @@ def _source_fingerprint():
 # Do not re-read changed files on each diagnostic request: a running worker
 # continues to execute imported code until it is deliberately restarted.
 WORKER_SOURCE_FINGERPRINT = _source_fingerprint()
+# Public process-instance discriminator, not a credential or an attestation.
+# Only returned on an explicit identity request within legacy-safe ping.
+WORKER_INSTANCE = os.urandom(16).hex()
 
 
 def digest(path, *, expected=None):
@@ -1364,6 +1367,8 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
         # cleanup. A stalled
         # kernel filesystem call cannot be cancelled by a socket deadline.
         self.work_slots = threading.BoundedSemaphore(5)
+        self.work_activity_lock = threading.Lock()
+        self.work_active = 0
         self.inventory_lock = threading.Lock()
         self.discovery_lock = threading.Lock()
         self.transfer_lock = threading.Lock()
@@ -1393,12 +1398,26 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
                        'workspace_files':0,'workspace_bytes':0,'unrecognized':0}
         with self.playback_activity_lock:
             playback = self.playback_active > 0
+        with self.work_activity_lock:
+            active_work = self.work_active
         return {'protocol_version':WORKER_PROTOCOL_VERSION,
                 'source_fingerprint':WORKER_SOURCE_FINGERPRINT,
+                'active_work_requests':active_work,
                 'busy':{'transfer':self.transfer_busy(),
                         'transcription':self.worker.transcription_lock.locked(),
                         'playback':playback},
                 'staging':inventory}
+
+    def admit_work(self):
+        with self.work_activity_lock:
+            if not self.work_slots.acquire(blocking=False):
+                raise RuntimeError('Backup worker busy; retry after current operation')
+            self.work_active += 1
+
+    def release_work(self):
+        with self.work_activity_lock:
+            self.work_active -= 1
+            self.work_slots.release()
 
     def admit_playback(self):
         if not self.playback_reply_slots.acquire(blocking=False):
@@ -1474,7 +1493,7 @@ class Handler(socketserver.StreamRequestHandler):
             if self.staging_admitted:
                 self.server.staging_lock.release()
             if self.work_admitted:
-                self.server.work_slots.release()
+                self.server.release_work()
 
     def handle_request(self):
         self.connection.settimeout(REQUEST_READ_TIMEOUT)
@@ -1482,8 +1501,7 @@ class Handler(socketserver.StreamRequestHandler):
             req=self.read_request()
             if not isinstance(req,dict): raise ValueError('Invalid backup request')
             if req.get('op') not in ('ping','worker_status','discard_stage'):
-                if not self.server.work_slots.acquire(blocking=False):
-                    raise RuntimeError('Backup worker busy; retry after current operation')
+                self.server.admit_work()
                 self.work_admitted=True
             if req.get('op')=='ping':
                 # Legacy ping bypasses execute too. Advertise capability here
@@ -1493,6 +1511,9 @@ class Handler(socketserver.StreamRequestHandler):
                         'worker_status_protocol':WORKER_PROTOCOL_VERSION,
                         'read_range_fast_protocol':READ_RANGE_FAST_PROTOCOL,
                         'catalog_record_fast_protocol':CATALOG_RECORD_FAST_PROTOCOL}
+                if req.get('identity') is True:
+                    result['worker_identity']={'schema':1,'instance':WORKER_INSTANCE,
+                                               'source_fingerprint':WORKER_SOURCE_FINGERPRINT}
             elif req.get('op')=='worker_status':
                 result=self.server.worker_status()
             elif req.get('op') in ('browse','destinations'):

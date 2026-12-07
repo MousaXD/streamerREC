@@ -159,6 +159,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(result['protocol_version'],1)
                 self.assertEqual(result['source_fingerprint'],expected.hexdigest())
                 self.assertEqual(result['busy'],{'transfer':True,'transcription':True,'playback':True})
+                self.assertEqual(result['active_work_requests'],1)
                 self.assertEqual(result['staging']['state'],'missing')
                 self.assertEqual(send({'op':'ping'}),{'ok':True,'busy':True,'transfer':None,'worker_status_protocol':1,'read_range_fast_protocol':1,'catalog_record_fast_protocol':1})
             finally:
@@ -169,6 +170,54 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 finally:
                     server.shutdown();thread.join(5)
             self.assertEqual(results,[{'ok':True,'data':'fixture'}])
+
+    def test_status_reports_discovery_and_response_delivery_as_active(self):
+        import socket
+        import threading
+        import time
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'delivery.sock'
+        entered=threading.Event();release=threading.Event()
+        delivering=threading.Event();finish=threading.Event();results=[];errors=[]
+        def browse(*args,**kwargs):
+            entered.set()
+            if not release.wait(5):raise RuntimeError('fixture deadline')
+            return {'fixture_delivery':True}
+        real_send=socket.socket.sendall
+        def sendall(connection,payload,*args,**kwargs):
+            if b'fixture_delivery' in payload:
+                delivering.set()
+                if not finish.wait(5):raise RuntimeError('fixture deadline')
+            return real_send(connection,payload,*args,**kwargs)
+        def send(req):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(6);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        def run():
+            try:results.append(send({'op':'browse'}))
+            except Exception as exc:errors.append(exc)
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch.object(self.worker,'browse',side_effect=browse),
+              patch.object(socket.socket,'sendall',new=sendall)):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            client=threading.Thread(target=run,daemon=True);client.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                for phase in ('discovery','response'):
+                    if phase=='response':
+                        release.set();self.assertTrue(delivering.wait(2))
+                    status=send({'op':'worker_status'})
+                    self.assertEqual(status['busy'],{'transfer':False,'transcription':False,'playback':False})
+                    self.assertEqual(status['active_work_requests'],1)
+                finish.set();client.join(3)
+                deadline=time.monotonic()+2
+                while send({'op':'worker_status'})['active_work_requests'] and time.monotonic()<deadline:
+                    time.sleep(.01)
+                self.assertEqual(send({'op':'worker_status'})['active_work_requests'],0)
+            finally:
+                release.set();finish.set();client.join(3);server.shutdown();thread.join(3)
+            self.assertFalse(errors);self.assertEqual(results,[{'ok':True,'fixture_delivery':True}])
 
     def test_status_capacity_survives_blocked_work_and_inventory(self):
         import socket
@@ -224,6 +273,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                     status=send({'op':'worker_status'})
                     self.assertTrue(status['ok']);self.assertTrue(status['busy']['transfer']);self.assertTrue(status['busy']['playback'])
                     self.assertEqual(status['staging']['state'],'unavailable');self.assertTrue(status['staging']['truncated'])
+                self.assertEqual(status['active_work_requests'],5)
                 inventory.assert_called_once()
             finally:
                 release.set()

@@ -93,8 +93,12 @@ class StorageReviewTests(unittest.IsolatedAsyncioTestCase):
             result=await main.storage_review()
         self.assertEqual([c.args for c in call.await_args_list],[('ping',),('worker_status',)])
         self.assertEqual([c.kwargs for c in call.await_args_list],[{'timeout':2},{'timeout':5}])
-        self.assertEqual(result['worker'],{k:v for k,v in raw.items() if k!='extra'})
+        self.assertEqual(result['worker'],{**{k:v for k,v in raw.items() if k!='extra'},'active_work_requests':None})
         self.assertEqual(result['scope']['backup_staging'],'available')
+        for active in (2,True,-1,6,'0'):
+            with patch.object(main,'call_backup',AsyncMock(side_effect=[capabilities,{**raw,'active_work_requests':active}])):
+                observed=(await main.storage_review())['worker']
+                self.assertEqual(observed['active_work_requests'],2 if type(active) is int and active==2 else None)
         raw['staging']['token_bytes']=True
         with patch.object(main,'call_backup',AsyncMock(side_effect=[capabilities,raw])):
             self.assertIsNone((await main.storage_review())['worker'])

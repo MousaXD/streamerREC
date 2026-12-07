@@ -8100,7 +8100,10 @@ def _validated_worker_status(raw):
             return None
         if numbers["scanned"] > 256 or any(numbers[key] > numbers["scanned"] for key in ("token_files", "workspaces", "workspace_files", "unrecognized")):
             return None
-        return {"protocol_version": 1, "source_fingerprint": fingerprint, "busy": busy,
+        active = raw.get("active_work_requests")
+        if type(active) is not int or not 0 <= active <= 5:
+            active = None
+        return {"protocol_version": 1, "source_fingerprint": fingerprint, "busy": busy, "active_work_requests": active,
                 "staging": {"state": stage["state"], "truncated": stage["truncated"], **numbers}}
     except (KeyError, TypeError, ValueError):
         return None

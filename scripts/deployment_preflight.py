@@ -92,7 +92,15 @@ def assess_worker(data, expected):
     busy=data.get('busy')
     if not isinstance(busy,dict) or any(type(busy.get(k)) is not bool for k in ('transfer','transcription','playback')):
         return 'unavailable',None
-    return ('matches_candidate' if digest==expected else 'different_source'),not any(busy[k] for k in ('transfer','transcription','playback'))
+    source='matches_candidate' if digest==expected else 'different_source'
+    active=data.get('active_work_requests')
+    # Older workers report only three lock states, not a blocked discovery,
+    # catalog, or response send. An idle-looking legacy sample is unknown.
+    if any(busy[k] for k in ('transfer','transcription','playback')):
+        return source,False
+    if type(active) is not int or not 0<=active<=5:
+        return source,None
+    return source,active==0
 
 
 def probe_worker(rev):

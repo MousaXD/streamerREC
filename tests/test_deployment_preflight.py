@@ -23,10 +23,13 @@ class DeploymentPreflightTests(unittest.TestCase):
 
     def test_worker_identity_and_all_activity_fail_closed(self):
         digest='a'*64
-        status={'protocol_version':1,'source_fingerprint':digest,'busy':{'transfer':False,'transcription':False,'playback':False}}
+        status={'protocol_version':1,'source_fingerprint':digest,'busy':{'transfer':False,'transcription':False,'playback':False},'active_work_requests':0}
         self.assertEqual(assess_worker(status,digest),('matches_candidate',True))
         self.assertEqual(assess_worker(status,'b'*64),('different_source',True))
         self.assertEqual(assess_worker({**status,'busy':{**status['busy'],'playback':True}},digest),('matches_candidate',False))
+        self.assertEqual(assess_worker({**status,'active_work_requests':1},digest),('matches_candidate',False))
+        for active in (None,True,-1,6,'0'):
+            self.assertEqual(assess_worker({**status,'active_work_requests':active},digest),('matches_candidate',None))
         for value in ({},{**status,'protocol_version':True},{**status,'source_fingerprint':None},{**status,'busy':{'transfer':False,'transcription':False}}):
             self.assertEqual(assess_worker(value,digest),('unavailable',None))
 
