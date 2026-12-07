@@ -94,6 +94,12 @@ Previously, bandwidth-saving mode disabled catalog recovery because the only wor
 
 Validation: all 50 worker tests passed locally with isolated rclone configuration; 34 backup API, 19 recovery validation and 27 capture ownership tests passed in disposable offline runtime containers; backup browser fixture passed, including historical scope, explicit confirmation, missing capability, cancellation, and stale responses. Tests assert the worker never opens video in quick recovery, and reject changed mount, metadata, size, or identity. No live mount, media or provider was accessed. Quick catalog recovery establishes a currently observed timestamp because an absent index has no previous receipt to compare; it does not detect prior same-size modification or prove Google Drive upload completion. Both worker and recorder need coordinated upgrade. No schema migration.
 
+## Phase I — repair stale end-to-end HTTP fixture
+
+Commit identifier: `Exercise viewer HTTP status validation in offline media smoke`.
+
+The complete offline recording smoke recorded and finalized real synthetic MP4 but failed its expected room-info/likes assertions. The fixture curl executable supplied JSON without the HTTP/proxy status emitted by curl's `--write-out`; the existing production probe correctly rejected this incomplete evidence and fell back to yt-dlp. `tests/smoke_live_features.py` now emits the successful synthetic status and timing fields. No production probe, refusal handling or test assertion was relaxed. Rerun passed pairing/replay protection, actual FFmpeg recording, concurrent viewer and like observations, authenticated range playback, drain with active media, restart persistence and generation-matched release. No external provider contacted.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.

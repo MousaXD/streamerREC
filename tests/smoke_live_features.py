@@ -47,6 +47,10 @@ elif 'www.tiktok.com/@fixture' in url:
     data={'__DEFAULT_SCOPE__':{'webapp.user-detail':{'userInfo':{'user':{'uniqueId':'fixture','roomId':'123456789'}}}}}
     print('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'+json.dumps(data)+'</script>')
 else: sys.exit(1)
+# Match curl's successful HTTP/proxy status and timing write-out contract.
+# A JSON body alone is deliberately insufficient for the real viewer probe.
+if '--write-out' in sys.argv:
+    sys.stderr.write('200 200 0.001000 0.002000 0.003000\\n')
 ''');curl.chmod(0o755)
     env={**os.environ,'RECORDINGS_DIR':str(record),'FIXTURE_ROOT':str(root),'STREAMREC_HARDENED':'1','STREAMREC_EGRESS_PROXY':'http://fixture.invalid:3128','STATIC_DIR':'/app','PATH':str(bin_dir)+':'+os.environ['PATH']}
     log=(root/'server.log').open('w+')
