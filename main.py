@@ -152,13 +152,11 @@ async def lifespan(app: FastAPI):
                 rec["ended_at"] = time.time()
                 if (ch_id := rec.get("channel_id")) and ch_id in channels:
                     channels[ch_id]["recording_id"] = None
-    # Wait briefly for run_recording tasks to reap their subprocesses, so the
-    # final state flush reflects post-cleanup status (and children don't
-    # outlive the server and write orphaned files).
-    deadline = time.time() + 8
-    while time.time() < deadline and any(
+    # Capture status changes before remux and publication finish.
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline and (_finalizing_ids or any(
         r.get("status") in ("recording", "starting") for r in recordings.values()
-    ):
+    )):
         await asyncio.sleep(0.25)
     _save_state_sync()
     logger.info("StreamRec shutting down")
@@ -1912,7 +1910,11 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *,
             info = _capture_file_info(source)
             if info is None or info[0] != identity or not _space_available(info[1]):
                 raise OSError("Remux source changed or free space is insufficient")
-            cmd = ["ffmpeg", "-n", "-protocol_whitelist", "file", "-i", str(source), "-c", "copy"]
+            cmd = ["ffmpeg", "-nostdin", "-n", "-protocol_whitelist", "file"]
+            if preserve_avc_config:
+                # A disconnected live FLV can end with an incomplete packet.
+                cmd += ["-fflags", "+genpts+discardcorrupt"]
+            cmd += ["-i", str(source), "-c", "copy"]
             if preserve_avc_config:
                 # TikTok FLV can change parameter sets within one capture. Keep
                 # them in-band instead of relying on one static MP4 header.
@@ -1928,9 +1930,17 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *,
             cmd += ["-threads", threads, str(output)]
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             await _wait_media_process(proc, REMUX_TIMEOUT)
-        info = _capture_file_info(output)
-        if proc.returncode == 0 and info and _capture_file_matches(source, identity):
-            return output, info[0]
+            info = _capture_file_info(output)
+            if proc.returncode == 0 and info:
+                if preserve_avc_config:
+                    # Even a successful FFmpeg exit can leave a container
+                    # without usable video. Keep the original in that case.
+                    metadata = await probe_media(output)
+                    if (not metadata or not metadata.get("video_codec")
+                            or media_duration(metadata.get("duration_seconds")) is None):
+                        raise OSError("Remux output did not contain measurable video")
+                if _capture_file_matches(output, info[0]) and _capture_file_matches(source, identity):
+                    return output, info[0]
     except (OSError, asyncio.TimeoutError):
         pass
     # A failed FFmpeg command cannot prove it created the output. Preserve
@@ -2340,7 +2350,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         async def _poll_size():
             last_bytes = 0
             last_time = time.time()
-            last_change = time.time()
+            last_change = time.monotonic()
+            warned_stalled = False
             while True:
                 await asyncio.sleep(get_size_poll_interval())
                 f = owned_capture()
@@ -2360,7 +2371,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                                 else:
                                     rec["speed"] = f"{bps:.0f}B/s"
                             if sz != last_bytes:
-                                last_change = now
+                                last_change = time.monotonic()
+                                warned_stalled = False
                             last_bytes = sz
                             last_time = now
                             rec["bytes"] = sz
@@ -2385,7 +2397,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     _stop_rec(rec, force=False)
                 # Stalled detection: no data written for 120s (240s in Pi mode)
                 stall_timeout = 240 if _is_pi() else 120
-                if time.time() - last_change > stall_timeout:
+                if not warned_stalled and time.monotonic() - last_change > stall_timeout:
+                    warned_stalled = True
                     rec["log"].append(
                         f"[StreamRec] WARNING — no data received for {stall_timeout}s. "
                         "Stream may have ended silently."
@@ -2394,6 +2407,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                         rec["log"].append(
                             "[StreamRec] Auto-stop-stalled enabled — stopping recording."
                         )
+                        rec["capture_interruption"] = "stalled"
                         _stop_rec(rec, force=False)
 
         size_task = asyncio.create_task(_poll_size())
@@ -2453,21 +2467,23 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                         rec["speed"] = m2.group(1)
         await proc.wait()
         rc = proc.returncode
-        # Treat as completed if manually stopped OR if a file with real content was captured
-        # (yt-dlp exits non-zero when broadcaster goes offline, even after a full capture)
         file_captured = owned_capture() is not None
-        # yt-dlp can exit non-zero after a successful capture when a live stream ends.
-        # The native BIGO helper is different: non-zero means the HLS reader hit an
-        # actual error, so keep any partial file but mark the session failed so
-        # StreamRec's existing retry policy can recover it.
-        if platform == "bigo" and rc != 0 and not rec.get("stopping"):
+        # yt-dlp can return a nonzero exit at a normal broadcast end. The
+        # native BIGO reader and Streamlink use a nonzero exit for failures.
+        source_interrupted = (rc != 0 and not rec.get("stopping")
+                              and (platform == "bigo" or capture_engine == "streamlink"))
+        if source_interrupted and file_captured:
+            rec["capture_interruption"] = "source"
+        if source_interrupted or rec.get("capture_interruption") == "stalled":
             rec["status"] = "error"
         else:
             rec["status"] = "completed" if (rec.get("stopping") or file_captured) else "error"
-        if rc == 0 and rec["status"] == "error":
+        if rec.get("capture_interruption") == "stalled":
+            rec["error"] = "Recording stopped after the stream stopped sending data"
+        elif rc == 0 and rec["status"] == "error":
             rec["error"] = "Recorder exited without owned media"
         elif rc != 0 and not rec.get("stopping") and rec["status"] == "error":
-            rec["error"] = f"Exit code {rc}"
+            rec["error"] = f"Capture source disconnected (exit code {rc})" if file_captured else f"Exit code {rc}"
             if not file_captured and platform_key(url) == "tiktok":
                 status, message = live_probe_status(url, None, rc, "\n".join(rec.get("log", [])[-15:]))
                 rec["live_check_status"] = status
@@ -2537,20 +2553,28 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             target_fmt = fmt.lower() if fmt.lower() in ("mp4", "mkv", "ts") else "ts"
             streamlink_capture = capture_engine == "streamlink"
             native = platform == "bigo" or streamlink_capture
-            if _space_available(info[1]):
-                suffix = "." + target_fmt if native else source.suffix
-                if (native and rec.get("status") == "completed" and source.suffix.lower() != suffix) or not native:
+            suffix = "." + target_fmt if native else source.suffix
+            attempted_mp4 = False
+            if (native and (streamlink_capture or rec.get("status") == "completed")
+                    and source.suffix.lower() != suffix) or not native:
+                if not _space_available(info[1]):
+                    if streamlink_capture:
+                        rec["log"].append("[StreamRec] Disk reserve prevented remux; keeping original FLV")
+                else:
+                    attempted_mp4 = suffix.lower() == ".mp4"
                     remuxed = await _remux_owned_capture(
                         source, identity, workspace, suffix, ffmpeg_threads,
-                        faststart=suffix.lower() == ".mp4", preserve_avc_config=streamlink_capture)
+                        faststart=attempted_mp4, preserve_avc_config=streamlink_capture)
                     if remuxed:
                         cleanup.append((source, identity))
                         source, identity = remuxed
+                    elif streamlink_capture:
+                        rec["log"].append("[StreamRec] Remux did not produce verified video; keeping original FLV")
             auto_convert = ch.get("auto_convert_mp4", settings["auto_convert_mp4"])
             delete_orig = ch.get("delete_original", settings["delete_original"])
             retained = None
             info = _capture_file_info(source)
-            if auto_convert and source.suffix.lower() != ".mp4" and info and _space_available(info[1]):
+            if auto_convert and not (streamlink_capture and attempted_mp4) and source.suffix.lower() != ".mp4" and info and _space_available(info[1]):
                 # Convert Streamlink directly from FLV so an intermediate TS
                 # container cannot change the starting video timestamps.
                 conversion_source, conversion_identity = original if streamlink_capture else (source, identity)
@@ -2658,7 +2682,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     ch_entry.pop("live_check_message", None)
                 # A completed segment or uncertain startup warrants a prompt status
                 # recheck, not blind capture retry. Explicit refusal takes precedence.
-                if not rec.get("stopping"):
+                if not rec.get("stopping") or rec.get("capture_interruption") == "stalled":
                     _monitor_request_recheck(ch_id, ch_entry)
 
         _save_state()
@@ -2686,13 +2710,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
 
         # Auto-retry on unexpected disconnect
         retry_ch_id = rec.get("channel_id")
-        # Don't retry if stream ran for more than 30s — that's a natural end, not a crash
+        # A long yt-dlp capture can end naturally with a nonzero exit.
+        # Native failures with saved media use the fresh monitor check above.
         run_duration = (rec.get("ended_at") or time.time()) - (rec.get("started_at") or time.time())
-        natural_end  = (
-            run_duration > 30
-            and file_captured
-            and not (platform == "bigo" and rec.get("status") == "error")
-        )
+        natural_end = run_duration > 30 and file_captured and platform != "bigo"
         should_retry = (
             not rec.get("stopping")
             and not _maintenance_enabled()
@@ -3673,6 +3694,8 @@ def _public_recording(rec: dict) -> dict:
     for key in ("log", "pid", "_viewer_probe_at", "_verified_room_observation", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review", "capture_stage_review"):
         r.pop(key, None)
     r["viewer_refusal"] = _public_viewer_refusal(rec)
+    if rec.get("storage_stop"):
+        r["capture_interruption"] = "storage"
     r["broadcast_key"] = broadcast_key(rec)
     r["viewer_summary"] = viewer_summary(r.pop("viewer_samples", []))
     r.pop("like_samples", None)
@@ -5565,14 +5588,11 @@ async def recording_viewers(rec_id: str):
     if not elapsed and duration is not None:
         elapsed = duration
     finalizing = _recording_finalizing(rec_id, rec)
-    playable = False
-    if rec.get("filepath") and not finalizing and rec.get("status") not in ("recording", "starting"):
-        try:
-            path = _media_path(rec["filepath"]) if HARDENED else Path(rec["filepath"])
-            playable = path.is_file() and path.stat().st_size > 0
-        except (ValueError, OSError, TypeError):
-            pass
+    available_path = _library_media_path(rec)
+    playable = bool(available_path and not finalizing and rec.get("status") not in ("recording", "starting"))
     backup_playback = not finalizing and _mounted_backup_available(rec)
+    suffix = available_path.suffix if playable else Path(rec.get("filename") or "").suffix
+    raw_flv = (playable or backup_playback) and suffix.lower() == ".flv"
     return {"samples": samples, "summary": viewer_summary(samples), "interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
             "viewer_probe_policy":{"adaptive_used":rec.get("viewer_adaptive_sampling") is True,
                 "current_interval_seconds":_viewer_probe_interval(rec) if rec.get("status")=="recording" and not _viewer_access_refused(rec) else None,
@@ -5585,8 +5605,9 @@ async def recording_viewers(rec_id: str):
             "viewer_refusal": _public_viewer_refusal(rec),
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
             "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id), "signer_enabled":settings.get("signer_enabled") is True, "signer_configured":bool(local_signer_events.read_key()) if HARDENED else False, "signer_status":_signer_recording_status(rec), "signer_blocked":_signer_block, "signer_last_accepted_at":_signer_last_accepted.get(rec_id), "signer_diagnostics":_signer_diagnostics(bool(local_signer_events.read_key()) if HARDENED else False)} if platform_key(rec.get("url") or "")=="tiktok" else None,
-            "filename": rec.get("filename"), "playable": playable or backup_playback, "backup_playback": backup_playback,
-            "backup": rec.get("backup"), "local_available": bool(_library_media_path(rec)),
+            "filename": rec.get("filename"), "playable": (playable or backup_playback) and not raw_flv, "backup_playback": backup_playback,
+            "raw_flv": raw_flv, "capture_interruption": "storage" if rec.get("storage_stop") else rec.get("capture_interruption"),
+            "backup": rec.get("backup"), "local_available": bool(available_path),
             "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),
             "tags": rec.get("tags", []), "collections": rec.get("collections", []),
             "highlights": suggest_highlights(rec) if not finalizing and rec.get("status") in FINISHED else [],
@@ -5741,6 +5762,7 @@ async def preview_recording(rec_id: str, request: Request):
         "audio/mpeg" if suffix == ".mp3" else
         "audio/mp4" if suffix == ".m4a" else
         "video/webm" if suffix == ".webm" else
+        "video/x-flv" if suffix == ".flv" else
         "video/mp2t"
     )
 

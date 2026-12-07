@@ -1121,6 +1121,9 @@ function mediaDetails(data){
   const container=typeof m?.container==='string'&&m.container.length<=256&&m.container.split(',').every(slug)?m.container.split(',').join(', '):null;
   return {duration,resolution,fps,video,audio,bitrate,container};
 }
+function captureInterruptionLabel(reason){
+  return ({storage:'Capture stopped at the disk reserve.',source:'The stream connection dropped. Saved footage may be partial.',stalled:'Capture stopped after the stream stopped sending data.'})[reason]||'';
+}
 function mediaCardSummary(details){return [details.resolution,details.fps,details.video&&'Video: '+details.video,details.audio&&'Audio: '+details.audio].filter(Boolean).join(' · ')||[details.container,details.bitrate].filter(Boolean).join(' · ')||'Format details not measured'}
 function renderMediaDetails(data,notice){
   const rows=$('mediaDetailRows');rows.replaceChildren();$('playerMetadata').hidden=false;
@@ -1268,6 +1271,7 @@ function renderRecordings(){
       <div class="rec-name" title="${esc(r.filename||'')}">${esc(r.filename||r.id)}</div>
       <div class="rec-meta"><span class="rec-status ${r.status}">${r.status}</span><span>${esc(r.channel_display_name||'')}</span><span>${new Date((r.created_at||0)*1e3).toLocaleDateString()}</span></div>${r.backup?`<div class="backup-tag ${esc(r.backup_status)}">${esc(backupLabel(r.backup_status))}${r.local_available===false?(r.backup_playback?' · Play from backup':' · Restore to play'):''}</div>`:''}
       <p class="rec-media-summary">${esc(mediaCardSummary(media))}</p>
+      ${r.capture_interruption?'<p class="error-note">'+esc(captureInterruptionLabel(r.capture_interruption))+'</p>':''}
     </div>
     ${(r.tags?.length||r.collections?.length||r.playback_position>0)?`<div class="rec-body" style="padding-top:0"><div class="rec-labels">${(r.collections||[]).map(v=>'<span>Collection: '+esc(v)+'</span>').join('')}${(r.tags||[]).map(v=>'<span>'+esc(v)+'</span>').join('')}${r.playback_position>0?'<span>Resume '+fmtClock(r.playback_position)+'</span>':''}</div></div>`:''}
     ${r.viewer_summary?.peak_viewers!=null||viewerAccessRefused(r)?`<div class="rec-body" style="padding-top:0">${r.viewer_summary?.peak_viewers!=null?`<span class="rec-peak">Observed peak ${fmtViews(r.viewer_summary.peak_viewers)} viewers · ${fmtClock(r.viewer_summary.peak_seconds)}</span>`:''}${viewerAccessRefused(r)?'<span class="helptext">Viewer sampling stopped: access refused</span>':''}</div>`:''}
@@ -1307,8 +1311,13 @@ async function refreshPlayer(){
   try{const data=await api(`/api/recordings/${id}/viewers`,{signal:AbortSignal.timeout(10000)});if(!current())return;playerData=data;playerFetchFailed=false;$('viewerFetchError').hidden=true;
     $('playerTitle').textContent=data.filename||'Live recording insights';
     const v=$('playerVideo'),download=$('playerDownload');
-    if(data.playable){if(!v.getAttribute('src')&&!playerMediaError)v.src='/api/preview/'+id;$('playerMedia').hidden=playerMediaError;download.hidden=!!data.backup_playback;download.href='/api/download/'+id;}
-    else{$('playerMedia').hidden=true;download.hidden=true;if(v.getAttribute('src')){v.removeAttribute('src');v.load()}}
+    if(data.playable){if(!v.getAttribute('src')&&!playerMediaError)v.src='/api/preview/'+id;$('playerMedia').hidden=playerMediaError;}
+    else{$('playerMedia').hidden=true;if(v.getAttribute('src')){v.removeAttribute('src');v.load()}}
+    download.hidden=!(data.local_available&&(data.playable||data.raw_flv));download.href='/api/download/'+id;
+    if(!playerMediaError){
+      const notice=[captureInterruptionLabel(data.capture_interruption),data.raw_flv?(data.local_available?'Raw FLV saved. Download it to play in VLC.':'Raw FLV is in the backup. Restore it to play in VLC.'):''].filter(Boolean).join(' ');
+      $('playerError').textContent=notice;$('playerError').hidden=!notice;
+    }
     updateChatReplayPanel(data);updateTranscriptPanel(data,id);renderHighlights(data.highlights||[]);const resume=$('resumePlayback');resume.hidden=!data.playable||!(data.playback_position>2)||playerPlayed;resume.textContent='Resume '+fmtClock(data.playback_position);renderMediaDetails(data);renderViewerData();renderPlayerBackup(data,id);
   }catch(e){if(current()){playerFetchFailed=true;$('viewerFetchError').textContent=playerData?'Refresh failed — showing the last successfully loaded recording details. Retrying…':'Recording details could not load. Retrying…';$('viewerFetchError').hidden=false;if(!playerData){$('viewerChartBox').textContent='Viewer analytics unavailable';renderMediaDetails(null,'Media details could not load. Retrying…')}updateTranscriptControls();updateChatReplayControls()}}
   finally{if(playerRequest===token)playerRequest=null}
@@ -1523,7 +1532,7 @@ function signerStatusLabel(state){return ({broker_refused:'local broker refused 
 function signerObservedAt(value){return Number.isFinite(value)&&value>0&&value<=8640000000000?new Date(value*1000).toLocaleString():null}
 function signerDiagnosticsLabel(d){
   if(!d)return 'Local broker readiness and recorder capacity unavailable.';
-  const ready=({startup_ready:'Local broker reports readiness (provider access unverified)',not_ready:'Local broker responded but is not ready (cause unknown)',unexpected_response:'Unexpected local readiness response',unavailable:'Local readiness check unavailable',not_configured:'Local broker key not configured',not_checked:'Local readiness not checked yet',stale:'Local readiness check is stale'})[d.readiness]||'Local readiness unavailable';
+  const ready=({startup_ready:'Local broker reports readiness (provider access unverified)',not_ready:'Local broker responded but is not ready (cause unknown)',unexpected_response:'Unexpected local readiness response',unavailable:'Local gift and chat collector is unreachable',not_configured:'Local broker key not configured',not_checked:'Local readiness not checked yet',stale:'Local readiness check is stale'})[d.readiness]||'Local readiness unavailable';
   const at=signerObservedAt(d.checked_at),s=d.scheduler;
   const capacity=Number.isSafeInteger(s?.limit)&&s.limit>0&&Number.isSafeInteger(s.occupied)&&s.occupied>=0&&s.occupied<=s.limit?'Recorder collection slots occupied: '+s.occupied+'/'+s.limit:'Recorder collection slots unavailable';
   const pending=Number.isSafeInteger(s?.eligible_waiting)&&s.eligible_waiting>=0?' · Eligible recordings awaiting attempt: '+s.eligible_waiting:'';
@@ -1552,7 +1561,12 @@ function renderEngagementData(){
   const fullSpan=analyticsSpan(d,rows.at(-1)?.end);
   $('engagementCoverage').textContent=rows.length+' measured intervals · '+fmtClock(stats.covered_seconds||0)+' covered'+(fullSpan?' of '+fmtClock(fullSpan)+' timeline':'')+(rows.length>1000?' · All intervals plotted':'');
   const peaks=$('engagementMoments');peaks.replaceChildren();box.replaceChildren();
-  if(!rows.length){box.className='viewer-empty';box.textContent='No received event data for this metric. No zero values have been assumed.';return}
+  if(!rows.length){
+    box.className='viewer-empty';
+    const collectorDown=d.status==='recording'&&e.signer_enabled&&e.signer_diagnostics?.readiness==='unavailable';
+    box.textContent=collectorDown?'No events collected. The local gift and chat collector is unreachable.':'No events were measured for this metric.';
+    return;
+  }
   box.className='';
   const visible=rows,width=Math.max(280,Math.round(box.clientWidth||800)),height=170,left=58,right=12,top=12,bottom=30;
   const span=Math.max(1,fullSpan),max=Math.max(1,...visible.map(w=>w[metric]*60/(w.end-w.start)));
@@ -1580,7 +1594,12 @@ function renderViewerData(){
   const observedRange=samples.length?' · First '+fmtClock(samples[0].seconds)+' / last '+fmtClock(samples.at(-1).seconds)+' of '+fmtClock(elapsed):elapsed?' · Full timeline '+fmtClock(elapsed):'';
   $('viewerCoverage').textContent=coverage+observedRange+(attempts!=null?` · ${misses||0} unavailable of ${attempts} completed checks`:' · historical attempt data unavailable')+(adaptive?' · Adaptive sampling; event gauge not validated as concurrent viewers.':elapsed>=interval&&samples.length/expected<.5?' · Sparse data — peak and average may not represent this recording.':'');
   $('jumpPeak').disabled=!(d.playable&&!playerMediaError&&summary.peak_seconds!=null&&(!Number.isFinite(d.media_duration_seconds)||summary.peak_seconds<=d.media_duration_seconds));
-  if(!samples.length){$('viewerChartBox').className='viewer-empty';$('viewerChartBox').textContent=refused?'No viewer observations were collected before access was refused.':'No concurrent viewer data collected. Older recordings cannot be backfilled; live platforms may not report counts.';$('peakList').textContent='No measured peaks.';return}
+  if(!samples.length){
+    $('viewerChartBox').className='viewer-empty';
+    $('viewerChartBox').textContent=refused?'No viewer counts were collected before the platform refused access.':d.viewer_miss_reasons?.count_unavailable?'The live room responded without a concurrent viewer count.':'No concurrent viewer counts were recorded.';
+    $('peakList').textContent='No measured peaks.';
+    return;
+  }
   const width=Math.max(280,Math.round($('viewerChartBox').clientWidth||800)),height=200,left=width<450?42:56,right=12,top=18,bottom=35,plotW=width-left-right,plotH=height-top-bottom;
   const end=Math.max(1,elapsed),max=Math.max(1,...samples.map(p=>p.viewers));
   const x=t=>left+plotW*t/end,y=n=>top+plotH*(1-n/max);

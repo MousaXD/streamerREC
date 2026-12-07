@@ -49,6 +49,60 @@ class StreamlinkFallbackTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r['viewer_count'],None)
                     self.assertNotIn('SECRET',str(r))
 
+    async def test_interrupted_streamlink_capture_is_remuxed_and_rechecked(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            recordings_dir = root / 'recordings'
+            recordings_dir.mkdir()
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            streamlink = bin_dir / 'streamlink'
+            streamlink.write_text(
+                '#!/bin/sh\n'
+                'while [ "$1" != "--output" ]; do shift; done\n'
+                'ffmpeg -hide_banner -loglevel error -f lavfi -i color=black:s=64x64:r=5 '
+                '-t 2 -c:v libx264 -threads 1 -f flv "$2" || exit 99\n'
+                'exit 1\n'
+            )
+            streamlink.chmod(0o755)
+            channel = {'id': 'channel', 'url': URL, 'platform': 'TikTok', 'display_name': 'Fixture',
+                       'recording_id': 'partial', 'capture_engine': 'streamlink',
+                       'engine_checked_at': time.time(), 'monitoring': True}
+            recording = {'id': 'partial', 'channel_id': 'channel', 'url': URL, 'platform': 'TikTok',
+                         'format': 'mp4', 'status': 'starting', 'created_at': time.time(), 'log': []}
+            with (patch.object(main, 'channels', {'channel': channel}),
+                  patch.object(main, 'recordings', {'partial': recording}),
+                  patch.object(main, 'RECORDINGS_DIR', recordings_dir),
+                  patch.object(main, 'STATE_FILE', root / 'state.json'),
+                  patch.object(main, 'HARDENED', True),
+                  patch.object(main, 'EGRESS_PROXY', 'http://egress:3128'),
+                  patch.dict(main.settings, {'auto_retry': False, 'minimum_free_gib': 0}),
+                  patch.dict(os.environ, {'PATH': str(bin_dir) + ':' + os.environ['PATH']}),
+                  patch.object(main, '_monitor_request_recheck') as recheck,
+                  patch.object(main, '_save_state')):
+                await main._run_recording('partial')
+                details = await main.recording_viewers('partial')
+            self.assertEqual(recording['status'], 'error')
+            self.assertEqual(details['capture_interruption'], 'source')
+            self.assertTrue(details['playable'])
+            self.assertEqual(Path(recording['filepath']).suffix, '.mp4')
+            self.assertAlmostEqual(recording['duration_seconds'], 2, places=1)
+            recheck.assert_called_once_with('channel', channel)
+
+    async def test_raw_flv_is_downloadable_with_storage_stop_context(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / 'raw.flv'
+            source.write_bytes(b'fixture')
+            recording = {'id': 'raw', 'filepath': str(source), 'filename': source.name,
+                         'status': 'completed', 'storage_stop': True}
+            with (patch.object(main, 'recordings', {'raw': recording}),
+                  patch.object(main, 'RECORDINGS_DIR', Path(d))):
+                details = await main.recording_viewers('raw')
+            self.assertEqual(details['capture_interruption'], 'storage')
+            self.assertTrue(details['raw_flv'])
+            self.assertTrue(details['local_available'])
+            self.assertFalse(details['playable'])
+
     async def test_real_local_flv_to_mp4_using_selected_fallback(self):
         # A test-only executable writes real media, not network data. The
         # production plugin was also separately tested against a public live.

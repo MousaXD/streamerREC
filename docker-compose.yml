@@ -35,6 +35,7 @@ services:
     container_name: streamrec
     restart: unless-stopped
     init: true
+    stop_grace_period: 40s
     depends_on:
       egress:
         condition: service_healthy
