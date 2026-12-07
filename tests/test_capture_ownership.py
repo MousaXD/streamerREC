@@ -1,5 +1,6 @@
 """Capture ownership regressions with synthetic local files and subprocesses."""
 import os
+import asyncio
 import tempfile
 import time
 import unittest
@@ -57,6 +58,80 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
     def output(self, cmd):
         flag = '--output' if '--output' in cmd else '-o'
         return Path(cmd[cmd.index(flag)+1].replace('%(ext)s','mp4'))
+
+    async def test_silent_startup_releases_channel_without_enabling_post_media_stall_stop(self):
+        rec=self.record('silent'); finished=asyncio.Event()
+        proc=FixtureProcess();proc.returncode=None
+        async def stdout():
+            await finished.wait()
+            if False:yield b''
+        async def wait():
+            await finished.wait()
+            return proc.returncode
+        proc.stdout=stdout();proc.wait=wait
+        def kill(pid,force=False):
+            self.assertEqual(pid,proc.pid);proc.returncode=-15;finished.set()
+        with patch.object(main.asyncio,'create_subprocess_exec',AsyncMock(return_value=proc)), \
+             patch.object(main,'_kill_proc',side_effect=kill) as signal, \
+             patch.object(main,'get_size_poll_interval',return_value=.005), \
+             patch.object(main,'_CAPTURE_START_TIMEOUT',.02), \
+             patch.object(main,'_monitor_runtime',{}),patch.dict(main.settings,{'auto_stop_stalled':False,'pi_mode':False}):
+            await asyncio.wait_for(main._run_recording('silent'),2)
+            state=main._monitor_state('silent',self.channels['silent'])
+            self.assertGreater(state['capture_retry_until'],time.monotonic())
+        signal.assert_called_once_with(proc.pid,force=False)
+        self.assertEqual(rec['status'],'error')
+        self.assertEqual(rec['capture_interruption'],'startup_timeout')
+        self.assertIsNone(self.channels['silent']['recording_id'])
+        self.assertFalse(rec.get('capture_journal'))
+
+    async def test_disk_pressure_during_capture_preserves_partial_owned_media(self):
+        rec=self.record('lowdisk');finished=asyncio.Event();available=True
+        proc=FixtureProcess();proc.returncode=None
+        async def stdout():
+            await finished.wait()
+            if False:yield b''
+        async def wait():
+            await finished.wait()
+            return proc.returncode
+        proc.stdout=stdout();proc.wait=wait
+        async def spawn(*cmd,**kwargs):
+            nonlocal available
+            self.output(cmd).write_bytes(b'owned partial media')
+            available=False
+            return proc
+        def kill(pid,force=False):
+            self.assertEqual(pid,proc.pid);proc.returncode=-15;finished.set()
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn), \
+             patch.object(main,'_kill_proc',side_effect=kill) as signal, \
+             patch.object(main,'_space_available',side_effect=lambda extra=0:available), \
+             patch.object(main,'get_size_poll_interval',return_value=.005),patch.object(main,'_monitor_runtime',{}):
+            await asyncio.wait_for(main._run_recording('lowdisk'),2)
+            state=main._monitor_state('lowdisk',self.channels['lowdisk'])
+            self.assertTrue(state['storage_blocked'])
+            self.assertGreater(state['storage_retry_until'],time.monotonic())
+        signal.assert_called_once_with(proc.pid,force=False)
+        self.assertTrue(rec['storage_stop'])
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned partial media')
+        self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['lowdisk']['filepath'],rec['filepath'])
+        self.assertIsNone(self.channels['lowdisk']['recording_id'])
+
+    async def test_reserve_loss_after_journal_commit_does_not_spawn(self):
+        rec=self.record('before-spawn')
+        commit=main._persist_capture_journal
+        available=True
+        def persist(*args,**kwargs):
+            nonlocal available
+            result=commit(*args,**kwargs);available=False;return result
+        with patch.object(main,'_persist_capture_journal',side_effect=persist), \
+             patch.object(main,'_space_available',side_effect=lambda extra=0:available), \
+             patch.object(main.asyncio,'create_subprocess_exec',AsyncMock()) as spawn, \
+             patch.object(main,'_monitor_runtime',{}):
+            await main._run_recording('before-spawn')
+        spawn.assert_not_awaited()
+        self.assertEqual(rec['status'],'error');self.assertTrue(rec['storage_stop'])
+        self.assertIsNone(self.channels['before-spawn']['recording_id'])
+        self.assertFalse(list(self.media_root.rglob('.capture-*')))
 
     async def test_yt_dlp_same_second_stems_are_distinct_and_public(self):
         paths=[]

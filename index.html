@@ -933,7 +933,7 @@ function card(ch){
     <span class="badge ${isRec?'rec':confirmedLive?'live':'off'}" style="${!isRec&&unknown?'color:var(--warn)':''}">${isRec?(ch.rec_stopping?'STOPPING':ch.rec_bytes>0?'REC':'STARTING'):unknown?'UNVERIFIED':confirmedLive?'LIVE':'OFFLINE'}</span>
   </div>
   ${ch.stream_title?`<div class="stitle" title="${esc(ch.stream_title)}">${esc(ch.stream_title)}</div>`:''}
-  ${!isRec&&(unknown||ch.monitor_diagnostics?.capture_ready===false)?`<div class="error-note" style="padding:6px 0">${esc(ch.live_check_message||'Live status could not be verified.')}</div>`:''}
+  ${!isRec&&(unknown||ch.monitor_diagnostics?.capture_ready===false||ch.monitor_diagnostics?.storage_blocked)?`<div class="error-note" style="padding:6px 0">${esc(ch.live_check_message||'Live status could not be verified.')}</div>`:''}
   ${!isRec&&unknown&&['live','offline'].includes(ch.monitor_diagnostics?.last_verified_status)&&Number.isFinite(ch.monitor_diagnostics?.last_verified_at)?`<div class="helptext">Last confirmed: ${ch.monitor_diagnostics.last_verified_status==='live'?'LIVE':'OFFLINE'} · ${ago(ch.monitor_diagnostics.last_verified_at)} ago</div>`:''}
   ${!isRec&&unknown&&ch.monitor_diagnostics?.last_refusal?.status?`<div class="helptext">Provider check refused (HTTP ${esc(String(ch.monitor_diagnostics.last_refusal.status))})</div>`:''}
   ${(confirmedLive||isRec)?`<div class="live-metrics"><span class="viewer-chip">${visibleViewerCount(ch)==null?'—':fmtViews(visibleViewerCount(ch))} <small>${viewerAccessRefused(ch)?'Viewer sampling stopped: access refused':visibleViewerCount(ch)==null?'viewers unavailable':`checked ${viewerAge(ch)}s ago${channelPollFailed?' · refresh failed':''}`}</small></span>${ch.viewer_peak!=null?`<span class="viewer-peak">Observed peak ${fmtViews(ch.viewer_peak)}</span>`:''}</div>`:''}
@@ -1149,7 +1149,7 @@ function mediaDetails(data){
   return {duration,resolution,fps,video,audio,bitrate,container};
 }
 function captureInterruptionLabel(reason){
-  return ({storage:'Capture stopped at the disk reserve.',source:'The stream connection dropped. Saved footage may be partial.',stalled:'Capture stopped after the stream stopped sending data.'})[reason]||'';
+  return ({storage:'Capture stopped at the disk reserve.',source:'The stream connection dropped. Saved footage may be partial.',stalled:'Capture stopped after the stream stopped sending data.',startup_timeout:'Capture startup timed out before receiving media.'})[reason]||'';
 }
 function mediaCardSummary(details){return [details.resolution,details.fps,details.video&&'Video: '+details.video,details.audio&&'Audio: '+details.audio].filter(Boolean).join(' · ')||[details.container,details.bitrate].filter(Boolean).join(' · ')||'Format details not measured'}
 function renderMediaDetails(data,notice){

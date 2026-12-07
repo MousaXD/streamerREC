@@ -20,6 +20,41 @@ STREAM = {"type": "http", "method": "GET", "body": None,
 
 
 class MonitorReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disk_resume_hysteresis_and_zero_reserve_fails_closed(self):
+        from types import SimpleNamespace
+        ch={"id":"c","url":URL,"platform":"TikTok","monitoring":True}
+        free=0
+        with patch.object(main,"channels",{"c":ch}),patch.object(main,"recordings",{}), \
+             patch.object(main,"_monitor_runtime",{}),patch.object(main,"_recording_locks",{}), \
+             patch.object(main.shutil,"disk_usage",side_effect=lambda path:SimpleNamespace(free=free)), \
+             patch.dict(main.settings,{"minimum_free_gib":0}),patch.object(main,"run_recording",AsyncMock()) as run:
+            self.assertFalse(main._space_available())
+            self.assertIsNone(await main._start_recording_for_channel("c",automatic=True))
+            state=main._monitor_state("c",ch)
+            self.assertTrue(state["storage_blocked"])
+            self.assertFalse(main._automatic_capture_allowed("c",ch))
+            self.assertFalse(main.recordings)
+            state["storage_retry_until"]=0
+            free=32*1024**2
+            self.assertIsNone(await main._start_recording_for_channel("c",automatic=True))
+            self.assertTrue(state["storage_blocked"]);self.assertFalse(main.recordings)
+            state["storage_retry_until"]=0
+            free=64*1024**2
+            rid=await main._start_recording_for_channel("c",automatic=True)
+            await asyncio.sleep(0)
+            self.assertTrue(rid);run.assert_awaited_once()
+            self.assertFalse(state["storage_blocked"])
+            self.assertEqual(ch["recording_id"],rid)
+        with patch.object(main.shutil,"disk_usage",side_effect=OSError("fixture unavailable")),patch.dict(main.settings,{"minimum_free_gib":0}):
+            self.assertFalse(main._space_available())
+
+    async def test_startup_watchdog_is_independent_of_optional_live_stall_policy(self):
+        for pi,limit in ((False,300),(True,600)):
+            self.assertIsNone(main._capture_watchdog_action(limit-1,False,False,pi))
+            self.assertEqual(main._capture_watchdog_action(limit,False,False,pi),"startup_timeout")
+            self.assertIsNone(main._capture_watchdog_action(3600,True,False,pi))
+            self.assertEqual(main._capture_watchdog_action(240 if pi else 120,True,True,pi),"stalled")
+
     async def test_short_capture_failures_share_cooldown_and_reset_on_offline(self):
         ch={"id":"c","url":URL,"monitoring":True}
         with patch.object(main,"channels",{"c":ch}),patch.object(main,"_monitor_runtime",{}), \

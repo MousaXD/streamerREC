@@ -1809,10 +1809,10 @@ def _reserve_bytes():
 
 def _space_available(extra=0):
     reserve = _reserve_bytes()
-    if not reserve and not extra:
-        return True
     try:
-        return shutil.disk_usage(RECORDINGS_DIR).free >= reserve + max(0, extra)
+        # A zero configured reserve does not authorize starting on a full
+        # or inaccessible filesystem.
+        return shutil.disk_usage(RECORDINGS_DIR).free >= max(1, reserve + max(0, extra))
     except OSError:
         return False
 
@@ -1832,6 +1832,36 @@ async def _wait_media_process(proc, timeout):
 
 
 _CAPTURE_STOP_GRACE = 10.0
+_CAPTURE_START_TIMEOUT = 300
+_CAPTURE_STORAGE_RECHECK = 30
+
+
+def _capture_watchdog_action(idle, seen_media, auto_stop, pi_mode):
+    stall = 240 if pi_mode else 120
+    # Keep the configured established-stream policy unchanged. A child that
+    # has never produced media must eventually release its channel for a
+    # fresh live check, even with infinite extractor retries.
+    if not seen_media and idle >= _CAPTURE_START_TIMEOUT * (2 if pi_mode else 1):
+        return "startup_timeout"
+    if auto_stop and idle >= stall:
+        return "stalled"
+    return None
+
+
+def _note_storage_block(ch_id, ch):
+    if channels.get(ch_id) is not ch:
+        return
+    state = _monitor_state(ch_id, ch)
+    state["storage_blocked"] = True
+    state["storage_retry_until"] = time.monotonic() + _CAPTURE_STORAGE_RECHECK
+    ch["live_check_message"] = "Recording paused: free disk space below recording reserve or recovery headroom"
+
+
+def _storage_resume_headroom():
+    # Modest hysteresis only after an automatic disk-pressure refusal/stop.
+    # Manual admission retains the configured reserve policy.
+    return max(64 * 1024**2, min(256 * 1024**2, _reserve_bytes() // 10))
+
 _capture_shutdown = False
 
 
@@ -1916,9 +1946,12 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
         existing = ch.get("recording_id")
         if existing and existing in recordings:
             return None
-        if not _space_available():
-            ch["live_check_message"] = "Recording paused: free disk space below configured reserve"
+        state = _monitor_state(ch_id, ch)
+        extra = _storage_resume_headroom() if automatic and state.get("storage_blocked") else 0
+        if not _space_available(extra):
+            _note_storage_block(ch_id, ch)
             return None
+        state.update(storage_blocked=False, storage_retry_until=0)
         rec_id = str(uuid.uuid4())[:8]
         while rec_id in recordings:
             rec_id = str(uuid.uuid4())[:8]
@@ -2457,10 +2490,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     if start_released() or defer_start():
         return
     if not _space_available():
-        rec.update(status="error", ended_at=time.time(), error="Free disk space below recording reserve")
+        rec.update(status="error", ended_at=time.time(), error="Free disk space below recording reserve", storage_stop=True)
         if ch.get("recording_id") == rec_id:
+            _note_storage_block(rec["channel_id"], ch)
             ch["recording_id"] = None
-            ch["live_check_message"] = rec["error"]
         _save_state()
         return
     username     = ch.get("display_name") or ch.get("username") or rec_id
@@ -2683,6 +2716,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             cmd += ["--ownership-nonce", journal["evidence_nonce"]]
         elif used_resolved_video:
             cmd.append(journal["evidence_nonce"])
+        if not _space_available():
+            rec["storage_stop"] = True
+            _note_storage_block(rec["channel_id"], ch)
+            raise OSError("Free disk space below recording reserve before recorder spawn")
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             **({"stdin": asyncio.subprocess.PIPE} if resolved_video is not None else {}),
@@ -2708,6 +2745,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             last_time = time.time()
             last_change = time.monotonic()
             warned_stalled = False
+            seen_media = False
             while True:
                 await asyncio.sleep(get_size_poll_interval())
                 f = owned_capture()
@@ -2726,9 +2764,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                                     rec["speed"] = f"{bps/1024:.1f}KiB/s"
                                 else:
                                     rec["speed"] = f"{bps:.0f}B/s"
-                            if sz != last_bytes:
+                            if delta_bytes > 0:
                                 last_change = time.monotonic()
                                 warned_stalled = False
+                            seen_media = True
                             last_bytes = sz
                             last_time = now
                             rec["bytes"] = sz
@@ -2747,24 +2786,33 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                                 _save_state_sync(durable=True)
                     except Exception:
                         pass
+                if sz == 0:
+                    last_bytes = 0
+                    last_time = time.time()
                 if not _space_available() and not rec.get("stopping"):
                     rec["log"].append("[StreamRec] Low disk space reserve reached — stopping gracefully")
                     rec["storage_stop"] = True
+                    _note_storage_block(rec["channel_id"], ch)
                     _stop_rec(rec, force=False)
-                # Stalled detection: no data written for 120s (240s in Pi mode)
+                    _save_state()
+                # A zero-byte startup has a bounded lifetime independently
+                # of the optional established-stream stall policy.
+                idle = time.monotonic() - last_change
                 stall_timeout = 240 if _is_pi() else 120
-                if not warned_stalled and time.monotonic() - last_change > stall_timeout:
+                if not warned_stalled and idle >= stall_timeout:
                     warned_stalled = True
                     rec["log"].append(
                         f"[StreamRec] WARNING — no data received for {stall_timeout}s. "
                         "Stream may have ended silently."
                     )
-                    if settings.get("auto_stop_stalled", False) and not rec.get("stopping"):
-                        rec["log"].append(
-                            "[StreamRec] Auto-stop-stalled enabled — stopping recording."
-                        )
-                        rec["capture_interruption"] = "stalled"
-                        _stop_rec(rec, force=False)
+                action = _capture_watchdog_action(idle, seen_media, settings.get("auto_stop_stalled", False), _is_pi())
+                if action and not rec.get("stopping"):
+                    rec["capture_interruption"] = action
+                    rec["log"].append("[StreamRec] No media received during startup — checking source again"
+                                      if action == "startup_timeout" else
+                                      "[StreamRec] Auto-stop-stalled enabled — stopping recording.")
+                    _stop_rec(rec, force=False)
+                    _save_state()
 
         size_task = asyncio.create_task(_poll_size())
 
@@ -2830,11 +2878,13 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                               and (platform == "bigo" or capture_engine == "streamlink"))
         if source_interrupted and file_captured:
             rec["capture_interruption"] = "source"
-        if source_interrupted or rec.get("capture_interruption") == "stalled":
+        if source_interrupted or rec.get("capture_interruption") in ("stalled", "startup_timeout"):
             rec["status"] = "error"
         else:
             rec["status"] = "completed" if (rec.get("stopping") or file_captured) else "error"
-        if rec.get("capture_interruption") == "stalled":
+        if rec.get("capture_interruption") == "startup_timeout":
+            rec["error"] = "Recording startup timed out without receiving media"
+        elif rec.get("capture_interruption") == "stalled":
             rec["error"] = "Recording stopped after the stream stopped sending data"
         elif rc == 0 and rec["status"] == "error":
             rec["error"] = "Recorder exited without owned media"
@@ -3036,7 +3086,10 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     ch_entry.pop("live_check_message", None)
                 # A completed segment or uncertain startup warrants a prompt status
                 # recheck, not blind capture retry. Explicit refusal takes precedence.
-                if not rec.get("stopping") or rec.get("capture_interruption") == "stalled":
+                if rec.get("storage_stop"):
+                    _note_storage_block(ch_id, ch_entry)
+                    _monitor_request_recheck(ch_id, ch_entry)
+                elif not rec.get("stopping") or rec.get("capture_interruption") in ("stalled", "startup_timeout"):
                     _monitor_note_capture_end(ch_id, ch_entry, rec)
                     _monitor_request_recheck(ch_id, ch_entry)
 
@@ -3073,6 +3126,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             not rec.get("stopping")
             and not _maintenance_enabled() and not _capture_shutdown
             and not natural_end
+            and not rec.get("storage_stop")
             and rec.get("status") == "error"
             and rec.get("live_check_status") != "unknown"
             and not any("not currently live" in line.lower() or "not live" in line.lower() for line in rec.get("log", [])[-15:])
@@ -3326,7 +3380,7 @@ def _automatic_capture_allowed(ch_id, ch):
             or not (ch.get("monitoring", True) or settings.get("record_on_add", False))):
         return False
     state = _monitor_runtime.get(ch_id)
-    return not state or state["channel"] is not ch or max(state["refusal_until"], state.get("capture_retry_until", 0)) <= time.monotonic()
+    return not state or state["channel"] is not ch or max(state["refusal_until"], state.get("capture_retry_until", 0), state.get("storage_retry_until", 0)) <= time.monotonic()
 
 
 def _monitor_state(ch_id, ch):
@@ -3378,7 +3432,7 @@ def _monitor_note_refusal(ch_id, ch):
 
 def _monitor_request_recheck(ch_id, ch):
     state = _monitor_state(ch_id, ch)
-    state["due"] = max(state["refusal_until"], state.get("capture_retry_until", 0), time.monotonic() + 15)
+    state["due"] = max(state["refusal_until"], state.get("capture_retry_until", 0), state.get("storage_retry_until", 0), time.monotonic() + 15)
 
 
 def _monitor_note_capture_end(ch_id, ch, rec):
@@ -3392,7 +3446,7 @@ def _monitor_note_capture_end(ch_id, ch, rec):
         return
     state = _monitor_state(ch_id, ch)
     now = time.monotonic()
-    if rec.get("stopping") and rec.get("capture_interruption") != "stalled":
+    if rec.get("storage_stop") or (rec.get("stopping") and rec.get("capture_interruption") not in ("stalled", "startup_timeout")):
         return
     if rec.get("live_check_status") == "offline":
         state.update(capture_failures=0, capture_retry_until=0)
@@ -3431,7 +3485,7 @@ async def _monitor_check(ch_id, ch, state):
         state["duration_ms"] = round((finished - started) * 1000)
         interval = _monitor_interval()
         # Start-to-start cadence, without immediate retries after slow checks.
-        state["due"] = max(state["refusal_until"], state.get("capture_retry_until", 0), started + interval, finished + 5)
+        state["due"] = max(state["refusal_until"], state.get("capture_retry_until", 0), state.get("storage_retry_until", 0), started + interval, finished + 5)
         logger.info("Monitor %s: %s via %s in %dms", ch_id, ch.get("live_check_status") or "unknown",
                     state.get("check_source") or "unknown", state["duration_ms"])
 
@@ -3459,7 +3513,7 @@ async def monitor_loop():
                     if cid in pending or ch.get("recording_id"):
                         continue
                     state = _monitor_state(cid, ch)
-                    if max(state["due"], state["refusal_until"], state.get("capture_retry_until", 0)) <= time.monotonic():
+                    if max(state["due"], state["refusal_until"], state.get("capture_retry_until", 0), state.get("storage_retry_until", 0)) <= time.monotonic():
                         candidates.append((state["due"], cid, ch, state))
                 for _, cid, ch, state in sorted(candidates, key=lambda item: item[:2])[:max(0, _MONITOR_CONCURRENCY - len(pending))]:
                     pending[cid] = asyncio.create_task(_monitor_check(cid, ch, state))
@@ -3756,6 +3810,7 @@ def _public_channel(ch: dict) -> dict:
             "access_refusals": runtime["refusals"],
             "source": runtime.get("check_source"),
             "capture_ready": runtime.get("capture_ready"),
+            "storage_blocked": bool(runtime.get("storage_blocked")),
             "last_refusal": runtime.get("last_refusal"),
             "last_verified_status": runtime.get("last_verified_status"),
             "last_verified_at": runtime.get("last_verified_at"),
@@ -3847,6 +3902,8 @@ async def record_channel(ch_id: str):
     rec_id = await _start_recording_for_channel(ch_id)
     if not rec_id:
         _require_new_work_allowed()
+        if not _space_available():
+            raise HTTPException(507, "Free disk space below recording reserve")
         raise HTTPException(409, "Already recording or finalizing")
     return {"rec_id": rec_id}
 
