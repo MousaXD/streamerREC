@@ -1,4 +1,17 @@
 FROM python:3.12.16-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+# Keep the Debian 13 security floors aligned with the recorder base. Upgrade
+# only the observed installed binaries; accept newer security versions.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        libzstd1 libssl3t64 openssl openssl-provider-legacy login.defs passwd \
+    && for spec in libzstd1=1.5.7+dfsg-1+deb13u1 \
+        libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1 \
+        openssl-provider-legacy=3.5.10-1~deb13u1 \
+        login.defs=1:4.17.4-2+deb13u1 passwd=1:4.17.4-2+deb13u1; do \
+        installed="$(dpkg-query -W -f='${Version}' "${spec%%=*}")" \
+        && dpkg --compare-versions "$installed" ge "${spec#*=}" || exit 1; \
+    done \
+    && rm -rf /var/lib/apt/lists/*
 # Same verified pip wheel as the recorder's pinned Python base.
 RUN printf '%s\n' 'pip==26.3 --hash=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13' \
     | python -m pip install --no-cache-dir --require-hashes --no-deps --only-binary=:all: -r /dev/stdin
