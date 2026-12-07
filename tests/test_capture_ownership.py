@@ -59,6 +59,41 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         flag = '--output' if '--output' in cmd else '-o'
         return Path(cmd[cmd.index(flag)+1].replace('%(ext)s','mp4'))
 
+    async def test_delayed_bigo_retry_yields_to_fresh_offline_observation(self):
+        # Drive the actual failed capture and its delayed reconnect, without
+        # waiting on wall-clock cooldown or contacting a provider.
+        for fresh_offline in (True,False):
+            with self.subTest(fresh_offline=fresh_offline):
+                rid='retry-offline' if fresh_offline else 'retry-control'
+                rec=self.record(rid,'Bigo');ch=self.channels[rid];ch['monitoring']=True
+                resolution=main._bigo_resolution(rec['url'],'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
+                entered=asyncio.Event();release=asyncio.Event();real_sleep=asyncio.sleep
+                async def sleep(delay):
+                    if delay>=15:
+                        entered.set();await release.wait()
+                    else:await real_sleep(0)
+                with patch.object(main,'_monitor_runtime',{}),patch.dict(main.settings,{'auto_retry':True,'retry_delay':15}), \
+                     patch.object(main.asyncio,'create_subprocess_exec',AsyncMock(return_value=FixtureProcess(code=1))), \
+                     patch.object(main.asyncio,'sleep',side_effect=sleep), \
+                     patch.object(main,'_start_recording_for_channel',AsyncMock()) as start, \
+                     patch.object(main,'probe_live',AsyncMock(return_value={'is_live':False,'live_check_status':'offline','viewer_count':None,'observed_at':time.time()})):
+                    state=main._monitor_state(rid,ch);state['capture_attempt']=rid
+                    task=asyncio.create_task(main._run_recording(rid,bigo_resolution=resolution))
+                    try:
+                        await asyncio.wait_for(entered.wait(),2)
+                        self.assertIsNone(ch['recording_id'])
+                        self.assertEqual(rec['status'],'error')
+                        self.assertGreater(state['capture_retry_until'],time.monotonic())
+                        if fresh_offline:
+                            await main._check_one_channel(rid)
+                            self.assertEqual(ch['live_check_status'],'offline')
+                            self.assertEqual(state['capture_retry_until'],0)
+                        else:state['capture_retry_until']=0
+                        release.set();await asyncio.wait_for(task,2)
+                        self.assertEqual(start.await_count,0 if fresh_offline else 1)
+                    finally:
+                        if not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
+
     async def test_silent_startup_releases_channel_without_enabling_post_media_stall_stop(self):
         rec=self.record('silent'); finished=asyncio.Event()
         proc=FixtureProcess();proc.returncode=None

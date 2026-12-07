@@ -323,7 +323,7 @@ class MonitorReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "probe_live", AsyncMock(return_value=observation)), \
                 patch.object(main, "_start_recording_for_channel", AsyncMock(return_value=None)) as start:
             await main._check_one_channel("c")
-        start.assert_awaited_once_with("c", streamlink_resolution=resolution, automatic=True, expected_channel=ch, expected_generation=main._maintenance_state["generation"])
+        start.assert_awaited_once_with("c", streamlink_resolution=resolution, automatic=True, expected_channel=ch, expected_generation=main._maintenance_state["generation"], expected_observation=main._monitor_state("c", ch)["observation_token"])
         self.assertNotIn("PRIVATE_FIXTURE", json.dumps(ch))
         self.assertNotIn("_streamlink_resolution", ch)
 
@@ -445,6 +445,82 @@ class StructuredStatusTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AuditRaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_probe_spanning_short_capture_cannot_admit_stale_restart(self):
+        # No wall-clock observation update during the short attempt: its
+        # admission alone must invalidate the pre-capture provider result.
+        for outcome in ('live','unknown','exception'):
+            with self.subTest(outcome=outcome):
+                ch={'id':'c','url':URL,'platform':'TikTok','monitoring':True}
+                entered=asyncio.Event();release=asyncio.Event()
+                async def probe(*args,**kwargs):
+                    entered.set();await release.wait()
+                    if outcome=='exception':raise OSError('fixture')
+                    return {'is_live':outcome=='live','live_check_status':outcome,'viewer_count':42,'observed_at':time.time()}
+                with patch.object(main,'channels',{'c':ch}),patch.object(main,'recordings',{}), \
+                     patch.object(main,'_monitor_runtime',{}),patch.object(main,'_recording_locks',{}), \
+                     patch.object(main,'_space_available',return_value=True),patch.object(main,'run_recording',AsyncMock()) as run, \
+                     patch.object(main,'probe_live',side_effect=probe),patch.object(main,'_send_webhook',AsyncMock()):
+                    pending=asyncio.create_task(main._check_one_channel('c'))
+                    try:
+                        await asyncio.wait_for(entered.wait(),1)
+                        rid=await main._start_recording_for_channel('c');self.assertIsNotNone(rid)
+                        main.recordings[rid].update(status='completed',ended_at=time.time())
+                        ch.update(recording_id=None,is_live=False,live_check_status='offline')
+                        release.set();await asyncio.wait_for(pending,1)
+                        self.assertEqual(len(main.recordings),1)
+                        self.assertEqual(ch['live_check_status'],'offline')
+                        self.assertIsNone(ch.get('recording_id'))
+                        self.assertEqual(main._monitor_state('c',ch).get('probe_failures',0),0)
+                        run.assert_awaited_once()
+                    finally:
+                        if not pending.done():pending.cancel();await asyncio.gather(pending,return_exceptions=True)
+
+    async def test_live_admission_rechecks_observation_after_lock_wait(self):
+        ch={'id':'c','url':URL,'platform':'TikTok','monitoring':True}
+        lock=asyncio.Lock();await lock.acquire()
+        with patch.object(main,'channels',{'c':ch}),patch.object(main,'recordings',{}), \
+             patch.object(main,'_monitor_runtime',{}),patch.object(main,'_recording_locks',{'c':lock}), \
+             patch.object(main,'_space_available',return_value=True),patch.object(main,'run_recording',AsyncMock()) as run, \
+             patch.object(main,'probe_live',AsyncMock(return_value={'is_live':True,'live_check_status':'live','viewer_count':None,'observed_at':time.time()})):
+            pending=asyncio.create_task(main._check_one_channel('c'))
+            try:
+                for _ in range(10):
+                    if ch.get('live_check_status')=='live':break
+                    await asyncio.sleep(0)
+                self.assertEqual(ch.get('live_check_status'),'live')
+                ch.update(is_live=False,live_check_status='offline')
+                main._note_live_evidence('c',ch,{},'offline')
+                lock.release();await asyncio.wait_for(pending,1)
+                self.assertFalse(main.recordings)
+                run.assert_not_awaited()
+            finally:
+                if lock.locked():lock.release()
+                if not pending.done():pending.cancel();await asyncio.gather(pending,return_exceptions=True)
+
+    async def test_refresh_spanning_capture_does_not_replace_live_evidence(self):
+        ch={'id':'c','url':URL,'platform':'TikTok','monitoring':True,'stream_title':'current'}
+        entered=asyncio.Event();release=asyncio.Event()
+        async def metadata(*args,**kwargs):
+            entered.set();await release.wait()
+            return {'is_live':True,'live_check_status':'live','stream_title':'stale','viewer_count':42}
+        with patch.object(main,'channels',{'c':ch}),patch.object(main,'recordings',{}), \
+             patch.object(main,'_monitor_runtime',{}),patch.object(main,'_recording_locks',{}), \
+             patch.object(main,'_space_available',return_value=True),patch.object(main,'run_recording',AsyncMock()) as run, \
+             patch.object(main,'_save_state'),patch.object(main,'fetch_metadata',side_effect=metadata):
+            pending=asyncio.create_task(main.refresh_channel('c'))
+            try:
+                await asyncio.wait_for(entered.wait(),1)
+                rid=await main._start_recording_for_channel('c');self.assertIsNotNone(rid)
+                main.recordings[rid].update(status='completed',ended_at=time.time())
+                ch.update(recording_id=None,live_check_status='offline',is_live=False)
+                release.set();await asyncio.wait_for(pending,1)
+                self.assertEqual(len(main.recordings),1)
+                self.assertEqual(ch['live_check_status'],'offline')
+                self.assertEqual(ch['stream_title'],'current')
+                run.assert_awaited_once()
+            finally:
+                if not pending.done():pending.cancel();await asyncio.gather(pending,return_exceptions=True)
+
     async def test_pause_during_probe_does_not_admit_auto_record(self):
         ch = {"id": "c", "url": URL, "monitoring": True}
         async def probe(*args, **kwargs):

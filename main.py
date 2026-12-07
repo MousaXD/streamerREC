@@ -2067,6 +2067,7 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
                                        automatic: bool = False, expected_channel: dict | None = None,
                                        expected_generation: int | None = None,
                                        expected_capture_attempt: str | None = None,
+                                       expected_observation: object | None = None,
                                        retry_attempt: int = 0) -> Optional[str]:
     # Per-channel lock prevents double-recording from concurrent calls
     lock = _get_recording_lock(ch_id)
@@ -2086,6 +2087,8 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
         if existing and existing in recordings:
             return None
         state = _monitor_state(ch_id, ch)
+        if expected_observation is not None and state["observation_token"] is not expected_observation:
+            return None
         extra = _storage_resume_headroom() if automatic and state.get("storage_blocked") else 0
         if not _space_available(extra):
             _note_storage_block(ch_id, ch)
@@ -2114,7 +2117,7 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
         channels[ch_id]["recording_id"] = rec_id
         if retry_attempt:
             recordings[rec_id]["_retry_attempt"] = retry_attempt
-        _monitor_state(ch_id, ch)["capture_attempt"] = rec_id
+        state.update(capture_attempt=rec_id, observation_token=object())
         asyncio.create_task(run_recording(rec_id, bigo_resolution=bigo_resolution, streamlink_resolution=streamlink_resolution))
         return rec_id
 
@@ -2509,9 +2512,6 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             capture_engine = ch["capture_engine"]
         else:
             result = await probe_live(url, proxy=ch.get("proxy") or settings.get("proxy", ""), cookies_file=ch.get("cookies_file", ""), handoff=True)
-            _remember_capture_engine(ch, result)
-            if handoff_allowed:
-                resolved_video = _resolved_streamlink_video(result.get("_streamlink_resolution"), url, proxy, cookie_path, quality)
             if rec.get("stopping") or channels.get(rec["channel_id"]) is not ch or ch.get("recording_id") != rec_id:
                 rec["status"] = "completed"
                 rec["ended_at"] = time.time()
@@ -2519,6 +2519,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     ch["recording_id"] = None
                 _save_state()
                 return
+            _remember_capture_engine(ch, result)
+            if handoff_allowed:
+                resolved_video = _resolved_streamlink_video(result.get("_streamlink_resolution"), url, proxy, cookie_path, quality)
             if not result.get("is_live") or result.get("capture_ready") is False:
                 rec["status"] = "error"
                 rec["ended_at"] = time.time()
@@ -3301,16 +3304,18 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 retry_channel = channels[retry_ch_id]
                 retry_generation = _maintenance_state["generation"]
                 retry_state = _monitor_state(retry_ch_id, retry_channel)
+                retry_observation = retry_state["observation_token"]
                 await asyncio.sleep(max(delay, retry_state.get("capture_retry_until", 0) - time.monotonic()))
                 if (settings.get("auto_retry", True) and channels.get(retry_ch_id) is retry_channel
                         and retry_channel.get("monitoring", True) and not retry_channel.get("recording_id")
                         and _monitor_runtime.get(retry_ch_id) is retry_state
                         and retry_state.get("capture_attempt") == rec_id
+                        and retry_state["observation_token"] is retry_observation
                         and _automatic_capture_allowed(retry_ch_id, retry_channel)
                         and _maintenance_state["generation"] == retry_generation):
                     new_id = await _start_recording_for_channel(retry_ch_id, automatic=True,
                         expected_channel=retry_channel, expected_generation=retry_generation,
-                        expected_capture_attempt=rec_id, retry_attempt=attempt)
+                        expected_capture_attempt=rec_id, expected_observation=retry_observation, retry_attempt=attempt)
 
 
 # ── Monitor loop ──────────────────────────────────────────────────────────────
@@ -3469,6 +3474,7 @@ async def _check_one_channel(ch_id: str) -> None:
     proxy = ch.get("proxy") or settings.get("proxy", "")
     started_at = time.time()
     generation = _maintenance_state["generation"]
+    observation = _monitor_state(ch_id, ch)["observation_token"]
     try:
         if HARDENED:
             approved_url(ch["url"])
@@ -3477,6 +3483,7 @@ async def _check_one_channel(ch_id: str) -> None:
     except Exception as e:
         logger.warning("Live check failed for %s: %s", ch_id, type(e).__name__)
         if (channels.get(ch_id) is ch and not ch.get("recording_id")
+                and _monitor_state(ch_id, ch)["observation_token"] is observation
                 and (ch.get("last_checked") or 0) <= started_at):
             ch["live_check_status"] = "unknown"
             ch["live_check_message"] = _bigo_check_message(e) if is_bigo_url(ch["url"]) else "Live check could not complete. Automatic checks will continue."
@@ -3487,6 +3494,7 @@ async def _check_one_channel(ch_id: str) -> None:
 
     # Channel could have been deleted while we were awaiting
     if (channels.get(ch_id) is not ch or ch.get("recording_id")
+            or _monitor_state(ch_id, ch)["observation_token"] is not observation
             or (ch.get("last_checked") or 0) > started_at):
         return
     check_status = info.get("live_check_status", "live" if is_live else "offline")
@@ -3509,7 +3517,8 @@ async def _check_one_channel(ch_id: str) -> None:
         try:
             resolution = info.get("_bigo_resolution")
             streamlink_resolution = info.get("_streamlink_resolution")
-            options = dict(automatic=True, expected_channel=ch, expected_generation=generation)
+            options = dict(automatic=True, expected_channel=ch, expected_generation=generation,
+                           expected_observation=_monitor_state(ch_id, ch)["observation_token"])
             if resolution is not None:
                 options["bigo_resolution"] = resolution
             elif streamlink_resolution is not None:
@@ -3546,13 +3555,17 @@ def _monitor_state(ch_id, ch):
     state = _monitor_runtime.get(ch_id)
     if state is None or state["channel"] is not ch:
         state = {"channel": ch, "due": time.monotonic(), "refusal_until": 0.0,
-                 "refusals": 0, "in_flight": False}
+                 "refusals": 0, "in_flight": False, "observation_token": object()}
         _monitor_runtime[ch_id] = state
     return state
 
 
 def _note_live_evidence(ch_id, ch, info, status):
     state = _monitor_state(ch_id, ch)
+    # An accepted observation invalidates older probes and delayed blind
+    # reconnects. Capture admission also rotates this token, including a
+    # short attempt that has already ended when an older probe returns.
+    state["observation_token"] = object()
     source = info.get("live_check_source") or info.get("viewer_source") or platform_key(ch.get("url", ""))
     state["check_source"] = source if source in ("yt-dlp", "streamlink-room", "streamlink-video", "bigo-room", "bigo", "tiktok-room-info", "tiktok-user-room") else "extractor"
     state["capture_ready"] = info.get("capture_ready")
@@ -3920,6 +3933,7 @@ async def add_channel(req: AddChannelRequest):
     async def _fetch_and_record():
         metadata_started_at = time.time()
         generation = _maintenance_state["generation"]
+        observation = _monitor_state(ch_id, ch)["observation_token"]
         meta = await fetch_metadata(req.url, proxy=req.proxy, cookies_file=req.cookies_file)
         if meta and channels.get(ch_id) is ch:
             updates = {
@@ -3935,9 +3949,10 @@ async def add_channel(req: AddChannelRequest):
                 "viewer_checked_at": time.time(),
                 "last_checked": time.time(),
             }
-            current_observation = not ch.get("recording_id") and (ch.get("last_checked") or 0) <= metadata_started_at
+            current_observation = (not ch.get("recording_id") and (ch.get("last_checked") or 0) <= metadata_started_at
+                                   and _monitor_state(ch_id, ch)["observation_token"] is observation)
             if not current_observation:
-                for key in ("is_live", "live_check_status", "live_check_message", "viewer_count", "viewer_checked_at", "last_checked"):
+                for key in ("is_live", "live_check_status", "live_check_message", "viewer_count", "viewer_checked_at", "last_checked", "stream_title"):
                     updates.pop(key, None)
             else:
                 _remember_capture_engine(ch, meta)
@@ -3949,7 +3964,8 @@ async def add_channel(req: AddChannelRequest):
             if (current_observation and meta.get("is_live") and meta.get("live_check_status", "live") == "live"
                     and meta.get("capture_ready") is not False and _automatic_capture_allowed(ch_id, ch)
                     and generation == _maintenance_state["generation"]):
-                options = dict(automatic=True, expected_channel=ch, expected_generation=generation)
+                options = dict(automatic=True, expected_channel=ch, expected_generation=generation,
+                               expected_observation=_monitor_state(ch_id, ch)["observation_token"])
                 if (resolution := meta.get("_bigo_resolution")) is not None:
                     options["bigo_resolution"] = resolution
                 rid = await _start_recording_for_channel(ch_id, **options)
@@ -4131,6 +4147,7 @@ async def refresh_channel(ch_id: str):
     if state["refusal_until"] > time.monotonic():
         # Do not bypass an explicit provider refusal by manually refreshing.
         return _public_channel(ch)
+    observation = state["observation_token"]
     # Re-detect platform in case it was saved as Unknown
     if ch.get("platform") == "Unknown" or not ch.get("platform"):
         channels[ch_id]["platform"] = detect_platform(ch["url"])
@@ -4156,9 +4173,10 @@ async def refresh_channel(ch_id: str):
             updates["viewer_checked_at"] = time.time()
         if channels.get(ch_id) is not ch:
             raise HTTPException(404, "Not found")
-        current_observation = not ch.get("recording_id") and (ch.get("last_checked") or 0) <= metadata_started_at
+        current_observation = (not ch.get("recording_id") and (ch.get("last_checked") or 0) <= metadata_started_at
+                               and _monitor_state(ch_id, ch)["observation_token"] is observation)
         if not current_observation:
-            for key in ("is_live", "live_check_status", "live_check_message", "viewer_count", "viewer_checked_at", "last_checked"):
+            for key in ("is_live", "live_check_status", "live_check_message", "viewer_count", "viewer_checked_at", "last_checked", "stream_title"):
                 updates.pop(key, None)
         channels[ch_id].update(updates)
         if current_observation:
@@ -4169,7 +4187,8 @@ async def refresh_channel(ch_id: str):
             if (meta.get("is_live") and updates["live_check_status"] == "live"
                     and meta.get("capture_ready") is not False and _automatic_capture_allowed(ch_id, ch)
                     and generation == _maintenance_state["generation"]):
-                options = dict(automatic=True, expected_channel=ch, expected_generation=generation)
+                options = dict(automatic=True, expected_channel=ch, expected_generation=generation,
+                               expected_observation=_monitor_state(ch_id, ch)["observation_token"])
                 if (resolution := meta.get("_bigo_resolution")) is not None:
                     options["bigo_resolution"] = resolution
                 rid = await _start_recording_for_channel(ch_id, **options)
