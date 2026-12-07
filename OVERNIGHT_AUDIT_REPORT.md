@@ -130,6 +130,14 @@ Worker operations first checked a receipt's expected filesystem identity, then i
 
 Validation: all 58 host worker tests passed (19.245 s), including eight new regression methods across mount drift, full/quick playback, catalog, replication, metadata and final stat; empty temporary HOME/rclone configuration, synthetic local aliases, two permitted CPUs, bounded timeout. No actual remote or production mount access. No worker protocol or schema change.
 
+## Second pass — bind publication to the reviewed inode and size
+
+Commit identifier: `Pin capture publication and preserve historical authorization`.
+
+Staged publication previously re-opened a pathname after ownership validation, and a completed historical entry retaining a capture journal could be published automatically at startup. `main.py`, `recovery.py` and `capture_evidence.py` now bind recovery to the journal workspace identity and reviewed byte count, keep the Linux media descriptor open through exclusive procfd/linkat publication and fsync, validate destination directory identity, and recheck the exact two links before retiring staging. Source removal precedes removal of verified evidence; unknown sidecars/artifacts remain. Ordinary capture/remux publication also links the opened inode on Linux. Finished journals are retired to explicit review rather than auto-published; interrupted active captures retain normal recovery. `tiktok_capture.py` handles short writes and errors on no progress rather than dropping bytes. No directory permission changes or historical production modifications. Non-Linux retains checked pathname fallback, and no local checks constitute an atomic defense against an unrelated process with write access to the same directories.
+
+Validation: 29 ownership, 12 evidence, 22 recovery validation, 5 private TikTok and 18 BIGO integration tests (86 total) passed in isolated runtime containers. Synthetic cases cover file swaps at link, changed reviewed bytes, missing public link, unlink failure, exact two-link proof, short writes, failed index commit and historical completed journal authorization. Initial new fixture had a stale channel recording pointer and rejected before reaching its intended race; corrected fixture and asserted publication call. No live provider or production recording used.
+
 ## Final integration review
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.

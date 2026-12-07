@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from capture_evidence import EVIDENCE_NAME, read_open_evidence
-from tiktok_capture import capture
+from tiktok_capture import capture, _write_media
 
 
 class PrivateTikTokEvidenceTests(unittest.TestCase):
@@ -49,3 +49,20 @@ class PrivateTikTokEvidenceTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):self.run_capture()
         self.assertEqual(self.output.read_bytes(),b'foreign')
         self.assertFalse((self.root/EVIDENCE_NAME).exists())
+
+    def test_short_media_writes_are_retried_without_losing_bytes(self):
+        data=bytearray()
+        target=MagicMock()
+        def partial(chunk):
+            data.extend(chunk[:2])
+            return min(2,len(chunk))
+        target.write.side_effect=partial
+        _write_media(target,b'fixture')
+        self.assertEqual(data,b'fixture')
+        self.assertEqual(target.write.call_count,4)
+
+    def test_no_progress_media_write_is_an_error(self):
+        target=MagicMock()
+        target.write.side_effect=[2,0]
+        with self.assertRaisesRegex(OSError,'Incomplete capture media write'):
+            _write_media(target,b'fixture')

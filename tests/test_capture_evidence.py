@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from capture_evidence import EVIDENCE_NAME, write_open_evidence, read_open_evidence, remove_open_evidence
+from capture_evidence import EVIDENCE_NAME, write_open_evidence, read_open_evidence, remove_open_evidence, retire_published_capture
 
 
 class CaptureEvidenceTests(unittest.TestCase):
@@ -76,3 +76,61 @@ class CaptureEvidenceTests(unittest.TestCase):
         with self.output.open('xb',buffering=0) as f, patch('capture_evidence.os.fsync',side_effect=OSError('fixture failure')):
             with self.assertRaises(OSError):write_open_evidence(self.output,f.fileno(),self.nonce)
         self.assertFalse(self.sidecar.exists())
+
+    def test_sidecar_changed_after_parse_is_not_accepted(self):
+        self.create()
+        loads=json.loads
+        def mutate(*args,**kwargs):
+            result=loads(*args,**kwargs)
+            self.sidecar.write_bytes(b'changed evidence')
+            return result
+        with patch('capture_evidence.json.loads',side_effect=mutate):
+            self.assertIsNone(read_open_evidence(self.output,self.nonce,self.workspace))
+
+    def test_more_than_two_media_links_rejected(self):
+        self.create()
+        os.link(self.output,self.root/'one.ts')
+        os.link(self.output,self.root/'two.ts')
+        self.assertIsNone(read_open_evidence(self.output,self.nonce,self.workspace,allow_links=True))
+
+    def publication_fixture(self):
+        workspace=self.root/'.capture-fixture'
+        workspace.mkdir(mode=0o700)
+        source=workspace/'fixture.ts'
+        with source.open('xb',buffering=0) as stream:
+            write_open_evidence(source,stream.fileno(),self.nonce)
+            stream.write(b'fixture media')
+        target=self.root/source.name
+        os.link(source,target)
+        info=source.stat()
+        directory=workspace.stat()
+        return source,target,[info.st_dev,info.st_ino],[directory.st_dev,directory.st_ino]
+
+    def test_retirement_preserves_evidence_when_public_link_missing(self):
+        source,target,identity,workspace=self.publication_fixture()
+        target.unlink()
+        self.assertFalse(retire_published_capture(source,target,identity,workspace,evidence_nonce=self.nonce))
+        self.assertEqual(read_open_evidence(source,self.nonce,workspace),identity)
+        self.assertEqual(source.read_bytes(),b'fixture media')
+
+    def test_retirement_preserves_evidence_when_source_unlink_fails(self):
+        source,target,identity,workspace=self.publication_fixture()
+        with patch('capture_evidence.os.unlink',side_effect=OSError('fixture unlink failure')):
+            self.assertFalse(retire_published_capture(source,target,identity,workspace,evidence_nonce=self.nonce))
+        self.assertEqual(read_open_evidence(source,self.nonce,workspace,allow_links=True),identity)
+        self.assertTrue(source.samefile(target))
+
+    def test_retirement_unlinks_verified_source_before_sidecar(self):
+        source,target,identity,workspace=self.publication_fixture()
+        self.assertTrue(retire_published_capture(source,target,identity,workspace,evidence_nonce=self.nonce))
+        self.assertFalse(source.exists())
+        self.assertFalse((source.parent/EVIDENCE_NAME).exists())
+        self.assertEqual(target.read_bytes(),b'fixture media')
+
+    @unittest.skipIf(os.name=='nt','Directory fsync is POSIX-only')
+    def test_retirement_sync_failure_retains_evidence(self):
+        source,target,identity,workspace=self.publication_fixture()
+        with patch('capture_evidence.os.fsync',side_effect=OSError('fixture sync failure')):
+            self.assertFalse(retire_published_capture(source,target,identity,workspace,evidence_nonce=self.nonce))
+        self.assertTrue((source.parent/EVIDENCE_NAME).exists())
+        self.assertEqual(target.read_bytes(),b'fixture media')

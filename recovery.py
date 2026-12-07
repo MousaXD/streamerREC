@@ -3,6 +3,7 @@ import re
 import os
 import posixpath
 import stat
+import sys
 import time
 from pathlib import Path
 from recording_library import MEDIA_SUFFIXES
@@ -15,7 +16,7 @@ from recording_library import media_duration
 from media_metadata import validate_media_metadata
 
 
-def publish_recovered_capture(source, identity, target):
+def publish_recovered_capture(source, identity, target, *, workspace_identity=None, expected_bytes=None):
     """Publish verified staged media, retaining the source until index commit.
 
     The public destination may use the original name or the deterministic
@@ -30,7 +31,11 @@ def publish_recovered_capture(source, identity, target):
             or target not in allowed_targets
             or source.suffix.lower() not in MEDIA_SUFFIXES
             or not isinstance(identity, list) or len(identity) != 2
-            or any(type(value) is not int for value in identity)):
+            or any(type(value) is not int for value in identity)
+            or (workspace_identity is not None and
+                (not isinstance(workspace_identity, list) or len(workspace_identity) != 2
+                 or any(type(value) is not int for value in workspace_identity)))
+            or (expected_bytes is not None and (type(expected_bytes) is not int or expected_bytes <= 0))):
         raise ValueError('Invalid recovery publication path or identity')
 
     def verify_workspace():
@@ -40,17 +45,32 @@ def publish_recovered_capture(source, identity, target):
             raise OSError('Invalid recovery workspace')
         return info.st_dev, info.st_ino
 
-    workspace_identity = verify_workspace()
+    observed_workspace = verify_workspace()
+    if workspace_identity is not None and tuple(workspace_identity) != observed_workspace:
+        raise OSError('Recovery workspace changed')
+    workspace_identity = observed_workspace
+    public_info = public_parent.lstat()
+    public_identity = public_info.st_dev, public_info.st_ino
+    if not stat.S_ISDIR(public_info.st_mode) or public_parent.resolve(strict=True) != public_parent:
+        raise OSError('Invalid publication directory')
 
     def verified(info, links):
         return (stat.S_ISREG(info.st_mode) and info.st_size > 0
-                and info.st_nlink == links and [info.st_dev, info.st_ino] == identity)
+                and info.st_nlink == links and [info.st_dev, info.st_ino] == identity
+                and (expected_bytes is None or info.st_size == expected_bytes))
 
-    def check_paths(links):
-        if verify_workspace() != workspace_identity or not verified(source.lstat(), links):
+    def check_paths(links, signature):
+        current = source.lstat()
+        public = public_parent.lstat()
+        if (verify_workspace() != workspace_identity or
+                (public.st_dev, public.st_ino) != public_identity or
+                not verified(current, links) or
+                (current.st_size, current.st_mtime_ns) != signature):
             raise OSError('Recovery source changed')
-        if links == 2 and not verified(target.lstat(), 2):
-            raise OSError('Recovery publication target changed')
+        if links == 2:
+            published = target.lstat()
+            if not verified(published, 2) or (published.st_size, published.st_mtime_ns) != signature:
+                raise OSError('Recovery publication target changed')
 
     flags = (os.O_RDWR if os.name == 'nt' else os.O_RDONLY)
     flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
@@ -60,28 +80,41 @@ def publish_recovered_capture(source, identity, target):
     if not any(verified(before, links) for links in (1, 2)):
         raise OSError('Recovery source is unverified')
     fd = os.open(source, flags)
+    directory_fd = None
     try:
         info = os.fstat(fd)
         if not any(verified(info, links) for links in (1, 2)):
             raise OSError('Recovery source changed')
         links = info.st_nlink
-        check_paths(links)
+        signature = info.st_size, info.st_mtime_ns
+        if os.name != 'nt':
+            directory_fd = os.open(public_parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+            directory = os.fstat(directory_fd)
+            if (directory.st_dev, directory.st_ino) != public_identity:
+                raise OSError('Recovery publication directory changed')
+        check_paths(links, signature)
         os.fsync(fd)
         if links == 1:
-            check_paths(1)
-            os.link(source, target, follow_symlinks=False)
-        check_paths(2)
-        if not verified(os.fstat(fd), 2):
+            check_paths(1, signature)
+            if sys.platform.startswith('linux'):
+                # Link the opened inode, not a pathname that could be replaced
+                # after validation. Supplying dst_dir_fd selects linkat and
+                # follows the procfd reference to the already verified file.
+                os.link(f'/proc/self/fd/{fd}', target.name,
+                        dst_dir_fd=directory_fd, follow_symlinks=True)
+            else:
+                os.link(source, target, follow_symlinks=False)
+        check_paths(2, signature)
+        after = os.fstat(fd)
+        if not verified(after, 2) or (after.st_size, after.st_mtime_ns) != signature:
             raise OSError('Recovery source changed during publication')
-        if os.name != 'nt':
-            directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0))
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        check_paths(2)
-        return os.fstat(fd).st_size
+        if directory_fd is not None:
+            os.fsync(directory_fd)
+        check_paths(2, signature)
+        return signature[0]
     finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
         os.close(fd)
 
 def recover_record(payload, root, *, allow_quick=False):

@@ -437,6 +437,38 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec['viewer_samples'],[{'seconds':0,'viewers':12}])
         self.assertEqual(main.state_store.load(main.STATE_FILE)['recordings']['historical']['filepath'],str(target))
 
+    async def test_finished_journal_never_publishes_on_startup(self):
+        rec,workspace,stem,journal=self.journal_fixture('finished-journal','streamlink')
+        media=workspace/(stem+'.flv');media.write_bytes(b'fixture FLV')
+        rec.update(status='completed',filepath=str(media),filename=media.name,bytes=11)
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.records.clear();main._load_state()
+        target=workspace.parent/media.name
+        self.assertFalse(target.exists())
+        self.assertEqual(media.read_bytes(),b'fixture FLV')
+        self.assertIn('capture_stage_review',self.records['finished-journal'])
+        self.assertNotIn('capture_journal',self.records['finished-journal'])
+        self.assertEqual((await main.capture_publication_candidates())['items'],[{'id':'finished-journal','filename':media.name,'bytes':11}])
+
+    async def test_historical_publication_rejects_growth_between_review_and_link(self):
+        rec,workspace,stem,journal=self.journal_fixture('historical-growth','streamlink')
+        media=workspace/(stem+'.flv');media.write_bytes(b'fixture FLV')
+        rec.update(status='completed',filepath=str(media),filename=media.name,bytes=11,capture_stage_review=journal)
+        rec.pop('capture_journal')
+        self.channels[rec['channel_id']]['recording_id']=None
+        original=main.publish_recovered_capture
+        def grow(source,identity,target,**proof):
+            with source.open('ab') as output:output.write(b'late bytes')
+            return original(source,identity,target,**proof)
+        with patch.object(main,'publish_recovered_capture',side_effect=grow) as publish:
+            with self.assertRaises(main.HTTPException) as error:
+                await main.publish_historical_capture('historical-growth',main.CapturePublicationRequest(confirm=True,expected_bytes=11))
+            publish.assert_called_once()
+        self.assertEqual(error.exception.status_code,409)
+        self.assertFalse((workspace.parent/media.name).exists())
+        self.assertEqual(rec['filepath'],str(media))
+        self.assertEqual(media.read_bytes(),b'fixture FLVlate bytes')
+
     async def test_observed_inode_mismatch_never_falls_back(self):
         rec,workspace,stem,journal=self.journal_fixture('observed')
         media=workspace/(stem+'.mp4');media.write_bytes(b'owned')

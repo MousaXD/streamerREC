@@ -48,6 +48,15 @@ def validate_stream(value):
         return None
 
 
+def _write_media(target, chunk):
+    remaining = memoryview(chunk)
+    while remaining:
+        count = target.write(remaining)
+        if type(count) is not int or not 0 < count <= len(remaining):
+            raise OSError("Incomplete capture media write")
+        remaining = remaining[count:]
+
+
 def capture(stream, output, proxy, *, ownership_nonce=None):
     stream = validate_stream(stream)
     if stream is None or not proxy:
@@ -73,11 +82,11 @@ def capture(stream, output, proxy, *, ownership_nonce=None):
             with Path(output).open("xb", buffering=0) as target:
                 if ownership_nonce is not None:
                     write_open_evidence(Path(output), target.fileno(), ownership_nonce)
-                target.write(first)
+                _write_media(target, first)
                 print("[StreamRec] Recording resolved TikTok FLV", flush=True)
                 for chunk in chunks:
                     if chunk:
-                        target.write(chunk)
+                        _write_media(target, chunk)
 
 
 def probe_streamlink(url, proxy="", cookie_path=""):

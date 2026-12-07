@@ -23,6 +23,11 @@ def _regular(info):
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
+def _signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _workspace(output):
     info = output.parent.lstat()
     if not stat.S_ISDIR(info.st_mode) or output.parent.resolve(strict=True) != output.parent.absolute():
@@ -91,15 +96,15 @@ def _read_verified(output, nonce, workspace_identity, *, allow_links=False):
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
     with os.fdopen(os.open(path, flags), 'rb') as stream:
         opened = os.fstat(stream.fileno())
-        if not _regular(opened) or _identity(opened) != _identity(before):
+        if not _regular(opened) or _signature(opened) != _signature(before):
             return None
         data = stream.read(MAX_EVIDENCE_BYTES+1)
         after = os.fstat(stream.fileno())
-    if len(data) > MAX_EVIDENCE_BYTES or (opened.st_size,opened.st_mtime_ns,opened.st_ctime_ns) != (after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+    if len(data) > MAX_EVIDENCE_BYTES or _signature(opened) != _signature(after):
         return None
     evidence = json.loads(data, object_pairs_hook=_no_duplicate_keys)
     media = output.lstat()
-    if not stat.S_ISREG(media.st_mode) or (not allow_links and media.st_nlink != 1):
+    if not stat.S_ISREG(media.st_mode) or media.st_nlink not in ((1, 2) if allow_links else (1,)):
         return None
     expected = {'version':1,'nonce':nonce,'filename':output.name,'identity':_identity(media),'workspace_identity':workspace_identity}
     if evidence != expected or type(evidence.get('version')) is not int:
@@ -111,10 +116,10 @@ def _read_verified(output, nonce, workspace_identity, *, allow_links=False):
     # still hold after reading the sidecar. Never return a stale inode proof.
     current_media = output.lstat()
     if (not stat.S_ISREG(current_media.st_mode) or _identity(current_media) != _identity(media)
-            or (not allow_links and current_media.st_nlink != 1)
-            or _identity(path.lstat()) != _identity(opened) or _identity(_workspace(output)) != workspace_identity):
+            or current_media.st_nlink not in ((1, 2) if allow_links else (1,))
+            or _signature(path.lstat()) != _signature(opened) or _identity(_workspace(output)) != workspace_identity):
         return None
-    return _identity(media), _identity(opened)
+    return _identity(media), _signature(opened)
 
 
 def read_open_evidence(output: Path, nonce: str, workspace_identity: list, *, allow_links=False):
@@ -131,10 +136,79 @@ def remove_open_evidence(output: Path, nonce: str, workspace_identity: list, *, 
     try:
         result = _read_verified(output, nonce, workspace_identity, allow_links=True)
         path = Path(output).parent / EVIDENCE_NAME
-        if result is None or (media_identity is not None and result[0] != media_identity) or _identity(path.lstat()) != result[1]:
+        if result is None or (media_identity is not None and result[0] != media_identity) or _signature(path.lstat()) != result[1]:
             return False
         path.unlink()
         _sync_directory(path.parent)
         return True
     except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
         return False
+
+
+def retire_published_capture(source, target, identity, workspace_identity, *, evidence_nonce=None):
+    """Retire a verified staging link only after the caller commits its index.
+
+    Retain the ownership evidence until the source link is removed durably.
+    If retirement is interrupted, never sacrifice the staged source or an
+    unverified sidecar merely to remove a leftover workspace.
+    """
+    source, target = Path(source), Path(target)
+    if (not source.is_absolute() or not source.parent.name.startswith('.capture-')
+            or target not in (source.parent.parent / source.name,
+                              source.parent.parent / (source.stem + '-recovered' + source.suffix))):
+        return False
+    directory_fd = public_fd = None
+    try:
+        if _identity(_workspace(source)) != workspace_identity:
+            return False
+        evidence = None
+        if evidence_nonce is not None:
+            evidence = _read_verified(source, evidence_nonce, workspace_identity, allow_links=True)
+            if evidence is None or evidence[0] != identity:
+                return False
+
+        if os.name != 'nt':
+            flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+            directory_fd = os.open(source.parent, flags)
+            public_fd = os.open(target.parent, flags)
+            if (_identity(os.fstat(directory_fd)) != workspace_identity
+                    or _identity(os.fstat(public_fd)) != _identity(target.parent.lstat())):
+                return False
+
+        def inspect(path, fd):
+            return path.lstat() if fd is None else os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+
+        def verified(info):
+            return stat.S_ISREG(info.st_mode) and info.st_nlink == 2 and _identity(info) == identity
+
+        sidecar = source.parent / EVIDENCE_NAME
+        if evidence is not None and _signature(inspect(sidecar, directory_fd)) != evidence[1]:
+            return False
+        # Recheck the public link immediately before unlinking the private
+        # link, using the captured directory descriptors on POSIX.
+        if (_identity(_workspace(source)) != workspace_identity
+                or not verified(inspect(source, directory_fd))
+                or not verified(inspect(target, public_fd))):
+            return False
+        if directory_fd is None:
+            source.unlink()
+        else:
+            os.unlink(source.name, dir_fd=directory_fd)
+            os.fsync(directory_fd)
+
+        if evidence is not None:
+            if _signature(inspect(sidecar, directory_fd)) != evidence[1]:
+                return False
+            if directory_fd is None:
+                sidecar.unlink()
+            else:
+                os.unlink(sidecar.name, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+        return True
+    except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
+        return False
+    finally:
+        if public_fd is not None:
+            os.close(public_fd)
+        if directory_fd is not None:
+            os.close(directory_fd)

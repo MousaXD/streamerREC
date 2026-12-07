@@ -1,6 +1,7 @@
 import functools
 import json
 import os
+import sys
 import subprocess
 import tempfile
 import threading
@@ -15,6 +16,21 @@ from bigo import BigoError, BigoLoginRequired, BigoVerificationError, decrypt_we
 
 
 class BigoMainIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(sys.platform.startswith('linux'),'Linux descriptor-based publication')
+    def test_publication_path_swap_never_links_replacement_inode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); source=root/'staged.mp4'; target=root/'published.mp4'
+            source.write_bytes(b'owned media'); identity=main._capture_file_info(source)[0]
+            real_link=os.link
+            def swap(*args,**kwargs):
+                source.rename(root/'original.mp4');source.write_bytes(b'foreign media')
+                return real_link(*args,**kwargs)
+            with patch.object(os,'link',side_effect=swap):
+                with self.assertRaises(OSError):main._publish_capture(source,identity,target)
+            self.assertEqual(source.read_bytes(),b'foreign media')
+            self.assertEqual(target.read_bytes(),b'owned media')
+            self.assertTrue(target.samefile(root/'original.mp4'))
+
     def test_publication_flushes_with_windows_write_access(self):
         # Windows FlushFileBuffers requires a write-capable file handle. Model
         # that requirement on Linux as well, without weakening ownership or

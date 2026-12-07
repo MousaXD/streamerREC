@@ -907,17 +907,30 @@ def _load_state():
                     path, size, identity = recovered
                     journal = rec["capture_journal"]
                     rec["capture_stage_review"] = {**journal, "staged_identity": identity}
-                    try:
-                        target, size = _publish_staged_capture(rid, journal, path, identity)
-                        rec.update(filepath=str(target), filename=target.name, bytes=size)
-                        recovered_publications.append((rec, path, identity, journal))
-                    except (OSError, ValueError):
-                        rec.update(filepath=str(path), filename=path.name, bytes=size)
-                        rec.setdefault("log", []).append("[StreamRec] Recovered media remains private; publication requires review")
+                    if interrupted:
+                        try:
+                            target, size = _publish_staged_capture(rid, journal, path, identity, expected_bytes=size)
+                            rec.update(filepath=str(target), filename=target.name, bytes=size)
+                            recovered_publications.append((rec, path, identity, journal))
+                        except (OSError, ValueError):
+                            rec.update(filepath=str(path), filename=path.name, bytes=size)
+                            rec.setdefault("log", []).append("[StreamRec] Recovered media remains private; publication requires review")
+                    else:
+                        # A completed historical entry may retain a journal
+                        # from a failed final checkpoint. Do not publish or
+                        # remove its staging link without explicit review.
+                        if not rec.get("filepath") or rec.get("filepath") == str(path):
+                            rec.update(filepath=str(path), filename=path.name, bytes=size)
+                        rec.setdefault("log", []).append("[StreamRec] Finished capture journal retained for publication review")
                 else:
-                    rec.pop("filepath", None)
-                    rec.pop("filename", None)
-                    rec["bytes"] = 0
+                    if interrupted:
+                        rec.pop("filepath", None)
+                        rec.pop("filename", None)
+                        rec["bytes"] = 0
+                    elif _private_capture_indexed(rec):
+                        # Keep historical metadata, but never expose an
+                        # unverified replacement as the recording's media.
+                        rec.pop("filepath", None)
                     rec["capture_recovery_review"] = rec["capture_journal"]
                     rec.setdefault("log", []).append("[StreamRec] Capture ownership could not be verified; staged artifacts retained for manual review")
                 rec.pop("capture_journal", None)
@@ -1872,16 +1885,17 @@ def _capture_recovery_links_ok(path, identity):
         return False
 
 
-def _publish_staged_capture(rid, journal, source, identity):
+def _publish_staged_capture(rid, journal, source, identity, *, expected_bytes=None):
     if _capture_workspace(journal, rid) != source.parent:
         raise OSError("Capture workspace changed")
     targets = _capture_publication_targets(source)
+    proof = {"workspace_identity": journal["workspace_identity"], "expected_bytes": expected_bytes}
     for target in targets:
         if _capture_file_matches(target, identity, allow_links=True):
-            return target, publish_recovered_capture(source, identity, target)
+            return target, publish_recovered_capture(source, identity, target, **proof)
     for target in targets:
         try:
-            return target, publish_recovered_capture(source, identity, target)
+            return target, publish_recovered_capture(source, identity, target, **proof)
         except FileExistsError:
             continue
     raise FileExistsError("Capture publication names are occupied")
@@ -1897,11 +1911,9 @@ def _cleanup_published_stage(rec, source, identity, journal):
                 or not _capture_file_matches(source, identity, allow_links=True)
                 or source.lstat().st_nlink != 2):
             return
-        if "evidence_nonce" in journal:
-            from capture_evidence import remove_open_evidence
-            if not remove_open_evidence(source, journal["evidence_nonce"], journal["workspace_identity"], media_identity=identity):
-                return
-        _unlink_owned_capture(source, identity)
+        from capture_evidence import retire_published_capture
+        if not retire_published_capture(source, target, identity, journal["workspace_identity"], evidence_nonce=journal.get("evidence_nonce")):
+            return
         source.parent.rmdir()
         rec.pop("capture_stage_review", None)
     except (OSError, ValueError, TypeError, KeyError):
@@ -2042,24 +2054,39 @@ def _publish_capture(source, identity, target):
     # Open existing media without creating, truncating or writing to it.
     access = os.O_RDWR if IS_WINDOWS else os.O_RDONLY
     fd = os.open(source, access | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    directory_fd = None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size or [info.st_dev, info.st_ino] != identity:
             raise OSError("Capture source changed")
+        original = (info.st_size, info.st_mtime_ns)
+        if not IS_WINDOWS:
+            directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            directory = os.fstat(directory_fd)
+            if not stat.S_ISDIR(directory.st_mode):
+                raise OSError("Capture destination changed")
         os.fsync(fd)
+        if not _capture_file_matches(source, identity):
+            raise OSError("Capture source changed")
+        if not IS_WINDOWS and sys.platform.startswith("linux"):
+            # Link the verified open inode, not a replaceable source pathname.
+            os.link(f"/proc/self/fd/{fd}", target.name, dst_dir_fd=directory_fd, follow_symlinks=True)
+        else:
+            os.link(source, target, follow_symlinks=False)
+        after = os.fstat(fd)
+        if (after.st_nlink != 2 or (after.st_size, after.st_mtime_ns) != original
+                or not _capture_file_matches(source, identity, allow_links=True)
+                or not _capture_file_matches(target, identity, allow_links=True)):
+            raise OSError("Capture source changed during publication")
+        if directory_fd is not None:
+            os.fsync(directory_fd)
+            current = target.parent.lstat()
+            if (current.st_dev, current.st_ino) != (directory.st_dev, directory.st_ino):
+                raise OSError("Capture destination changed")
     finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
         os.close(fd)
-    if not _capture_file_matches(source, identity):
-        raise OSError("Capture source changed")
-    os.link(source, target, follow_symlinks=False)
-    if not _capture_file_matches(target, identity, allow_links=True):
-        raise OSError("Capture source changed during publication")
-    if not IS_WINDOWS:
-        fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
 
 def _unlink_owned_capture(path, identity):
@@ -2807,7 +2834,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     rec.pop("capture_path", None)
                     rec.pop("capture_identity", None)
                     try:
-                        target, size = _publish_staged_capture(rec_id, journal, original_path, original_identity)
+                        target, size = _publish_staged_capture(rec_id, journal, original_path, original_identity, expected_bytes=rec["bytes"])
                         rec.update(filepath=str(target), filename=target.name, bytes=size)
                         rec.pop("capture_journal", None)
                         if _save_state_sync(durable=True) and _state_export_current:
@@ -7214,7 +7241,7 @@ async def publish_historical_capture(rid: str, req: CapturePublicationRequest):
     journal = rec["capture_stage_review"]
     previous = dict(rec)
     try:
-        target, size = _publish_staged_capture(rid, journal, source, identity)
+        target, size = _publish_staged_capture(rid, journal, source, identity, expected_bytes=req.expected_bytes)
     except (OSError, ValueError):
         raise HTTPException(409, "Could not publish without overwriting media; staged media retained") from None
     rec.update(filepath=str(target), filename=target.name, bytes=size)

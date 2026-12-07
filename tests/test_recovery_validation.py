@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import os
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -192,6 +193,37 @@ class RecoveryPublicationTests(unittest.TestCase):
         self.source.write_bytes(b'replaced')
         with self.assertRaises(OSError):self.publish()
         self.assertFalse(self.target.exists())
+
+    def test_publication_binds_reviewed_size_and_workspace(self):
+        with self.assertRaises(OSError):
+            publish_recovered_capture(self.source,self.identity,self.target,expected_bytes=1)
+        with self.assertRaises(OSError):
+            publish_recovered_capture(self.source,self.identity,self.target,workspace_identity=[0,0])
+        self.assertFalse(self.target.exists())
+
+    def test_source_growth_during_sync_fails_before_link(self):
+        def grow(fd):
+            with self.source.open('ab') as stream:
+                stream.write(b'new bytes')
+        with patch('recovery.os.fsync',side_effect=grow):
+            with self.assertRaises(OSError):self.publish()
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.source.read_bytes().endswith(b'new bytes'))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'),'Linux descriptor linking')
+    def test_source_replacement_at_link_does_not_publish_foreign_inode(self):
+        link=os.link
+        original=self.workspace/'original.mp4'
+        def replace_and_link(*args,**kwargs):
+            self.source.rename(original)
+            self.source.write_bytes(b'foreign')
+            return link(*args,**kwargs)
+        with patch('recovery.os.link',side_effect=replace_and_link):
+            with self.assertRaises(OSError):self.publish()
+        self.assertEqual(self.source.read_bytes(),b'foreign')
+        self.assertEqual(original.read_bytes(),b'verified fixture')
+        if self.target.exists():
+            self.assertTrue(self.target.samefile(original))
 
     @unittest.skipIf(os.name=='nt','Directory fsync is POSIX-only')
     def test_interrupted_directory_sync_leaves_retryable_copy(self):
