@@ -65,3 +65,48 @@ and `deletion_authorized: false`. Output contains no paths or object identities.
 Never use this tool as a deletion or deployment gate bypass. Real encrypted
 completion verification remains blocked until a trusted mapping/collector
 exists and is independently reviewed in an authorized nonproduction setting.
+
+## Optional authenticated statements
+
+For a future authorized integration, the verifier may instead authenticate two
+independent Ed25519 producer statements using a trusted OpenSSL 3 executable.
+This requires **two distinct** pinned public keys (44-byte RFC 8410 DER SPKI),
+each key's SHA-256 fingerprint obtained from a separately trusted channel, and
+64-byte raw detached signatures. No private key is read by this verifier.
+Do not use self-supplied fingerprints as trust anchors. The owner must verify
+the role assignment and maintain private signing-key custody outside StreamRec.
+
+The verifier must issue a fresh unpredictable 32-byte challenge, privately bind
+it to the intended receipt/review session, and consume it once. The offline
+tool checks challenge binding but does not generate or store challenges, track
+replay across invocations, or attest that the external verifier is trustworthy.
+Both producers sign exactly these bytes (no trailing newline):
+
+* ASCII `StreamRec encrypted upload evidence v1` followed by one NUL byte;
+* ASCII `manifest` or `observation` respectively, followed by one NUL byte;
+* 32 raw challenge bytes;
+* 32 raw SHA-256 bytes of that producer's exact JSON file.
+
+The manifest binds the receipt bytes, the observation binds the exact manifest
+bytes, and the two signatures bind both statements to the same challenge.
+The same freshness, object closure and content checks remain mandatory. Supply
+all signed-mode options together, without the digest-only options:
+
+```sh
+python3 scripts/check_encrypted_upload_evidence.py \
+  --receipt receipt.json --manifest manifest.json --observation observation.json \
+  --challenge "$VERIFIER_CHALLENGE_HEX" \
+  --manifest-key uploader.der --manifest-fingerprint "$PINNED_UPLOADER_SHA256" \
+  --manifest-signature uploader.sig \
+  --observation-key collector.der --observation-fingerprint "$PINNED_COLLECTOR_SHA256" \
+  --observation-signature collector.sig
+```
+
+Use only a trusted local PATH/OpenSSL configuration and private evidence
+directories. Success is `matched_authenticated_statements`: authenticity and
+agreement under the pinned keys, not proof of producer honesty, actual Drive
+state, complete encrypted mapping, atomic observation or durability. Invalid
+signatures, wrong key/challenge/role, stale evidence, missing OpenSSL or partial
+signed-mode options fail closed. Even a valid signature pair never authorizes
+deletion; no API, worker or backup eligibility behavior is changed. The existing
+digest-only mode remains available for backwards-compatible offline comparison.

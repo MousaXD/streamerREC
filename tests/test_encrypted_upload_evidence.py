@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import shutil
+import subprocess
 import unittest
 
 from scripts import check_encrypted_upload_evidence as evidence
@@ -87,3 +89,59 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             seen = {**self.seen, 'files': [{k: v for k, v in row.items() if k != 'role'} for row in plan['objects']]}
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 self.check(plan=plan, seen=seen)
+
+    @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL CLI needed for independent signature fixture')
+    def test_two_pinned_ed25519_producers_and_fresh_challenge(self):
+        challenge = '7' * 64
+        self.check()
+        root = self.receipt.parent
+        args = {'challenge': challenge, 'now': 1020}
+        for role, path in (('manifest', self.manifest), ('observation', self.observation)):
+            private = root / (role + '.pem')
+            public = root / (role + '.der')
+            signature = root / (role + '.sig')
+            message = root / (role + '.message')
+            def openssl(*values):
+                subprocess.run(['openssl', *map(str, values)], check=True, timeout=5,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            openssl('genpkey', '-algorithm', 'ED25519', '-out', private)
+            openssl('pkey', '-in', private, '-pubout', '-outform', 'DER', '-out', public)
+            # Independent fixture encoding: do not call signature_message().
+            message.write_bytes(b'StreamRec encrypted upload evidence v1\0' + role.encode() + b'\0'
+                                + bytes.fromhex(challenge) + hashlib.sha256(path.read_bytes()).digest())
+            openssl('pkeyutl', '-sign', '-inkey', private, '-rawin', '-in', message, '-out', signature)
+            args.update({role + '_key': public, role + '_fingerprint': hashlib.sha256(public.read_bytes()).hexdigest(),
+                         role + '_signature': signature})
+        def verify(**overrides):
+            return evidence.compare_authenticated(self.receipt, self.manifest, self.observation, **{**args, **overrides})
+        self.assertEqual(verify(), {'comparison': 'matched_authenticated_statements', 'objects': 5,
+                                   'cloud_durability': 'unknown', 'deletion_authorized': False})
+        for overrides in ({'challenge': '8' * 64}, {'manifest_fingerprint': '0' * 64},
+                          {'manifest_signature': args['observation_signature']},
+                          {'observation_key': args['manifest_key'], 'observation_fingerprint': args['manifest_fingerprint']},
+                          {'now': 2000}):
+            with self.subTest(overrides=tuple(overrides)), self.assertRaises(ValueError):
+                verify(**overrides)
+        original = self.observation.read_bytes()
+        self.observation.write_bytes(original + b' ')
+        with self.assertRaises(ValueError):
+            verify()
+        self.observation.write_bytes(original)
+        self.receipt.write_bytes(self.receipt.read_bytes() + b' ')
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_bounded_regular_file_reader(self):
+        root = self.receipt.parent
+        target = root / 'oversized'
+        target.write_bytes(b'x' * 65)
+        with self.assertRaises(ValueError):
+            evidence.read_bytes(target, 64)
+        if hasattr(target, 'symlink_to'):
+            link = root / 'link'
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError):
+                return
+            with self.assertRaises(ValueError):
+                evidence.read_bytes(link, 128)

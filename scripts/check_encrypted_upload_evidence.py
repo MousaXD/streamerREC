@@ -13,6 +13,10 @@ import hmac
 import json
 from pathlib import Path
 import re
+import os
+import stat
+import subprocess
+import tempfile
 import time
 
 MAX_BYTES = 2 * 1024 * 1024
@@ -29,11 +33,22 @@ def require(condition):
         raise ValueError('Incomplete or mismatching evidence')
 
 
-def read(path):
+def read_bytes(path, limit):
     require(not path.is_symlink() and path.is_file())
-    with path.open('rb') as stream:
-        raw = stream.read(MAX_BYTES + 1)
-    require(0 < len(raw) <= MAX_BYTES)
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                 getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= limit)
+        raw = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        require(len(raw) == before.st_size and identity(before) == identity(after))
+    return raw
+
+
+def read(path):
+    raw = read_bytes(path, MAX_BYTES)
 
     def unique(pairs):
         result = {}
@@ -82,6 +97,11 @@ def compare(receipt_path, manifest_path, observation_path, *, manifest_digest, o
     observation, actual_observation_digest = read(observation_path)
     require(hmac.compare_digest(actual_manifest_digest, manifest_digest)
             and hmac.compare_digest(actual_observation_digest, observation_digest))
+    return compare_values(receipt, receipt_digest, manifest, manifest_digest, observation,
+                          now=now, max_age=max_age)
+
+
+def compare_values(receipt, receipt_digest, manifest, manifest_digest, observation, *, now, max_age):
     require(isinstance(receipt, dict))
     for name, digest, size in (('media', 'md5', 'bytes'), ('metadata', 'metadata_md5', 'metadata_bytes')):
         require(isinstance(receipt.get(name), str) and 0 < len(receipt[name]) <= 1024
@@ -127,20 +147,97 @@ def compare(receipt_path, manifest_path, observation_path, *, manifest_digest, o
             'cloud_durability': 'unknown', 'deletion_authorized': False}
 
 
+# RFC 8410 Ed25519 SubjectPublicKeyInfo: exact DER header and 32-byte key.
+ED25519_SPKI_PREFIX = bytes.fromhex('302a300506032b6570032100')
+
+
+def signature_message(role, challenge, digest):
+    require(role in ('manifest', 'observation') and isinstance(challenge, str)
+            and SHA.fullmatch(challenge) is not None and isinstance(digest, str)
+            and SHA.fullmatch(digest) is not None)
+    return (b'StreamRec encrypted upload evidence v1\0' + role.encode('ascii') + b'\0'
+            + bytes.fromhex(challenge) + bytes.fromhex(digest))
+
+
+def verified_key(path, fingerprint):
+    require(isinstance(fingerprint, str) and SHA.fullmatch(fingerprint) is not None)
+    key = read_bytes(path, 44)
+    require(len(key) == 44 and key.startswith(ED25519_SPKI_PREFIX)
+            and hmac.compare_digest(hashlib.sha256(key).hexdigest(), fingerprint))
+    return key
+
+
+def verify_signature(key, signature, message):
+    require(len(signature) == 64)
+    # Use an existing trusted OpenSSL 3 CLI, not custom cryptography. Private
+    # scratch contains only public keys, detached signatures and short messages.
+    with tempfile.TemporaryDirectory(prefix='streamrec-evidence-') as folder:
+        root = Path(folder)
+        (root / 'key.der').write_bytes(key)
+        (root / 'signature').write_bytes(signature)
+        (root / 'message').write_bytes(message)
+        result = subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-keyform', 'DER',
+                                 '-inkey', str(root / 'key.der'), '-rawin', '-in', str(root / 'message'),
+                                 '-sigfile', str(root / 'signature')],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=5, check=False)
+        require(result.returncode == 0)
+
+
+def compare_authenticated(receipt_path, manifest_path, observation_path, *, challenge,
+                          manifest_key, manifest_fingerprint, manifest_signature,
+                          observation_key, observation_fingerprint, observation_signature,
+                          now=None, max_age=300):
+    """Verify two independently pinned producer keys and verifier challenge.
+
+    A successful comparison authenticates the supplied statements under those
+    keys, not their truth or the provider's current durable state. The caller
+    owns challenge freshness/one-time consumption and producer key custody.
+    """
+    require(type(max_age) is int and 1 <= max_age <= 3600)
+    receipt, receipt_digest = read(receipt_path)
+    manifest, manifest_digest = read(manifest_path)
+    observation, observation_digest = read(observation_path)
+    first = verified_key(manifest_key, manifest_fingerprint)
+    second = verified_key(observation_key, observation_fingerprint)
+    require(first != second)
+    verify_signature(first, read_bytes(manifest_signature, 64),
+                     signature_message('manifest', challenge, manifest_digest))
+    verify_signature(second, read_bytes(observation_signature, 64),
+                     signature_message('observation', challenge, observation_digest))
+    result = compare_values(receipt, receipt_digest, manifest, manifest_digest, observation,
+                            now=now, max_age=max_age)
+    result['comparison'] = 'matched_authenticated_statements'
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--observation', type=Path, required=True)
-    parser.add_argument('--manifest-digest', required=True)
-    parser.add_argument('--observation-digest', required=True)
+    parser.add_argument('--manifest-digest')
+    parser.add_argument('--observation-digest')
+    parser.add_argument('--challenge')
+    for role in ('manifest', 'observation'):
+        parser.add_argument('--' + role + '-key', type=Path)
+        parser.add_argument('--' + role + '-fingerprint')
+        parser.add_argument('--' + role + '-signature', type=Path)
     parser.add_argument('--max-age', type=int, default=300)
     args = parser.parse_args()
     try:
-        result = compare(args.receipt, args.manifest, args.observation,
-                         manifest_digest=args.manifest_digest, observation_digest=args.observation_digest,
-                         max_age=args.max_age)
-    except (ValueError, OSError, TypeError, RecursionError):
+        signed = ('challenge', 'manifest_key', 'manifest_fingerprint', 'manifest_signature',
+                  'observation_key', 'observation_fingerprint', 'observation_signature')
+        if any(getattr(args, name) is not None for name in signed):
+            require(all(getattr(args, name) is not None for name in signed)
+                    and args.manifest_digest is None and args.observation_digest is None)
+            result = compare_authenticated(args.receipt, args.manifest, args.observation,
+                                           **{name: getattr(args, name) for name in signed}, max_age=args.max_age)
+        else:
+            result = compare(args.receipt, args.manifest, args.observation,
+                             manifest_digest=args.manifest_digest, observation_digest=args.observation_digest,
+                             max_age=args.max_age)
+    except (ValueError, OSError, TypeError, RecursionError, subprocess.SubprocessError):
         print(json.dumps({'comparison': 'unknown', 'cloud_durability': 'unknown', 'deletion_authorized': False}))
         return 2
     print(json.dumps(result))
