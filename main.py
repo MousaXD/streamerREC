@@ -435,10 +435,15 @@ class MediaAdmissionMiddleware:
     Reserve application capacity for non-media requests even for self-hosted
     ASGI servers without the canonical Uvicorn concurrency setting.
     """
-    def __init__(self, app, *, slots=12):
+    def __init__(self, app, *, slots=12, send_timeout=30):
         self.app = app
         self.slots = slots
         self.active = 0
+        # Bulk downloads must leave room for interactive playback. The
+        # overall bound remains unchanged, including tiny test/server pools.
+        self.download_slots = max(1, slots - 4)
+        self.download_active = 0
+        self.send_timeout = send_timeout
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
@@ -449,13 +454,23 @@ class MediaAdmissionMiddleware:
                 or not re.fullmatch(r"/api/(?:preview|download)/[^/]+/?", path)):
             return await self.app(scope, receive, send)
         # No suspension between admission and increment: one ASGI event loop.
-        if self.active >= self.slots:
+        download = path.startswith("/api/download/")
+        if self.active >= self.slots or (download and self.download_active >= self.download_slots):
             return await JSONResponse({"detail": "Too many concurrent media streams; retry shortly"},
                                       status_code=503, headers={"Retry-After": "2", "Cache-Control": "no-store"})(scope, receive, send)
         self.active += 1
+        if download:
+            self.download_active += 1
+        async def bounded_send(message):
+            # Bound only socket backpressure, not media read/verification
+            # time or total download length. Never abandon a disk thread.
+            with anyio.fail_after(self.send_timeout):
+                await send(message)
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, bounded_send)
         finally:
+            if download:
+                self.download_active -= 1
             self.active -= 1
 
 

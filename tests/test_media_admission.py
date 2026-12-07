@@ -115,3 +115,53 @@ class MediaAdmissionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             await middleware(scope('/api/preview/r'), receive, discard)
         self.assertEqual(middleware.active, 0)
+
+    async def test_bulk_downloads_leave_playback_capacity_and_stalled_send_expires(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'fixture.mp4';path.write_bytes(b'x'*4096)
+            held=asyncio.Event();opened=[];active=0
+            original=main._open_local_media
+            def remember(*args):
+                fd,info=original(*args);opened.append(fd);return fd,info
+            async def inner(s,r,send):
+                response=main._local_media_response(path,path.stat(),SimpleNamespace(headers={}),download=True)
+                await response(s,r,send)
+            middleware=main.MediaAdmissionMiddleware(inner,send_timeout=.5)
+            async def slow(message):
+                nonlocal active
+                if message['type']=='http.response.body' and message.get('body'):
+                    active+=1
+                    if active==8:held.set()
+                    await asyncio.Event().wait()
+            async def request(path):
+                messages=[]
+                async def send(message):messages.append(message)
+                await middleware(scope(path),receive,send)
+                return messages
+            with patch.object(main,'_open_local_media',side_effect=remember):
+                tasks=[asyncio.create_task(middleware(scope('/api/download/r'),receive,slow)) for _ in range(8)]
+                try:
+                    await asyncio.wait_for(held.wait(),2)
+                    self.assertEqual(middleware.download_active,8)
+                    self.assertEqual((await request('/api/download/r'))[0]['status'],503)
+                    self.assertEqual((await request('/api/preview/r'))[0]['status'],200)
+                    results=await asyncio.wait_for(asyncio.gather(*tasks,return_exceptions=True),3)
+                    # Starlette may translate a send OSError (TimeoutError
+                    # is an OSError subclass) to ClientDisconnect, or wrap
+                    # the timeout in its older task-group response path.
+                    from starlette.requests import ClientDisconnect
+                    def timed_out(result):
+                        if isinstance(result,BaseExceptionGroup):
+                            return bool(result.exceptions) and all(timed_out(e) for e in result.exceptions)
+                        return isinstance(result,TimeoutError) or (isinstance(result,ClientDisconnect)
+                            and isinstance(result.__context__,TimeoutError))
+                    self.assertTrue(all(timed_out(result) for result in results),repr(results))
+                    self.assertEqual(middleware.active,0)
+                    self.assertEqual(middleware.download_active,0)
+                    for fd in set(opened):
+                        with self.assertRaises(OSError):os.fstat(fd)
+                    self.assertEqual((await request('/api/download/r'))[0]['status'],200)
+                finally:
+                    for task in tasks:task.cancel()
+                    await asyncio.gather(*tasks,return_exceptions=True)
