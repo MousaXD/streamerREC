@@ -1,6 +1,8 @@
 //! Shared behavioral contract exercised against every headless backend.
 
-use std::path::Path;
+#[path = "../../ttl-sign-replay/tests/support/mod.rs"]
+mod support;
+use support::Corpus;
 
 use ttl_sign_core::{
     ClientIdentity, CookieJar, MockBackend, SignError, SignOutcome, SignedFetch, SignerBackend,
@@ -64,8 +66,8 @@ async fn mock_backend_contract() {
 
 #[tokio::test]
 async fn replay_backend_contract() {
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/signing");
-    let backend = ReplayBackend::load(corpus).unwrap();
+    let corpus = Corpus::new();
+    let backend = ReplayBackend::load(corpus.path()).unwrap();
     backend_contract(&backend).await;
 }
 

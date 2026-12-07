@@ -482,25 +482,31 @@ mod tests {
         );
     }
 
-    /// The real capture decodes with field names, including the methods that had
-    /// no descriptor under the retired snapshot.
+    /// Synthetic named fields exercise the pinned schema, including nested users.
     #[test]
-    fn decodes_captured_events_with_names() {
-        let payload = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/events/chat.pb"),
-        )
-        .expect("chat fixture");
+    fn decodes_synthetic_events_with_names() {
+        let user = Writer::new()
+            .u64_field(1, 9_007_199_254_740_993)
+            .str_field(3, "Fixture")
+            .str_field(38, "fixture")
+            .clone()
+            .finish();
+        let payload = Writer::new()
+            .bytes_field(2, &user)
+            .str_field(3, "Synthetic chat")
+            .clone()
+            .finish();
 
         let event = decode_webcast_message("WebcastChatMessage", &payload).unwrap();
 
         assert!(event.is_known());
         assert!(!event.truncated);
-        assert_eq!(event.text("content"), Some("ese edificio de que es?"));
+        assert_eq!(event.text("content"), Some("Synthetic chat"));
 
         let user = event.message("user").expect("chat carries a user");
-        assert_eq!(user.text("nickname"), Some("Rolando"));
-        assert_eq!(user.text("display_id"), Some("rolandodmf"));
-        assert_eq!(user.number("id"), Some(6_811_680_656_739_271_686));
+        assert_eq!(user.text("nickname"), Some("Fixture"));
+        assert_eq!(user.text("display_id"), Some("fixture"));
+        assert_eq!(user.number("id"), Some(9_007_199_254_740_993));
     }
 
     #[test]

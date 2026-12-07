@@ -1,22 +1,7 @@
-//! The `action` -> kind table is the contract every language binding must
-//! agree on. It lives in one JSON fixture that the Rust, TypeScript and Java
-//! tests all read, so a new rule added to one implementation without the others
-//! fails here instead of shipping.
-//!
-//! The fixture deliberately contains only values with a *confirmed* meaning
-//! (`1`, `3`) plus values that must stay unclassified (`0` and the unobserved
-//! codes). Nothing in the table is inferred from counters.
-
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use serde_json::Value;
+//! Synthetic action classification contract; no provider corpus is required.
+mod support;
 use ttl_live_events::social::classify_action;
 use ttl_live_events::{LiveEvent, SocialKind};
-
-fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/events/social-classification.json")
-}
 
 fn kind_name(kind: SocialKind) -> &'static str {
     match kind {
@@ -36,19 +21,13 @@ fn confidence_name(confidence: ttl_live_events::SocialConfidence) -> &'static st
 }
 
 #[test]
-fn classification_table_matches_the_shared_golden() {
-    let raw = fs::read_to_string(fixture_path()).expect("classification fixture is readable");
-    let fixture: Value = serde_json::from_str(&raw).expect("classification fixture is valid JSON");
-    let cases = fixture["cases"]
-        .as_array()
-        .expect("fixture has a cases array");
-    assert!(!cases.is_empty(), "fixture must contain at least one case");
-
-    for case in cases {
-        let action = case["action"].as_i64().expect("case has an integer action");
-        let expected_kind = case["kind"].as_str().expect("case has a kind");
-        let expected_confidence = case["confidence"].as_str().expect("case has a confidence");
-
+fn classification_table_matches_synthetic_contract() {
+    for (action, expected_kind, expected_confidence) in [
+        (1, "follow", "confirmed"),
+        (3, "share", "confirmed"),
+        (0, "unknown", "unknown"),
+        (97, "other", "unknown"),
+    ] {
         let classification = classify_action(action);
         assert_eq!(
             kind_name(classification.kind),
@@ -86,9 +65,7 @@ fn only_confirmed_actions_are_classified() {
 /// share. This is the end-to-end form of the Android regression.
 #[test]
 fn share_fixture_with_cumulative_follow_count_is_still_a_share() {
-    let payload =
-        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/events/share.pb"))
-            .expect("share.pb exists; run the make-fixtures example");
+    let payload = support::fixture("share.pb");
     match ttl_live_events::decode_event(ttl_live_events::method::SOCIAL, &payload) {
         LiveEvent::Social(social) => {
             assert!(

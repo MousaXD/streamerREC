@@ -5,7 +5,7 @@ use ttl_live_events::{
 use ttl_sign_core::proto::Writer;
 
 const METHOD: &str = "WebcastGiftMessage";
-const GIFT: &[u8] = include_bytes!("../../../fixtures/events/deep-gift.pb");
+mod support;
 const MSG_ID: u64 = 9_007_199_254_740_994;
 
 fn batch(payloads: &[&[u8]]) -> Vec<u8> {
@@ -24,7 +24,8 @@ fn batch(payloads: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn diagnostic_depth_does_not_invalidate_a_canonical_gift() {
-    let envelope = decode_event_envelope(METHOD, MSG_ID, true, GIFT);
+    let gift = support::deep_gift();
+    let envelope = decode_event_envelope(METHOD, MSG_ID, true, &gift);
     assert!(
         envelope.schema.truncated,
         "the diagnostic view stays bounded"
@@ -32,13 +33,14 @@ fn diagnostic_depth_does_not_invalidate_a_canonical_gift() {
     assert!(matches!(envelope.event, LiveEvent::Gift(_)));
     assert_eq!(envelope.raw.msg_id, MSG_ID);
     assert!(envelope.raw.is_history);
-    assert_eq!(envelope.raw.payload, GIFT);
-    assert!(matches!(decode_event(METHOD, GIFT), LiveEvent::Gift(_)));
+    assert_eq!(envelope.raw.payload, gift);
+    assert!(matches!(decode_event(METHOD, &gift), LiveEvent::Gift(_)));
 }
 
 #[test]
 fn normalized_and_full_modes_keep_deep_gifts_and_metadata_in_order() {
-    let encoded = batch(&[GIFT, &[255], GIFT]);
+    let gift = support::deep_gift();
+    let encoded = batch(&[&gift, &[255], &gift]);
     let legacy = decode_batch(&encoded).unwrap();
     assert_eq!(legacy.events.len(), 3);
     assert!(matches!(legacy.events[0].event, LiveEvent::Gift(_)));
@@ -58,7 +60,7 @@ fn normalized_and_full_modes_keep_deep_gifts_and_metadata_in_order() {
                 first.truncated,
                 "reports the incomplete view, not an invalid gift"
             );
-            assert_eq!(first.payload.as_deref(), Some(GIFT));
+            assert_eq!(first.payload.as_deref(), Some(gift.as_slice()));
         } else {
             assert!(!first.truncated);
             assert!(first.schema.is_none() && first.payload.is_none());

@@ -1,4 +1,7 @@
 //! Explicit loopback load test: real sockets, decoder and ACKs; no TikTok traffic.
+#[path = "../../ttl-live-events/tests/support/mod.rs"]
+mod support;
+
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
 use std::{
@@ -111,10 +114,7 @@ async fn concurrent_connections_preserve_delivery_ack_and_shutdown() {
         corpus.push(
             ttl_live_proto::ProtoMessageFetchResult {
                 messages: [
-                    (
-                        "WebcastGiftMessage",
-                        include_bytes!("../../../fixtures/events/deep-gift.pb").to_vec(),
-                    ),
+                    ("WebcastGiftMessage", support::deep_gift()),
                     ("WebcastFutureMessage", vec![8, 42]),
                     ("WebcastChatMessage", vec![255]),
                 ]

@@ -1,3 +1,5 @@
+mod support;
+
 use ttl_live_events::{decode_event_envelope, EventSupport, JsonMode, SchemaValue};
 use ttl_sign_core::proto::Writer;
 #[test]
@@ -77,7 +79,7 @@ fn oversized_event_retains_bounded_prefix_and_truncation() {
     );
 }
 #[test]
-fn captured_schema_only_events_are_available_in_full_json() {
+fn synthetic_schema_only_events_are_available_in_full_json() {
     for (method, file) in [
         ("WebcastLiveIntroMessage", "live-intro.pb"),
         ("WebcastGiftPanelUpdateMessage", "gift-panel-update.pb"),
@@ -90,12 +92,7 @@ fn captured_schema_only_events_are_available_in_full_json() {
             "link-mic-layout-state.pb",
         ),
     ] {
-        let p = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/events")
-                .join(file),
-        )
-        .unwrap();
+        let p = support::fixture(file);
         let e = decode_event_envelope(method, 1, false, &p);
         assert_eq!(e.support(), EventSupport::Schema);
         assert!(!e.schema.fields.is_empty());

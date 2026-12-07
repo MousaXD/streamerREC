@@ -390,16 +390,19 @@ fn read_case(path: &Path) -> Result<ReplayCase, ReplayError> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn corpus() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/signing")
-    }
+    use super::test_support::Corpus;
 
     #[tokio::test]
     async fn loads_success_rejection_and_error_cases_offline() {
-        let backend = ReplayBackend::load(corpus()).unwrap();
+        let corpus = Corpus::new();
+        let backend = ReplayBackend::load(corpus.path()).unwrap();
         assert_eq!(backend.len(), 9);
 
         let success = backend
@@ -429,7 +432,8 @@ mod tests {
 
     #[tokio::test]
     async fn missing_case_fails_loudly() {
-        let backend = ReplayBackend::load(corpus()).unwrap();
+        let corpus = Corpus::new();
+        let backend = ReplayBackend::load(corpus.path()).unwrap();
         let outcome = backend.transport(TransportRequest::new("999")).await;
         assert!(matches!(
             outcome,
@@ -440,7 +444,9 @@ mod tests {
 
     #[tokio::test]
     async fn loads_one_case_without_building_a_corpus_index() {
-        let backend = ReplayBackend::load_case(corpus().join("baseline-guest/case.json")).unwrap();
+        let corpus = Corpus::new();
+        let backend =
+            ReplayBackend::load_case(corpus.path().join("baseline-guest/case.json")).unwrap();
         assert_eq!(backend.len(), 1);
         assert!(backend
             .transport(TransportRequest::new("7300000000000000001"))
@@ -450,7 +456,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_versions_and_unsanitized_values() {
-        let mut case = read_case(&corpus().join("baseline-guest/case.json")).unwrap();
+        let corpus = Corpus::new();
+        let mut case = read_case(&corpus.path().join("baseline-guest/case.json")).unwrap();
         case.fixture_version = FIXTURE_VERSION + 1;
         assert!(matches!(
             case.validate_at(Path::new("case.json")),

@@ -1,3 +1,5 @@
+mod support;
+
 use ttl_live_events::{
     decode_batch, decode_batch_with_mode, decode_event_envelope, AuditReport, DecodeMode,
     NormalizationStatus as Status,
@@ -13,13 +15,13 @@ fn telemetry_counts_inline_and_standalone_emotes_without_retaining_content() {
                 "WebcastChatMessage",
                 1,
                 false,
-                include_bytes!("../../../fixtures/events/chat-inline-emote.pb"),
+                &support::fixture("chat-inline-emote.pb"),
             ),
             decode_event_envelope(
                 "WebcastEmoteChatMessage",
                 2,
                 false,
-                include_bytes!("../../../fixtures/events/emote-chat.pb"),
+                &support::fixture("emote-chat.pb"),
             ),
         ],
         ..Default::default()
@@ -195,8 +197,8 @@ fn raw_and_schema_modes_still_report_preflight_failures() {
 }
 
 #[test]
-fn real_capture_reports_diagnostics_and_never_claims_absence_beyond_truncation() {
-    let batch = decode_batch(include_bytes!("../../../fixtures/events/batch.pb")).unwrap();
+fn synthetic_batch_reports_diagnostics_and_never_claims_absence_beyond_truncation() {
+    let batch = decode_batch(&support::fixture("batch.pb")).unwrap();
     let mut report = AuditReport::default();
     report.observe(&batch);
     assert_eq!(report.events as usize, batch.events.len());
@@ -205,7 +207,7 @@ fn real_capture_reports_diagnostics_and_never_claims_absence_beyond_truncation()
         "WebcastGiftMessage",
         1,
         false,
-        include_bytes!("../../../fixtures/events/deep-gift.pb"),
+        &support::fixture("deep-gift.pb"),
     );
     assert_eq!(gift.normalization_status, Status::Normalized);
     assert!(!gift.diagnostics().presence_complete);

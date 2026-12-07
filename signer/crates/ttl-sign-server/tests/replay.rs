@@ -1,6 +1,8 @@
 //! Offline integration boundary: fixture corpus -> backend -> HTTP response.
 
-use std::path::Path;
+#[path = "../../ttl-sign-replay/tests/support/mod.rs"]
+mod support;
+use support::Corpus;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -13,8 +15,8 @@ const SUCCESS_ROOM: &str = "7300000000000000001";
 
 #[tokio::test]
 async fn replay_fixture_serves_a_decodable_transport_without_webview() {
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/signing");
-    let backend = ReplayBackend::load(corpus).unwrap();
+    let corpus = Corpus::new();
+    let backend = ReplayBackend::load(corpus.path()).unwrap();
     let app = router(AppState::new(backend, 1));
 
     let response = app
@@ -43,8 +45,11 @@ async fn replay_fixture_serves_a_decodable_transport_without_webview() {
 
 #[tokio::test]
 async fn replay_error_corpus_exercises_http_compatibility_offline() {
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/signing");
-    let app = router(AppState::new(ReplayBackend::load(corpus).unwrap(), 1));
+    let corpus = Corpus::new();
+    let app = router(AppState::new(
+        ReplayBackend::load(corpus.path()).unwrap(),
+        1,
+    ));
     let cases = [
         ("7300000000000000002", StatusCode::BAD_GATEWAY),
         ("7300000000000000003", StatusCode::GATEWAY_TIMEOUT),

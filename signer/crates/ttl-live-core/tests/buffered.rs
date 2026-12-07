@@ -1,3 +1,6 @@
+#[path = "../../ttl-live-events/tests/support/mod.rs"]
+mod support;
+
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
 use std::sync::{Arc, Condvar, Mutex};
@@ -64,7 +67,7 @@ async fn scenario(saturate: bool) {
                 need_ack: true,
                 messages: vec![ttl_live_proto::BaseProtoMessage {
                     method: "WebcastGiftMessage".into(),
-                    payload: include_bytes!("../../../fixtures/events/deep-gift.pb").to_vec(),
+                    payload: support::deep_gift(),
                     ..Default::default()
                 }],
                 ..Default::default()

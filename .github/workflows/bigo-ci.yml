@@ -138,7 +138,7 @@ jobs:
             --cpus 2 --memory 8g --memory-swap 8g --pids-limit 512 \
             --mount type=bind,source="$contract",target=/contract \
             -e SIGNER_CONTRACT_FIXTURES=/contract -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 \
-            --entrypoint sh streamrec-signer-builder:ci -ec 'export SIGNER_POLICY_FIXTURES=$(mktemp -d); cargo test --locked --offline -p ttl-live-api --lib --bin ttl-live-api --test api; cargo test --locked --offline -p ttl-live-discovery --lib successful_http_envelope_with_refusal_is_not_a_missing_user'
+            --entrypoint sh streamrec-signer-builder:ci -ec 'export SIGNER_POLICY_FIXTURES=$(mktemp -d); cargo test --locked --offline -p ttl-live-api --lib --bin ttl-live-api --test api; cargo test --locked --offline -p ttl-live-discovery --lib successful_http_envelope_with_refusal_is_not_a_missing_user; cargo test --locked --offline -p ttl-live-events -p ttl-live-core -p ttl-sign-core -p ttl-sign-replay -p ttl-sign-server --lib --tests --example make-fixtures -- --test-threads=1'
           test -s "$contract/engagement.ndjson"
           echo "SIGNER_CONTRACT_FIXTURES=$contract" >> "$GITHUB_ENV"
           sudo df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"

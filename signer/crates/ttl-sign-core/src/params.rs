@@ -805,6 +805,44 @@ mod tests {
         assert!(url.contains("tz_name=America/New_York"));
     }
 
+    /// Literal synthetic query contract; not a fresh audit of provider code.
+    #[test]
+    fn direct_socket_builder_preserves_pinned_query_contract() {
+        let params = DirectSocketParams::new("7000000000000000000");
+        let query = params.build(&preset());
+        let expected = [
+            "version_code",
+            "device_platform",
+            "cookie_enabled",
+            "screen_width",
+            "screen_height",
+            "browser_language",
+            "browser_platform",
+            "browser_name",
+            "browser_version",
+            "browser_online",
+            "tz_name",
+        ];
+        let actual: Vec<&str> = query
+            .iter()
+            .take(expected.len())
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(actual, expected);
+        let versions: Vec<&str> = query
+            .iter()
+            .filter(|(key, _)| *key == "version_code")
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(versions, ["180800", "270000"]);
+        assert_eq!(query.get("update_version_code"), Some("2.0.0"));
+        assert_eq!(query.get("ws_direct"), Some("1"));
+        assert!(params
+            .url(&preset())
+            .starts_with("wss://webcast-ws.tiktok.com/webcast/im/ws_proxy/ws_reuse_supplement/?"));
+        assert!(query.encode_raw().contains("tz_name=America/New_York"));
+    }
+
     /// The builder is checked against the player's shipped code, not against itself.
     ///
     /// `scripts/headless/player-audit.mjs` reads these facts back out of the live app's JavaScript
@@ -813,14 +851,16 @@ mod tests {
     /// so a TikTok deploy that moves any of it fails here instead of producing a socket that opens
     /// and never speaks.
     ///
-    /// Offline: the fixture is committed, and only the audit touches the network.
+    /// Source-only releases omit the independently audited oracle; never fetch provider data here.
     #[test]
+    #[ignore = "independent historical player oracle is excluded from the source-only release"]
     fn direct_socket_builder_agrees_with_the_audited_player() {
-        let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/research/player-transport-v1.json"
-        ))
-        .expect("player-transport fixture; regenerate with scripts/headless/player-audit.mjs");
+        let root = std::env::var_os("SIGNER_APPROVED_ORACLE_DIR")
+            .expect("supply separately reviewed, privacy-safe independent oracle data");
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(&root).join("research/player-transport-v1.json"),
+        )
+        .expect("independent player-transport oracle unavailable");
         let facts: serde_json::Value =
             serde_json::from_str(&raw).expect("player-transport fixture is JSON");
         let facts = &facts["facts"];

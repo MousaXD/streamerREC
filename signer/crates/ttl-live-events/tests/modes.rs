@@ -1,18 +1,19 @@
 use ttl_live_events::{decode_batch, decode_batch_with_mode, DecodeMode, EventError, LiveEvent};
 use ttl_sign_core::proto::Writer;
 
-const FIXTURE: &[u8] = include_bytes!("../../../fixtures/events/batch.pb");
+mod support;
 
 #[test]
 fn selective_modes_preserve_fixture_metadata_and_full_contract() {
-    let legacy = decode_batch(FIXTURE).unwrap();
+    let fixture = support::batch();
+    let legacy = decode_batch(&fixture).unwrap();
     for mode in [
         DecodeMode::Normalized,
         DecodeMode::Schema,
         DecodeMode::Full,
         DecodeMode::Raw,
     ] {
-        let batch = decode_batch_with_mode(FIXTURE, mode).unwrap();
+        let batch = decode_batch_with_mode(&fixture, mode).unwrap();
         assert_eq!(batch.cursor, legacy.cursor);
         assert_eq!(batch.internal_ext, legacy.internal_ext);
         assert_eq!(batch.need_ack, legacy.need_ack);
