@@ -102,6 +102,63 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                     await main.download_recording('r',SimpleNamespace(headers={}))
                 self.assertEqual(err.exception.status_code,404)
 
+    async def test_parallel_local_downloads_preserve_multipart_and_close_on_send_failure(self):
+        from types import SimpleNamespace
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);path=root/'fixture.mp4';payload=bytes(range(100));path.write_bytes(payload)
+            rec={'id':'r','filepath':str(path),'filename':'fixture.mp4','status':'completed'}
+            with patch.object(main,'recordings',{'r':rec}),patch.object(main,'HARDENED',True),patch.object(main,'RECORDINGS_DIR',root):
+                response=await main.download_recording('r',SimpleNamespace(headers={'range':'bytes=0-3,2-5,90-'}))
+                self.assertEqual(response.status_code,206)
+                body=b''.join([part async for part in response.body_iterator])
+                self.assertEqual(len(body),int(response.headers['content-length']))
+                self.assertIn(b'Content-Range: bytes 0-5/100',body)
+                self.assertIn(payload[:6],body);self.assertIn(payload[90:],body)
+                self.assertEqual(body.count(b'Content-Range:'),2)
+                self.assertTrue(response.headers['content-type'].startswith('multipart/byteranges; boundary='))
+                with self.assertRaises(main.HTTPException):
+                    await main.download_recording('r',SimpleNamespace(headers={'range':'bytes='+','.join(['0-1']*17)}))
+                opened=[];open_media=main._open_local_media
+                def remember(*args):
+                    fd,info=open_media(*args);opened.append(fd);return fd,info
+                async def client(fail):
+                    response=await main.download_recording('r',SimpleNamespace(headers={}))
+                    received=[]
+                    async def send(message):
+                        if message['type']=='http.response.body':
+                            if fail:raise OSError('fixture disconnect')
+                            received.append(message.get('body',b''))
+                    if fail:
+                        with self.assertRaises(OSError):await response.stream_response(send)
+                    else:
+                        await response.stream_response(send)
+                        self.assertEqual(b''.join(received),payload)
+                with patch.object(main,'_open_local_media',side_effect=remember):
+                    await asyncio.gather(*(client(i%2==0) for i in range(12)))
+                self.assertEqual(len(opened),12)
+                for fd in set(opened):
+                    with self.assertRaises(OSError):os.fstat(fd)
+
+    async def test_backup_read_rechecks_receipt_after_await_and_before_first_body(self):
+        from types import SimpleNamespace
+        import base64
+        ref={'destination':'/mnt/fixture','bytes':4}
+        rec={'id':'r','status':'completed','filename':'fixture.mp4','backup':ref}
+        async def stale(*args,**kwargs):
+            rec['backup']={**ref}
+            return {'data':base64.b64encode(b'abcd').decode()}
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}):
+            with patch.object(main,'call_backup',side_effect=stale):
+                with self.assertRaises(main.HTTPException) as error:
+                    await main._backup_preview(rec,SimpleNamespace(headers={}))
+                self.assertEqual(error.exception.status_code,503)
+            rec['backup']=ref
+            with patch.object(main,'call_backup',AsyncMock(return_value={'data':base64.b64encode(b'abcd').decode()})):
+                response=await main._backup_preview(rec,SimpleNamespace(headers={}))
+            rec['backup']={**ref}
+            with self.assertRaises(RuntimeError):await anext(response.body_iterator)
+
     async def test_unreaped_child_preserves_active_ownership_until_exit(self):
         from types import SimpleNamespace
         release=asyncio.Event(); waiting=asyncio.Event()
@@ -329,7 +386,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         async def read(op,**kw):
             self.assertEqual(op,'read_range')
             return {'data':base64.b64encode(raw[kw['offset']:kw['offset']+kw['count']]).decode()}
-        with patch.object(main,'call_backup',side_effect=read):
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'call_backup',side_effect=read):
             response=await main._backup_preview(rec,SimpleNamespace(headers={'range':'bytes=10-19'}))
             self.assertEqual(response.status_code,206)
             self.assertEqual(response.headers['content-range'],'bytes 10-19/100')
@@ -349,7 +406,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(op,'read_range_fast')
             self.assertEqual((kw['offset'],kw['count']),(10,10))
             return {'data':base64.b64encode(b'0123456789').decode()}
-        with patch.object(main,'settings',settings),patch.object(main,'call_backup',AsyncMock(side_effect=read)) as worker:
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',settings),patch.object(main,'call_backup',AsyncMock(side_effect=read)) as worker:
             self.assertEqual(main._backup_playback_policy(rec),('mounted_quick',None))
             response=await main._backup_preview(rec,request)
             self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),b'0123456789')

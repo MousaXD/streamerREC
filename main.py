@@ -4600,13 +4600,12 @@ def _open_local_media(path, expected, stable):
         raise
 
 
-async def _iter_local_media(path, expected, start, length, *, stable):
+async def _iter_local_media(path, expected, parts, *, stable, closing=b""):
     # Open in the iterator, not at response construction: a never-started
     # response cannot leak a descriptor. Shield ownership transfer and cleanup.
     with anyio.CancelScope(shield=True):
         fd, opened = await anyio.to_thread.run_sync(_open_local_media, path, expected, stable)
     try:
-        await anyio.to_thread.run_sync(os.lseek, fd, start, os.SEEK_SET)
         def read(count):
             data = os.read(fd, count)
             info = os.fstat(fd)
@@ -4616,32 +4615,75 @@ async def _iter_local_media(path, expected, start, length, *, stable):
                             (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
                 raise OSError("Recording changed or truncated during playback")
             return data
-        remaining = length
-        while remaining:
-            data = await anyio.to_thread.run_sync(read, min(PREVIEW_READ_CHUNK, remaining))
-            remaining -= len(data)
-            yield data
+        for start, end, prefix, suffix in parts:
+            await anyio.to_thread.run_sync(os.lseek, fd, start, os.SEEK_SET)
+            if prefix:
+                yield prefix
+            remaining = end - start + 1
+            while remaining:
+                data = await anyio.to_thread.run_sync(read, min(PREVIEW_READ_CHUNK, remaining))
+                remaining -= len(data)
+                yield data
+            if suffix:
+                yield suffix
+        if closing:
+            yield closing
     finally:
         with anyio.CancelScope(shield=True):
             await anyio.to_thread.run_sync(os.close, fd)
 
 
+def _download_ranges(header, size):
+    # Preserve resumable and multipart downloads while limiting range
+    # parsing and preventing repeated overlapping reads of the same bytes.
+    if header is None or "," not in header:
+        return [_preview_byte_range(header, size, open_cap=None)]
+    header = header.strip()
+    if not header.startswith("bytes=") or len(header) > 1024:
+        raise HTTPException(416, "Invalid Range header", headers={"Content-Range": f"bytes */{size}"})
+    values = header[6:].split(",")
+    if len(values) > 16:
+        raise HTTPException(416, "Too many ranges", headers={"Content-Range": f"bytes */{size}"})
+    ranges = sorted(_preview_byte_range("bytes=" + value.strip(), size, open_cap=None) for value in values)
+    merged = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _local_media_response(path, info, request, *, filename=None, media_type=None, stable=True, download=False):
     # Use Starlette's metadata/Content-Disposition formatting, not its
-    # pathname-based sending implementation. Resume requests use a single range.
+    # pathname-based sending implementation.
     metadata = FileResponse(path, stat_result=info, filename=filename, media_type=media_type)
     headers = dict(metadata.headers)
     headers["cache-control"] = "private, no-store" if download else "private, max-age=3600"
+    headers["accept-ranges"] = "bytes"
+    # A new inode at the same size/mtime must not satisfy an old resume tag.
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    headers["etag"] = '"' + hashlib.sha256(repr(identity).encode()).hexdigest() + '"'
     header = request.headers.get("range")
     if_range = request.headers.get("if-range")
     if if_range and if_range not in (headers.get("etag"), headers.get("last-modified")):
         header = None
-    start, end = _preview_byte_range(header, info.st_size, open_cap=None if download else PREVIEW_RANGE_CHUNK)
-    length = end - start + 1
-    headers["content-length"] = str(length)
-    if header is not None:
-        headers["content-range"] = f"bytes {start}-{end}/{info.st_size}"
-    return _ClosingMediaResponse(_iter_local_media(path, info, start, length, stable=stable),
+    ranges = _download_ranges(header, info.st_size) if download else [_preview_byte_range(header, info.st_size)]
+    closing = b""
+    if len(ranges) > 1:
+        boundary = secrets.token_hex(16)
+        parts = [(start, end, (f"--{boundary}\r\nContent-Type: {metadata.media_type}\r\n"
+                                f"Content-Range: bytes {start}-{end}/{info.st_size}\r\n\r\n").encode("ascii"), b"\r\n")
+                 for start, end in ranges]
+        closing = f"--{boundary}--\r\n".encode("ascii")
+        headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
+    else:
+        start, end = ranges[0]
+        parts = [(start, end, b"", b"")]
+        if header is not None:
+            headers["content-range"] = f"bytes {start}-{end}/{info.st_size}"
+    headers["content-length"] = str(sum(end-start+1+len(prefix)+len(suffix) for start,end,prefix,suffix in parts)+len(closing))
+    return _ClosingMediaResponse(_iter_local_media(path, info, parts, stable=stable, closing=closing),
                                  status_code=206 if header is not None else 200,
                                  media_type=metadata.media_type, headers=headers)
 
@@ -4684,11 +4726,16 @@ async def _backup_preview(rec, request):
         protocol = worker.get("read_range_fast_protocol")
         if type(protocol) is not int or protocol != 1:
             raise HTTPException(503, "Update the host backup worker for bandwidth-saving playback; no full-video check was started")
-    async def read(offset, count):
-        if rec.get("backup") is not ref or _backup_playback_policy(rec)[0] != mode:
+    def require_current():
+        if (recordings.get(rec.get("id")) is not rec or rec.get("backup") is not ref
+                or _recording_finalizing(rec.get("id"), rec) or _backup_playback_policy(rec)[0] != mode):
             raise RuntimeError("Backup playback policy or receipt changed")
+
+    async def read(offset, count):
+        require_current()
         op = "read_range_fast" if mode == "mounted_quick" else "read_range"
         data = await call_backup(op, timeout=300, ref=ref, offset=offset, count=count)
+        require_current()
         raw = base64.b64decode(data["data"],validate=True)
         if len(raw) != count:
             raise RuntimeError("Backup returned incomplete data")
@@ -4699,6 +4746,7 @@ async def _backup_preview(rec, request):
     except (RuntimeError,ValueError,KeyError) as exc:
         raise HTTPException(503, "Backup is unavailable or could not be verified") from exc
     async def stream():
+        require_current()
         yield first_data
         offset=start+len(first_data)
         while offset <= end:
