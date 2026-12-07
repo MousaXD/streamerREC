@@ -1,5 +1,7 @@
 import hashlib
+import asyncio
 import json
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -462,13 +464,92 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_restore_rechecks_reserve_after_staging(self):
         self.rec['backup']=self.ref
         self.media.unlink()
-        with patch.object(main,'_space_available',side_effect=[True,False]) as space,patch.object(main,'call_backup',AsyncMock(return_value={})) as call,patch.object(main,'_restore_backup_file') as restore:
+        with patch.object(main,'_space_available',side_effect=[True,False]) as space,patch.object(main,'call_backup',AsyncMock(return_value={})) as call,patch.object(main,'_prepare_restore_async') as restore:
             with self.assertRaisesRegex(RuntimeError,'reserve for restore output'):
                 await main._backup_one(self.rec,'gdrive:fixture','restore')
         self.assertEqual([c.args[0] for c in call.await_args_list],['restore','discard_stage'])
         self.assertEqual([c.args[0] for c in space.call_args_list],[2*self.ref['bytes'],self.ref['bytes']])
         restore.assert_not_called()
         self.assertFalse(self.media.exists())
+
+    async def test_cancelled_restore_waits_for_copy_and_never_publishes(self):
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir();entered=threading.Event();release=threading.Event();ops=[]
+        original=main._prepare_restore_backup_file
+        def prepare(staged,target,ref,cancelled):
+            # Model a blocked local read; the copy may finish even after
+            # cancellation. Publication must remain on the event loop.
+            result=original(staged,target,ref)
+            entered.set()
+            if not release.wait(3):raise RuntimeError('fixture timeout')
+            return result
+        async def call(op,**kw):
+            ops.append(op);p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True}
+            self.assertTrue(release.is_set());p.unlink();return {}
+        with patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'),patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',side_effect=call),patch.object(main,'_prepare_restore_backup_file',side_effect=prepare):
+            task=asyncio.create_task(main._backup_one(self.rec,'gdrive:fixture','restore'))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                task.cancel();await asyncio.sleep(.02);task.cancel();await asyncio.sleep(.02)
+                self.assertFalse(task.done());self.assertEqual(ops,['restore']);self.assertFalse(self.media.exists())
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+            finally:
+                release.set();await asyncio.gather(task,return_exceptions=True)
+        self.assertEqual(ops,['restore','discard_stage']);self.assertFalse(self.media.exists());self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
+
+    async def test_restore_rechecks_receipt_and_path_after_local_copy(self):
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir();ops=[]
+        async def call(op,**kw):
+            ops.append(op);p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True}
+            p.unlink();return {}
+        original=main._prepare_restore_async
+        for mutation in ('receipt','path','record'):
+            self.rec['backup']=self.ref;self.rec['filepath']=str(self.media);main.recordings['r1']=self.rec
+            async def prepare(*args):
+                result=await original(*args)
+                if mutation=='receipt':self.rec['backup']={**self.ref,'verified_at':456}
+                elif mutation=='path':self.rec['filepath']=str(self.root/'other.mp4')
+                else:main.recordings['r1']=dict(self.rec)
+                return result
+            with self.subTest(mutation=mutation),patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'),patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',side_effect=call),patch.object(main,'_prepare_restore_async',side_effect=prepare):
+                with self.assertRaisesRegex(RuntimeError,'Recording changed'):await main._backup_one(self.rec,'gdrive:fixture','restore')
+                self.assertFalse(self.media.exists());self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
+        self.assertEqual(ops,['restore','discard_stage']*3)
+
+    async def test_restore_verified_temporary_replacement_is_never_published_or_removed(self):
+        stage=self.root/'stage.media';stage.write_bytes(self.media.read_bytes());target=self.root/'restored.mp4'
+        prepared=main._prepare_restore_backup_file(stage,target,self.ref)
+        tmp=prepared[0];owned=tmp.with_suffix('.owned');tmp.rename(owned);tmp.write_bytes(b'foreign')
+        try:
+            with self.assertRaisesRegex(RuntimeError,'changed'):main._publish_prepared_restore(prepared,target)
+        finally:main._discard_prepared_restore(prepared)
+        self.assertFalse(target.exists());self.assertEqual(tmp.read_bytes(),b'foreign');self.assertEqual(owned.read_bytes(),stage.read_bytes())
+
+    async def test_restore_publishes_verified_output_and_only_committed_receipt(self):
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        self.rec['local_removed_at']=125;self.rec['backup_error']='previous error'
+        stage=self.root/'staging';stage.mkdir();ops=[]
+        async def call(op,**kw):
+            ops.append(op);p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True}
+            p.unlink();return {}
+        before=dict(self.ref)
+        with patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'),patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',side_effect=call):
+            with patch.object(main,'_save_state_sync',return_value=False):
+                with self.assertRaisesRegex(RuntimeError,'metadata commit failed'):await main._backup_one(self.rec,'gdrive:fixture','restore')
+            self.assertEqual(self.media.read_bytes(),payload);self.assertEqual(self.ref,before)
+            self.assertEqual(self.rec['local_removed_at'],125);self.assertEqual(self.rec['backup_error'],'previous error')
+            # Fixture only: remove the first output to exercise successful restore.
+            self.media.unlink()
+            await main._backup_one(self.rec,'gdrive:fixture','restore')
+        self.assertEqual(self.media.read_bytes(),payload);self.assertNotIn('local_removed_at',self.rec)
+        self.assertEqual(self.ref['signature'],main._backup_signature(self.media))
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],self.ref)
+        self.assertEqual(ops,['restore','discard_stage']*2)
 
     async def test_capture_review_index_survives_retention_and_explicit_delete(self):
         self.rec['capture_recovery_review']={'legacy_path':str(self.media)}

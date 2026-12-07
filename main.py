@@ -5022,16 +5022,39 @@ async def _check_local_receipt(local, ref, metadata, *, require_metadata=False):
     return result.get("media_verified") is True
 
 
-def _restore_backup_file(staged, target, ref):
+def _restore_file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _discard_prepared_restore(prepared):
+    tmp, identity, parent_identity = prepared
+    try:
+        parent = tmp.parent.lstat()
+        current = tmp.lstat()
+        if ((parent.st_dev, parent.st_ino) == parent_identity
+                and stat.S_ISREG(current.st_mode)
+                and (current.st_dev, current.st_ino) == identity[:2]):
+            tmp.unlink()
+    except OSError:
+        pass  # retain ambiguous output rather than remove an unrelated name
+
+
+def _prepare_restore_backup_file(staged, target, ref, cancelled=None):
+    """Copy and verify into a private name. A worker thread NEVER publishes."""
     import hashlib
     import tempfile
     target.parent.mkdir(parents=True, exist_ok=True)
+    parent = target.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or target.parent.resolve() != target.parent:
+        raise RuntimeError("Restore parent changed")
+    parent_identity = (parent.st_dev, parent.st_ino)
     if target.exists() or target.is_symlink():
         raise RuntimeError("Local file already exists; not overwriting")
     if shutil.disk_usage(target.parent).free < ref["bytes"]:
         raise RuntimeError("Not enough local space to restore")
     fd, name = tempfile.mkstemp(prefix=".streamrec-restore-", dir=target.parent)
     tmp = Path(name)
+    created = _restore_file_identity(os.fstat(fd))
     try:
         h = hashlib.md5(usedforsecurity=False)
         size = 0
@@ -5042,28 +5065,108 @@ def _restore_backup_file(staged, target, ref):
             source_fd = os.open(staged, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
             with os.fdopen(source_fd, "rb") as src:
                 opened = os.fstat(src.fileno())
-                signature = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or signature(opened) != signature(before):
+                if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or _restore_file_identity(opened) != _restore_file_identity(before):
                     raise RuntimeError("Restored media stage changed")
-                for block in iter(lambda: src.read(1024 * 1024), b""):
+                while True:
+                    if cancelled is not None and cancelled.is_set():
+                        raise RuntimeError("Restore copy cancelled")
+                    block = src.read(1024 * 1024)
+                    if not block:
+                        break
                     h.update(block); size += len(block)
                     if size > ref["bytes"]:
                         raise RuntimeError("Restored media exceeds expected size")
                     out.write(block)
-                if signature(os.fstat(src.fileno())) != signature(before) or signature(staged.lstat()) != signature(before):
+                if (_restore_file_identity(os.fstat(src.fileno())) != _restore_file_identity(before)
+                        or _restore_file_identity(staged.lstat()) != _restore_file_identity(before)):
                     raise RuntimeError("Restored media stage changed")
             out.flush(); os.fsync(out.fileno())
+            identity = _restore_file_identity(os.fstat(out.fileno()))
         if size != ref["bytes"] or h.hexdigest() != ref["md5"]:
             raise RuntimeError("Restored media failed local verification")
-        os.link(tmp, target)  # atomic, never overwrites an existing file
+        if cancelled is not None and cancelled.is_set():
+            raise RuntimeError("Restore copy cancelled")
+        return tmp, identity, parent_identity
+    except BaseException:
+        _discard_prepared_restore((tmp, created, parent_identity))
+        raise
+
+
+def _publish_prepared_restore(prepared, target):
+    tmp, identity, parent_identity = prepared
+    parent = target.parent.lstat()
+    if ((parent.st_dev, parent.st_ino) != parent_identity
+            or tmp.parent != target.parent or target.parent.resolve() != target.parent
+            or _restore_file_identity(tmp.lstat()) != identity):
+        raise RuntimeError("Verified restore output changed before publication")
+    # Do not overwrite or reopen an unrelated path. Linux links the exact
+    # verified descriptor within the pinned parent directory.
+    if sys.platform.startswith("linux"):
+        dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(dir_fd)
+            if (info.st_dev, info.st_ino) != parent_identity:
+                raise RuntimeError("Restore parent changed")
+            media_fd = os.open(tmp.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            try:
+                info = os.fstat(media_fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or _restore_file_identity(info) != identity):
+                    raise RuntimeError("Verified restore output changed")
+                os.link(f"/proc/self/fd/{media_fd}", target.name, dst_dir_fd=dir_fd, follow_symlinks=True)
+                linked = os.stat(target.name, dir_fd=dir_fd, follow_symlinks=False)
+                if (_restore_file_identity(linked)[:4] != identity[:4]
+                        or _restore_file_identity(linked) != _restore_file_identity(os.fstat(media_fd))):
+                    raise RuntimeError("Restore publication changed")
+                os.fsync(dir_fd)
+                parent = target.parent.lstat()
+                if ((parent.st_dev, parent.st_ino) != parent_identity
+                        or _restore_file_identity(target.lstat()) != _restore_file_identity(linked)):
+                    raise RuntimeError("Restore parent or output changed")
+            finally:
+                os.close(media_fd)
+        finally:
+            os.close(dir_fd)
+    else:
+        os.link(tmp, target)  # never overwrites an existing file
+        if _restore_file_identity(target.lstat())[:4] != identity[:4]:
+            raise RuntimeError("Restore publication changed")
         if not IS_WINDOWS:
             dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
+
+
+def _restore_backup_file(staged, target, ref):
+    prepared = _prepare_restore_backup_file(staged, target, ref)
+    try:
+        _publish_prepared_restore(prepared, target)
     finally:
-        tmp.unlink(missing_ok=True)
+        _discard_prepared_restore(prepared)
+
+
+async def _prepare_restore_async(staged, target, ref):
+    # Cancellation of to_thread alone does not stop its OS thread. Hold
+    # staging ownership and the caller's busy slot until the copy exits.
+    import threading
+    cancelled = threading.Event()
+    task = asyncio.create_task(asyncio.to_thread(_prepare_restore_backup_file, staged, target, ref, cancelled))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancelled.set()
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled() and task.exception() is None:
+            _discard_prepared_restore(task.result())
+        raise
 
 
 class EvictionPolicyChanged(RuntimeError):
@@ -5191,22 +5294,41 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             raise RuntimeError("Local path already occupied")
         if not _space_available(2 * ref["bytes"]):
             raise RuntimeError("Not enough space above recording reserve for restore staging and output")
-        stage_owned = False
-        try:
-            await call_backup("restore", timeout=7500, ref=ref, token=token)
-            stage_owned = True
-            if recordings.get(rid) is not rec or not _backup_eligible(rec):
+        import copy
+        expected_ref = copy.deepcopy(ref)
+        expected_path = rec["filepath"]
+        def check_restore_owner():
+            if (recordings.get(rid) is not rec or not _backup_eligible(rec)
+                    or rec.get("backup") is not ref or ref != expected_ref
+                    or rec.get("filepath") != expected_path or _media_path(expected_path) != target
+                    or _library_media_path(rec) is not None):
                 raise RuntimeError("Recording changed during restore")
+        stage_owned = False
+        prepared = None
+        try:
+            await call_backup("restore", timeout=7500, ref=expected_ref, token=token)
+            stage_owned = True
+            check_restore_owner()
             if not _space_available(ref["bytes"]):
                 raise RuntimeError("Not enough space above recording reserve for restore output")
-            await asyncio.to_thread(_restore_backup_file, BACKUP_SOCKET.parent / "staging" / (token + ".media"), target, ref)
+            prepared = await _prepare_restore_async(BACKUP_SOCKET.parent / "staging" / (token + ".media"), target, expected_ref)
+            check_restore_owner()
+            _publish_prepared_restore(prepared, target)
+            previous_fields = {key: rec[key] for key in ("local_removed_at", "backup_error") if key in rec}
             ref["signature"] = _backup_signature(target)
             rec.pop("local_removed_at", None)
             rec.pop("backup_error", None)
             ref["verified_at"] = time.time()
             if not _save_state_sync(durable=True):
+                # The verified file is already published and must be retained.
+                # Do not leave uncommitted receipt changes looking durable in
+                # memory. A later library read can observe the local file.
+                ref.clear(); ref.update(expected_ref)
+                rec.update(previous_fields)
                 raise RuntimeError("Restored media retained; metadata commit failed")
         finally:
+            if prepared is not None:
+                _discard_prepared_restore(prepared)
             if stage_owned:
                 try:
                     await call_backup("discard_stage", timeout=30, token=token)
