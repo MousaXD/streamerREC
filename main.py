@@ -322,16 +322,18 @@ MAX_COOKIES_SIZE = 5 * 1024 * 1024
 MAX_AVATAR_SIZE = 2 * 1024 * 1024
 MAX_PLATFORM_UPLOAD_SIZE = 1024 * 1024
 _MULTIPART_OVERHEAD = 64 * 1024
+MAX_API_BODY = 8 * 1024 * 1024
+_API_BODY_TIMEOUT = 30
 
 
 class UploadBodyLimitMiddleware:
-    """Bound multipart intake before FastAPI can allocate parser spool files.
+    """Bound ordinary API body intake before FastAPI parses it.
 
     Buffer only admitted, size-limited upload bodies; a complete body is handed
     to the parser or rejected before parsing. This avoids leaking temporary
     files when a streaming limit interrupts a multipart parser mid-file.
     """
-    def __init__(self, app, *, slots=4, timeout=30):
+    def __init__(self, app, *, slots=4, timeout=_API_BODY_TIMEOUT):
         self.app = app
         self.slots = slots
         self.timeout = timeout
@@ -342,15 +344,21 @@ class UploadBodyLimitMiddleware:
             return await self.app(scope, receive, send)
         path = scope["path"].rstrip("/")
         headers = scope.get("headers", [])
+        # These routes reject unsupported content types themselves, and
+        # authenticate before any body read. Preserve that ordering.
+        if path == "/api/platform-accounts/connect" or re.fullmatch(r"/api/recordings/[^/]+/(?:engagement|audience-observations|chat-replay(?:/events)?)", path):
+            return await self.app(scope, receive, send)
         limits = {"/api/cookies/upload": MAX_COOKIES_SIZE, "/api/account/avatar": MAX_AVATAR_SIZE}
         limit = limits.get(path)
         if re.fullmatch(r"/api/platform-accounts/[^/]+/upload", path):
             limit = MAX_PLATFORM_UPLOAD_SIZE
-        if limit is None:
-            if not any(k.lower() == b"content-type" and v.split(b";", 1)[0].strip().lower() == b"multipart/form-data" for k, v in headers):
+        multipart = any(k.lower() == b"content-type" and v.split(b";", 1)[0].strip().lower() == b"multipart/form-data" for k, v in headers)
+        if limit is not None or multipart:
+            limit = (limit if limit is not None else MAX_COOKIES_SIZE) + _MULTIPART_OVERHEAD
+        else:
+            if scope.get("method") not in ("POST", "PUT", "PATCH", "DELETE"):
                 return await self.app(scope, receive, send)
-            limit = MAX_COOKIES_SIZE
-        limit += _MULTIPART_OVERHEAD
+            limit = 64 * 1024 if path in ("/api/account", "/api/account/login", "/api/account/logout") else MAX_API_BODY
 
         async def reject(status, detail):
             # Do not drain arbitrarily large or slow rejected uploads.
@@ -363,10 +371,17 @@ class UploadBodyLimitMiddleware:
             return await reject(400, "Invalid upload content length")
         declared = int(lengths[0]) if lengths else None
         if declared is not None and declared > limit:
-            return await reject(413, "Upload body is too large")
+            return await reject(413, "Request body is too large")
+        # Empty control requests must remain available while slow body
+        # uploads occupy the intake pool (e.g. stop/kill recording).
+        if not multipart and limit == MAX_API_BODY and (declared == 0 or (
+                declared is None and scope.get("http_version") in ("1.0", "1.1")
+                and not any(k.lower() in (b"transfer-encoding", b"content-type") for k, _ in headers))):
+            return await self.app(scope, receive, send)
         if self.active >= self.slots:
-            return await reject(429, "Too many concurrent uploads; retry later")
+            return await reject(429, "Too many concurrent request bodies; retry later")
         self.active += 1
+        admitted = True
         try:
             body = bytearray()
             try:
@@ -377,16 +392,23 @@ class UploadBodyLimitMiddleware:
                             return
                         chunk = message.get("body", b"")
                         if len(body) + len(chunk) > limit:
-                            return await reject(413, "Upload body is too large")
+                            return await reject(413, "Request body is too large")
                         body.extend(chunk)
                         if not message.get("more_body", False):
                             break
             except TimeoutError:
-                return await reject(408, "Upload body timed out")
+                return await reject(408, "Request body timed out")
             if declared is not None and len(body) != declared:
                 return await reject(400, "Upload content length mismatch")
             payload = bytes(body)
             del body
+
+            # Ordinary request bodies need not retain an intake slot while
+            # their endpoint awaits a provider or other long-running work.
+            # Multipart retains its slot through parser/spool cleanup.
+            if not multipart and limit in (MAX_API_BODY, 64 * 1024):
+                self.active -= 1
+                admitted = False
 
             async def replay():
                 nonlocal payload
@@ -397,7 +419,22 @@ class UploadBodyLimitMiddleware:
 
             await self.app(scope, replay, send)
         finally:
-            self.active -= 1
+            if admitted:
+                self.active -= 1
+
+
+async def _bounded_request_body(request, limit, too_large):
+    """Read a capability-authorized stream with absolute time/size limits."""
+    body = bytearray()
+    try:
+        async with asyncio.timeout(_API_BODY_TIMEOUT):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > limit:
+                    raise HTTPException(413, too_large)
+                body.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(408, "Request body timed out") from None
+    return body
 
 
 # Authentication is outermost (apart from the trusted-host check), so rejected
@@ -5770,11 +5807,7 @@ async def engagement_targets_http(request: Request):
 async def _local_collector_json(request, model):
     if request.headers.get("content-type","").split(";")[0].lower()!="application/json":
         raise HTTPException(415,"JSON required")
-    body=bytearray()
-    async for chunk in request.stream():
-        if len(body)+len(chunk)>64*1024:
-            raise HTTPException(413,"Local collector batch exceeds 64 KiB")
-        body.extend(chunk)
+    body=await _bounded_request_body(request,64*1024,"Local collector batch exceeds 64 KiB")
     try:
         return model.model_validate_json(bytes(body))
     except (ValueError,TypeError,RecursionError):
@@ -6434,11 +6467,7 @@ async def import_chat_replay(rec_id: str, request: Request):
     rec = _chat_record(rec_id)
     if request.headers.get("content-type", "").split(";")[0].lower() != "application/json":
         raise HTTPException(415, "JSON required")
-    body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > MAX_CHAT_BYTES:
-            raise HTTPException(413, "Chat replay exceeds 1 MiB")
+    body = await _bounded_request_body(request, MAX_CHAT_BYTES, "Chat replay exceeds 1 MiB")
     # Recheck the authenticated session and recording after the awaited body read.
     _require_maintenance_auth(request)
     try:
@@ -6472,11 +6501,7 @@ async def append_chat_events(rec_id: str, request: Request):
     rec, _ = _trusted_chat_target(rec_id)
     if request.headers.get("content-type", "").split(";")[0].lower() != "application/json":
         raise HTTPException(415, "JSON required")
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body)+len(chunk) > 128*1024:
-            raise HTTPException(413, "Chat event batch exceeds 128 KiB")
-        body.extend(chunk)
+    body = await _bounded_request_body(request, 128*1024, "Chat event batch exceeds 128 KiB")
     _require_maintenance_auth(request)
     current, elapsed = _trusted_chat_target(rec_id)
     if current is not rec:
@@ -6971,11 +6996,7 @@ async def connect_platform(request: Request):
         raise HTTPException(401, "Invalid or expired pairing code")
     if request.headers.get("content-type", "").split(";")[0].lower() != "application/json":
         raise HTTPException(415, "JSON required")
-    body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > _MAX_PLATFORM_BODY:
-            raise HTTPException(413, "Cookie session is too large")
+    body = await _bounded_request_body(request, _MAX_PLATFORM_BODY, "Cookie session is too large")
     try:
         data = json.loads(body)
         if not isinstance(data, dict) or data.get("platform") != entry["platform"]:
@@ -6985,7 +7006,7 @@ async def connect_platform(request: Request):
         if _platform_pairings.pop(key, None) is None:
             raise HTTPException(401, "Invalid or expired pairing code")
         _store_platform_session(entry["platform"], data.get("cookies"))
-    except (ValueError, TypeError, OSError) as exc:
+    except (ValueError, TypeError, OSError, RecursionError) as exc:
         # Never echo submitted cookie content, JSON parser input or file paths.
         raise HTTPException(400, "Could not store matching platform cookies; generate a new pairing code") from None
     return {"ok": True, "platform": entry["platform"], "session_stored": True}

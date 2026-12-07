@@ -32,6 +32,42 @@ def chunk(data, more=False):
 
 
 class UploadBodyLimitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_json_model_body_is_bounded_before_parse(self):
+        inner=AsyncMock(); middleware=main.UploadBodyLimitMiddleware(inner)
+        with patch.object(main,'MAX_API_BODY',128):
+            for headers, chunks in [([(b'content-type',b'application/json'),(b'content-length',b'129')],[]),
+                                     ([(b'transfer-encoding',b'chunked')],[chunk(b'x'*128,True),chunk(b'y')])]:
+                sent=await request(middleware,scope('/api/import',headers),chunks)
+                self.assertEqual(sent[0]['status'],413)
+        inner.assert_not_awaited()
+
+    async def test_bodyless_stop_bypasses_busy_intake_and_json_releases_slot(self):
+        observations=[]
+        async def inner(s,r,send):
+            observations.append((s['path'],middleware.active))
+            await r()
+        middleware=main.UploadBodyLimitMiddleware(inner,slots=1)
+        middleware.active=1
+        await request(middleware,scope('/api/channels/fixture/stop',[(b'content-length',b'0')]),[chunk(b'')])
+        self.assertEqual(observations,[('/api/channels/fixture/stop',1)])
+        self.assertEqual(middleware.active,1)
+        middleware.active=0
+        await request(middleware,scope('/api/import',[(b'content-type',b'application/json')]),[chunk(b'{}')])
+        self.assertEqual(observations[-1],('/api/import',0))
+        self.assertEqual(middleware.active,0)
+
+    async def test_streaming_capability_precedes_read_and_deadline_is_absolute(self):
+        # The real endpoint must reject an invalid pairing without reading.
+        sent=await request(main.app,scope('/api/platform-accounts/connect',[(b'content-type',b'application/json')]),[])
+        self.assertEqual(sent[0]['status'],401)
+        from starlette.requests import Request
+        async def stalled():
+            await asyncio.Event().wait()
+        with patch.object(main,'_API_BODY_TIMEOUT',.01):
+            with self.assertRaises(main.HTTPException) as error:
+                await main._bounded_request_body(Request(scope('/api/platform-accounts/connect'),stalled),128,'too large')
+        self.assertEqual(error.exception.status_code,408)
+
     async def test_declared_oversize_and_ambiguous_framing_never_read(self):
         inner=AsyncMock(); middleware=main.UploadBodyLimitMiddleware(inner)
         for headers, status in [([(b'content-length',b'99999999')],413),
