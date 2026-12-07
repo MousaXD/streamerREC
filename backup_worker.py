@@ -23,7 +23,13 @@ from recording_library import MEDIA_SUFFIXES
 from offline_transcription import configured_engine, transcribe_file
 
 MAX_REQUEST = 16 * 1024 * 1024
+MAX_RESPONSE = 20 * 1024 * 1024
 REQUEST_READ_TIMEOUT = 30
+BUSY_REPLY_TIMEOUT = .1
+BROWSE_SCAN_LIMIT = 10000
+BROWSE_SCAN_TIMEOUT = 10
+CATALOG_SCAN_LIMIT = 500000
+CATALOG_SCAN_TIMEOUT = 120
 MAX_STAT_OUTPUT = 64 * 1024
 MAX_CATALOG_OUTPUT = 32 * 1024 * 1024
 MAX_REMOTE_RANGE = 4 * 1024 * 1024
@@ -302,8 +308,13 @@ class BackupWorker:
             return {'path': None, 'parent': None, 'selectable': False, 'folders': roots}
         path, root = self.browse_path(value, show_hidden)
         folders = []
+        truncated = False
+        deadline=time.monotonic()+BROWSE_SCAN_TIMEOUT
         with os.scandir(path) as entries:
-            for entry in entries:
+            for scanned,entry in enumerate(entries):
+                if scanned>=BROWSE_SCAN_LIMIT or time.monotonic()>=deadline:
+                    truncated=True
+                    break
                 if (not show_hidden and entry.name.startswith('.')) or any(ord(c) < 32 for c in entry.name):
                     continue
                 try:
@@ -321,7 +332,7 @@ class BackupWorker:
         except (ValueError, OSError):
             pass
         return {'path': str(path), 'parent': str(path.parent) if path != root else None,
-                'selectable': selectable, 'folders': folders[:1000], 'truncated': len(folders) > 1000,
+                'selectable': selectable, 'folders': folders[:1000], 'truncated': truncated or len(folders) > 1000,
                 'free_bytes': shutil.disk_usage(path).free if selectable else None,
                 'same_disk': path.stat().st_dev == self.root.stat().st_dev if selectable else None}
 
@@ -385,6 +396,9 @@ class BackupWorker:
                 if not stat.S_ISREG(info.st_mode) or info.st_size!=size:
                     return False
             data=json.loads(self.run('lsjson','--stat','--hash','--hash-type','MD5','--',target,timeout=90))
+            if destination.startswith('/') and (self.target_file(destination,relative)!=target
+                    or file_identity(Path(target).lstat())!=file_identity(info)):
+                return False
         except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired,RecursionError):
             return False
         if not isinstance(data,dict) or data.get('IsDir') is not False or type(data.get('Size')) is not int or data['Size']!=size:
@@ -397,6 +411,12 @@ class BackupWorker:
 
     def copy_verified(self, path, destination, relative, md5, size):
         if not self.stat_matches(destination,relative,md5,size):
+            if destination.startswith('/'):
+                # A failed verification is not proof that an object is absent.
+                # Do not retry writing to a known existing immutable object.
+                try: Path(self.target_file(destination,relative)).lstat()
+                except FileNotFoundError: pass
+                else: raise RuntimeError('Existing immutable backup could not verify; local file retained')
             self.run('copyto','--immutable','--checksum','--',str(path),self.target_file(destination,relative),timeout=7200)
         if not self.stat_matches(destination,relative,md5,size):
             raise RuntimeError('Destination could not verify size and MD5; local file retained')
@@ -411,6 +431,14 @@ class BackupWorker:
         if mtime_ns is not None and info.st_mtime_ns!=mtime_ns:
             raise RuntimeError('Mounted backup timestamp changed; manual verification required')
         return info.st_mtime_ns
+
+    def mounted_object_identity(self, destination, relative, size):
+        if not destination.startswith('/'):
+            return None
+        info=Path(self.target_file(destination,relative)).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size!=size:
+            raise RuntimeError('Mounted backup size differs; manual verification required')
+        return file_identity(info)
 
     def copy_mounted_quick(self, path, destination, relative, size, mtime_ns=None):
         # Content-addressed paths are immutable. Never overwrite an existing
@@ -449,9 +477,16 @@ class BackupWorker:
             raise ValueError('Invalid content-addressed backup paths')
 
     def _verify_target(self,ref,target):
+        try:
+            before=tuple(self.mounted_object_identity(target,ref[path],ref[size]) for path,size in (('media','bytes'),('metadata','metadata_bytes')))
+        except (OSError,RuntimeError,ValueError):
+            return False
         for path, md5, size in ((ref['media'],ref['md5'],ref['bytes']),(ref['metadata'],ref['metadata_md5'],ref['metadata_bytes'])):
             if not self.stat_matches(target,path,md5,size): return False
-        return True
+        try:
+            return before==tuple(self.mounted_object_identity(target,ref[path],ref[size]) for path,size in (('media','bytes'),('metadata','metadata_bytes')))
+        except (OSError,RuntimeError,ValueError):
+            return False
 
     def verify(self, ref):
         self.validate_receipt(ref)
@@ -494,9 +529,31 @@ class BackupWorker:
         if target.startswith('/'):
             root=Path(target)/'StreamRec'
             if root.is_symlink(): raise ValueError('Unsafe backup folder')
-            rows=((str(p.relative_to(Path(target))),p.stat().st_mtime,p.stat().st_size)
-                  for p in root.glob('*/*/*/*/recording-*.json')
-                  if not p.is_symlink() and p.resolve()==p and p.is_file())
+            # glob can materialize entire directories before yielding a row;
+            # bound every entry visited, including irrelevant files. Never
+            # report a partial scan as a complete catalog/page count.
+            scanned=0
+            deadline=time.monotonic()+CATALOG_SCAN_TIMEOUT
+            def visit(folder,depth):
+                nonlocal scanned
+                if folder.resolve()!=folder:
+                    raise ValueError('Unsafe backup folder')
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        scanned+=1
+                        if scanned>CATALOG_SCAN_LIMIT or time.monotonic()>=deadline:
+                            raise RuntimeError('Catalog scan limit reached; split destination into smaller folders')
+                        if not SAFE_PART.fullmatch(entry.name) or entry.name in ('.','..'):
+                            continue
+                        path=Path(entry.path)
+                        if depth<4:
+                            if entry.is_dir(follow_symlinks=False):
+                                yield from visit(path,depth+1)
+                        elif entry.name.startswith('recording-') and entry.name.endswith('.json'):
+                            info=entry.stat(follow_symlinks=False)
+                            if stat.S_ISREG(info.st_mode) and path.resolve()==path:
+                                yield str(path.relative_to(Path(target))),info.st_mtime,info.st_size
+            rows=visit(root,0) if root.exists() else ()
         else:
             root=target+('' if target.endswith(':') else '/')+'StreamRec'
             try:
@@ -1001,11 +1058,15 @@ class BackupWorker:
             ref=req['ref']; self.validate_receipt(ref)
             target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
             stamp=self.mounted_media_stat(target,ref['media'],ref['bytes'],ref.get('remote_mtime_ns'))
+            media_identity=self.mounted_object_identity(target,ref['media'],ref['bytes'])
+            if media_identity[3]!=stamp: raise RuntimeError('Mounted backup changed during check')
             # Only read the small JSON sidecar, never the video bytes.
             if not self.stat_matches(target,ref['metadata'],ref['metadata_md5'],ref['metadata_bytes']):
                 raise RuntimeError('Backup metadata missing or changed; sync required')
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
             self.mounted_media_stat(target,ref['media'],ref['bytes'],stamp)
+            if self.mounted_object_identity(target,ref['media'],ref['bytes'])!=media_identity:
+                raise RuntimeError('Mounted backup changed during check')
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
             return {'ref':{**ref,'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}}
         if op=='replicate': return self.replicate(req['ref'],req['destination'],req.get('destination_identity'))
@@ -1020,8 +1081,10 @@ class BackupWorker:
                 # remote object. A changed mount still invalidates the check.
                 if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
                 return {'verified':md5==ref['metadata_md5'] and len(payload)==ref['metadata_bytes']}
+            media_identity=self.mounted_object_identity(target,ref['media'],ref['bytes'])
             if op=='sync_metadata_fast':
                 stamp=self.mounted_media_stat(target,ref['media'],ref['bytes'],ref.get('remote_mtime_ns'))
+                if media_identity[3]!=stamp: raise RuntimeError('Mounted backup changed during backup')
                 # Check an existing small sidecar; reconstruct a missing one
                 # from the saved receipt and recording metadata. Neither case
                 # renews verified_at or claims a checksum of the video.
@@ -1033,9 +1096,13 @@ class BackupWorker:
             elif not self.stat_matches(target,ref['media'],ref['md5'],ref['bytes']): raise RuntimeError('Backup media could not be verified')
             relative=ref['media'].rsplit('/',1)[0]+'/recording-'+md5+'.json'
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
+            if self.mounted_object_identity(target,ref['media'],ref['bytes'])!=media_identity:
+                raise RuntimeError('Mounted backup changed during backup')
             with tempfile.NamedTemporaryFile() as f:
                 f.write(payload);f.flush();self.copy_verified(Path(f.name),target,relative,md5,len(payload))
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
+            if self.mounted_object_identity(target,ref['media'],ref['bytes'])!=media_identity:
+                raise RuntimeError('Mounted backup changed during backup')
             if op=='sync_metadata_fast':
                 self.mounted_media_stat(target,ref['media'],ref['bytes'],stamp)
                 if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
@@ -1116,11 +1183,15 @@ class BackupWorker:
                 stamp=self.copy_mounted_quick(source,target,media,before[0],expected_stamp)
             elif not reused:
                 self.copy_verified(source,target,media,md5,before[0])
+            media_identity=self.mounted_object_identity(target,media,before[0])
+            if fast and media_identity[3]!=stamp: raise RuntimeError('Mounted backup changed during backup')
             self.check_source(req['source'],source,source_identity)
             with tempfile.NamedTemporaryFile() as f:
                 f.write(payload);f.flush();self.copy_verified(Path(f.name),target,metadata,meta_md5,len(payload))
             self.check_source(req['source'],source,source_identity)
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
+            if self.mounted_object_identity(target,media,before[0])!=media_identity:
+                raise RuntimeError('Mounted backup changed during backup')
             if fast:
                 self.mounted_media_stat(target,media,before[0],stamp)
                 if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
@@ -1168,7 +1239,11 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
-            try: request.sendall(b'{"ok":false,"error":"Backup worker busy"}\n')
+            try:
+                # This runs in the accept loop, not a bounded worker thread.
+                request.settimeout(BUSY_REPLY_TIMEOUT)
+                request.sendall(b'{"ok":false,"error":"Backup worker busy"}\n')
+            except OSError: pass
             finally: self.shutdown_request(request)
             return
         try:
@@ -1250,7 +1325,14 @@ class Handler(socketserver.StreamRequestHandler):
             response={'ok':False,'error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else 'Backup operation failed'}
         try:
             self.connection.settimeout(30)
-            self.wfile.write(json.dumps(response).encode()+b'\n')
+            # Catalog metadata is bounded UTF-8 on disk. ASCII escaping can
+            # expand it beyond the bridge's frame limit despite valid input.
+            try:
+                payload=json.dumps(response,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()+b'\n'
+                if len(payload)>MAX_RESPONSE: raise ValueError('Response too large')
+            except (ValueError,TypeError,RecursionError):
+                payload=b'{"ok":false,"error":"Backup response invalid or too large"}\n'
+            self.wfile.write(payload)
         except OSError:pass
 
 

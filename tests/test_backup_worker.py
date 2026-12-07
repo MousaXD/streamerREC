@@ -81,6 +81,49 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result['workspace_files'],3)
         self.assertEqual(result['workspace_bytes'],3)
 
+    def test_browse_scan_counts_irrelevant_entries_and_reports_truncation(self):
+        with patch('backup_worker.Path.home',return_value=self.base):
+            folder=self.base/'browse';folder.mkdir()
+            for i in range(12):(folder/f'file-{i}').touch()
+            with patch('backup_worker.BROWSE_SCAN_LIMIT',3):
+                result=self.worker.browse(str(folder))
+            self.assertTrue(result['truncated'])
+            self.assertEqual(result['folders'],[])
+            self.assertFalse(self.worker.browse(str(folder))['truncated'])
+
+    def test_busy_reply_has_bounded_socket_timeout(self):
+        from unittest.mock import Mock
+        from backup_worker import BoundedBackupServer,Handler
+        with BoundedBackupServer(str(self.control/'busy.sock'),Handler) as server:
+            for _ in range(8):self.assertTrue(server.slots.acquire(blocking=False))
+            request=Mock();request.sendall.side_effect=TimeoutError('synthetic slow peer')
+            with patch.object(server,'shutdown_request') as shutdown:
+                server.process_request(request,None)
+            request.settimeout.assert_called_once_with(backup_worker.BUSY_REPLY_TIMEOUT)
+            shutdown.assert_called_once_with(request)
+
+    def test_response_utf8_frame_and_oversize_error(self):
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'response.sock'
+        def send():
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(2);client.connect(str(sock));client.sendall(b'{"op":"verify"}\n')
+                with client.makefile('rb') as stream:return stream.readline()
+        with BoundedBackupServer(str(sock),Handler) as server:
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                result={'fixture':'界'*60}
+                self.assertGreater(len(json.dumps({'ok':True,**result}).encode()),256)
+                with patch('backup_worker.MAX_RESPONSE',256),patch.object(self.worker,'execute',return_value=result):
+                    line=send();self.assertLessEqual(len(line),256)
+                    self.assertEqual(json.loads(line),{'ok':True,**result})
+                with patch('backup_worker.MAX_RESPONSE',256),patch.object(self.worker,'execute',return_value={'fixture':'x'*300}):
+                    self.assertFalse(json.loads(send())['ok'])
+            finally:server.shutdown();thread.join(3)
+
     def test_worker_status_during_concurrent_activity_and_legacy_ping(self):
         import hashlib
         import socket
@@ -448,6 +491,58 @@ class FastMountedPlaybackTests(unittest.TestCase):
         self.assertEqual(self.worker.execute({**request,'ref':{**self.ref,'metadata_bytes':self.ref['metadata_bytes']+1}}),{'verified':False})
         with self.assertRaises(ValueError):
             self.worker.execute({**request,'ref':{**self.ref,'metadata':'../foreign.json'}})
+
+    def test_catalog_budget_rejects_partial_result_including_nonmatching_files(self):
+        for i in range(12):(self.media.parent/f'irrelevant-{i}').touch()
+        with patch('backup_worker.CATALOG_SCAN_LIMIT',6):
+            with self.assertRaisesRegex(RuntimeError,'Catalog scan limit'):
+                self.worker.catalog(str(self.dest),self.ref['destination_identity'])
+        result=self.worker.catalog(str(self.dest),self.ref['destination_identity'])
+        self.assertEqual(result['total'],1)
+
+    def test_mounted_stat_rejects_checksum_report_after_file_changed(self):
+        def run(*args,**kwargs):
+            stamp=self.media.stat().st_mtime_ns
+            self.media.write_bytes(b'!'*len(self.payload))
+            os.utime(self.media,ns=(self.media.stat().st_atime_ns,stamp))
+            return json.dumps({'IsDir':False,'Size':len(self.payload),'Hashes':{'MD5':self.ref['md5']}})
+        with patch.object(self.worker,'run',side_effect=run):
+            self.assertFalse(self.worker.stat_matches(str(self.dest),self.ref['media'],self.ref['md5'],len(self.payload)))
+
+    def test_interrupted_immutable_copy_retry_does_not_rewrite_existing_file(self):
+        source=self.source/'sample.mp4';source.write_bytes(self.payload)
+        self.media.unlink()
+        def interrupted(*args,**kwargs):
+            Path(args[-1]).write_bytes(b'partial')
+            raise RuntimeError('synthetic interruption')
+        args=(source,str(self.dest),self.ref['media'],self.ref['md5'],len(self.payload))
+        with patch.object(self.worker,'run',side_effect=interrupted) as run:
+            with self.assertRaisesRegex(RuntimeError,'synthetic interruption'):self.worker.copy_verified(*args)
+            with self.assertRaisesRegex(RuntimeError,'Existing immutable backup'):self.worker.copy_verified(*args)
+        self.assertEqual(run.call_count,1)
+        self.assertEqual(self.media.read_bytes(),b'partial')
+        self.assertEqual(source.read_bytes(),self.payload)
+
+    def test_verify_rejects_media_mutation_during_metadata_check(self):
+        def stat_matches(destination,relative,md5,size):
+            if relative==self.ref['metadata']:
+                self.media.write_bytes(b'!'*len(self.payload))
+            return True
+        with patch.object(self.worker,'stat_matches',side_effect=stat_matches):
+            self.assertFalse(self.worker.verify(self.ref))
+
+    def test_metadata_sync_rejects_media_mutation_during_metadata_copy(self):
+        for op in ('sync_metadata','sync_metadata_fast'):
+            with self.subTest(op=op):
+                self.media.write_bytes(self.payload)
+                ref={**self.ref,'remote_mtime_ns':self.media.stat().st_mtime_ns}
+                def copy(*args):
+                    self.media.write_bytes(b'!'*len(self.payload))
+                    os.utime(self.media,ns=(self.media.stat().st_atime_ns,ref['remote_mtime_ns']))
+                with (patch.object(self.worker,'stat_matches',return_value=True),
+                      patch.object(self.worker,'copy_verified',side_effect=copy)):
+                    with self.assertRaisesRegex(RuntimeError,'Mounted backup changed'):
+                        self.worker.execute({'op':op,'ref':ref,'metadata':{'id':'r1','revision':1}})
 
     def test_quick_check_rejects_remount_during_final_media_stat(self):
         old=self.ref['destination_identity'];new={**old,'inode':old['inode']+1}
