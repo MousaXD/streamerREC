@@ -20,6 +20,106 @@ STREAM = {"type": "http", "method": "GET", "body": None,
 
 
 class MonitorReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hour_long_provider_outage_backs_off_without_starving_healthy_channel(self):
+        from types import SimpleNamespace
+        channels={cid:{'id':cid,'url':url,'monitoring':True} for cid,url in (
+            ('bigo','https://www.bigo.tv/fixture'),('tiktok',URL),
+            ('healthy','https://www.tiktok.com/@healthy/live'))}
+        now=10000;start_time=now;calls={cid:[] for cid in channels}
+        real_sleep=asyncio.sleep
+        async def tick(delay):
+            nonlocal now
+            self.assertEqual(delay,1)
+            await real_sleep(0)
+            now+=1
+            if now-start_time>=3600:raise asyncio.CancelledError
+        async def probe(url,**kwargs):
+            cid=next(cid for cid,ch in channels.items() if ch['url']==url)
+            calls[cid].append(now-start_time)
+            if cid=='bigo':raise main.BigoTransportError('fixture outage')
+            if cid=='healthy':status,live,ready='offline',False,False
+            elif len(calls[cid])%2:status,live,ready='unknown',False,False
+            else:status,live,ready='live',True,False
+            return {'is_live':live,'capture_ready':ready,'live_check_status':status,
+                    'viewer_count':None,'observed_at':now}
+        clock=SimpleNamespace(time=lambda:now,monotonic=lambda:now)
+        with patch.object(main,'time',clock),patch.object(main,'channels',channels), \
+             patch.object(main,'recordings',{}),patch.object(main,'_monitor_runtime',{}), \
+             patch.object(main,'_MONITOR_CONCURRENCY',2),patch.object(main,'_maintenance_enabled',return_value=False), \
+             patch.object(main,'_capture_shutdown',False),patch.object(main,'_state_load_failed',False), \
+             patch.dict(main.settings,{'monitor_interval':60,'record_on_add':False}), \
+             patch.object(main,'probe_live',side_effect=probe),patch.object(main,'_run_retention_cleanup',AsyncMock()), \
+             patch.object(main,'_start_recording_for_channel',AsyncMock()) as admit, \
+             patch.object(main.logger,'info'),patch.object(main.logger,'warning'),patch.object(main.asyncio,'sleep',side_effect=tick):
+            with self.assertRaises(asyncio.CancelledError):await main.monitor_loop()
+            for cid in ('bigo','tiktok'):
+                self.assertEqual(len(calls[cid]),7,calls[cid])
+                self.assertEqual([b-a for a,b in zip(calls[cid],calls[cid][1:])],[120,240,480,900,900,900])
+                self.assertGreater(main._monitor_runtime[cid]['probe_retry_until'],now)
+            self.assertEqual(len(calls['healthy']),60)
+            self.assertEqual([b-a for a,b in zip(calls['healthy'],calls['healthy'][1:])],[60]*59)
+            self.assertEqual(channels['bigo']['live_check_status'],'unknown')
+            self.assertEqual(main._monitor_runtime['tiktok']['last_verified_status'],'live')
+            admit.assert_not_awaited()
+
+    async def test_probe_outage_reset_preserves_other_admission_deadlines(self):
+        from types import SimpleNamespace
+        ch={'id':'c','url':URL,'monitoring':True}
+        now=10000
+        with patch.object(main,'time',SimpleNamespace(time=lambda:now,monotonic=lambda:now)), \
+             patch.object(main,'channels',{'c':ch}),patch.object(main,'recordings',{}), \
+             patch.object(main,'_monitor_runtime',{}),patch.dict(main.settings,{'monitor_interval':60}):
+            state=main._monitor_state('c',ch)
+            for i in range(4):main._note_live_evidence('c',ch,{},'unknown')
+            self.assertEqual(state['probe_retry_until'],now+900)
+            self.assertFalse(main._automatic_capture_allowed('c',ch))
+            main._monitor_request_recheck('c',ch)
+            self.assertEqual(state['due'],now+900)
+            state['capture_retry_until']=now+75;state['storage_retry_until']=now+80
+            main._monitor_note_refusal('c',ch)
+            refusal=state['refusal_until']
+            main._note_live_evidence('c',ch,{'live_check_refused':True,'live_check_refusal':{'origin':'unknown','stage':'extractor','status':429}},'unknown')
+            self.assertEqual(state['probe_failures'],4)
+            self.assertEqual(state['refusal_until'],refusal)
+            main._note_live_evidence('c',ch,{'is_live':True,'capture_ready':True},'live')
+            self.assertEqual(state['probe_retry_until'],0)
+            self.assertEqual(state['probe_failures'],0)
+            self.assertEqual(state['due'],refusal)
+            self.assertFalse(main._automatic_capture_allowed('c',ch))
+            self.assertEqual(state['capture_retry_until'],now+75)
+            self.assertEqual(state['storage_retry_until'],now+80)
+            now=refusal+1
+            main._note_live_evidence('c',ch,{},'unknown')
+            self.assertEqual(state['probe_retry_until'],now+120)
+            main._note_live_evidence('c',ch,{},'offline')
+            self.assertEqual(state['probe_retry_until'],0)
+            self.assertEqual(state['capture_retry_until'],0)
+            self.assertEqual(state['due'],now+60)
+            self.assertTrue(main._automatic_capture_allowed('c',ch))
+
+    async def test_delayed_outage_probe_cannot_backoff_newer_playable_refresh(self):
+        ch={'id':'c','url':URL,'monitoring':True}
+        entered=asyncio.Event();release=asyncio.Event()
+        async def probe(*args,**kwargs):
+            entered.set();await release.wait()
+            return {'is_live':False,'live_check_status':'unknown','viewer_count':None,'observed_at':time.time()}
+        with patch.object(main,'channels',{'c':ch}),patch.object(main,'recordings',{}), \
+             patch.object(main,'_monitor_runtime',{}),patch.object(main,'probe_live',side_effect=probe), \
+             patch.object(main,'_start_recording_for_channel',AsyncMock()) as admit:
+            state=main._monitor_state('c',ch)
+            task=asyncio.create_task(main._monitor_check('c',ch,state))
+            try:
+                await asyncio.wait_for(entered.wait(),1)
+                ch.update(last_checked=time.time()+1,is_live=True,live_check_status='live')
+                main._note_live_evidence('c',ch,{'is_live':True,'capture_ready':True},'live')
+                release.set();await asyncio.wait_for(task,1)
+                self.assertEqual(ch['live_check_status'],'live')
+                self.assertEqual(state['probe_failures'],0)
+                self.assertEqual(state['probe_retry_until'],0)
+                admit.assert_not_awaited()
+            finally:
+                if not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
+
     async def test_disk_resume_hysteresis_and_zero_reserve_fails_closed(self):
         from types import SimpleNamespace
         ch={"id":"c","url":URL,"platform":"TikTok","monitoring":True}

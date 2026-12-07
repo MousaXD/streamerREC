@@ -3530,7 +3530,12 @@ def _automatic_capture_allowed(ch_id, ch):
             or not (ch.get("monitoring", True) or settings.get("record_on_add", False))):
         return False
     state = _monitor_runtime.get(ch_id)
-    return not state or state["channel"] is not ch or max(state["refusal_until"], state.get("capture_retry_until", 0), state.get("storage_retry_until", 0)) <= time.monotonic()
+    return not state or state["channel"] is not ch or _monitor_retry_deadline(state) <= time.monotonic()
+
+
+def _monitor_retry_deadline(state):
+    return max(state["refusal_until"], state.get("capture_retry_until", 0),
+               state.get("storage_retry_until", 0), state.get("probe_retry_until", 0))
 
 
 def _monitor_state(ch_id, ch):
@@ -3558,6 +3563,24 @@ def _note_live_evidence(ch_id, ch, info, status):
         state["last_verified_at"] = time.time()
     if status == "offline":
         state.update(capture_failures=0, capture_retry_until=0)
+    # A provider outage can fail before a recorder ever starts, so the
+    # short-capture reconnect cooldown alone cannot bound these requests.
+    # Keep this streak independent of refusal and capture failures: verified
+    # room metadata without playable video is not a recovered capture path.
+    if platform_key(ch.get("url", "")) in ("bigo", "tiktok") and not info.get("live_check_refused"):
+        if status == "unknown" or (status == "live" and info.get("capture_ready") is False):
+            failures = min(8, state.get("probe_failures", 0) + 1)
+            interval = _monitor_interval()
+            delay = min(max(interval, 900), interval * 2 ** failures)
+            state.update(probe_failures=failures, probe_retry_until=time.monotonic() + delay)
+            state["due"] = max(state["due"], _monitor_retry_deadline(state))
+        elif status in ("live", "offline"):
+            was_backed_off = state.get("probe_retry_until", 0) > 0
+            state.update(probe_failures=0, probe_retry_until=0)
+            if was_backed_off:
+                # A fresh explicit refresh may recover before the automatic
+                # deadline. Drop only the outage delay, not other cooldowns.
+                state["due"] = max(_monitor_retry_deadline(state), min(state["due"], time.monotonic() + _monitor_interval()))
 
 
 def _monitor_interval():
@@ -3582,7 +3605,7 @@ def _monitor_note_refusal(ch_id, ch):
 
 def _monitor_request_recheck(ch_id, ch):
     state = _monitor_state(ch_id, ch)
-    state["due"] = max(state["refusal_until"], state.get("capture_retry_until", 0), state.get("storage_retry_until", 0), time.monotonic() + 15)
+    state["due"] = max(_monitor_retry_deadline(state), time.monotonic() + 15)
 
 
 def _monitor_note_capture_end(ch_id, ch, rec):
@@ -3637,7 +3660,7 @@ async def _monitor_check(ch_id, ch, state):
         state["duration_ms"] = round((finished - started) * 1000)
         interval = _monitor_interval()
         # Start-to-start cadence, without immediate retries after slow checks.
-        state["due"] = max(state["refusal_until"], state.get("capture_retry_until", 0), state.get("storage_retry_until", 0), started + interval, finished + 5)
+        state["due"] = max(_monitor_retry_deadline(state), started + interval, finished + 5)
         logger.info("Monitor %s: %s via %s in %dms", ch_id, ch.get("live_check_status") or "unknown",
                     state.get("check_source") or "unknown", state["duration_ms"])
 
@@ -3665,7 +3688,7 @@ async def monitor_loop():
                     if cid in pending or ch.get("recording_id"):
                         continue
                     state = _monitor_state(cid, ch)
-                    if max(state["due"], state["refusal_until"], state.get("capture_retry_until", 0), state.get("storage_retry_until", 0)) <= time.monotonic():
+                    if max(state["due"], _monitor_retry_deadline(state)) <= time.monotonic():
                         candidates.append((state["due"], cid, ch, state))
                 for _, cid, ch, state in sorted(candidates, key=lambda item: item[:2])[:max(0, _MONITOR_CONCURRENCY - len(pending))]:
                     pending[cid] = asyncio.create_task(_monitor_check(cid, ch, state))
