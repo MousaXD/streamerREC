@@ -1,6 +1,7 @@
 """A full logical snapshot must not rewrite unchanged historical rows."""
 import sqlite3
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -8,6 +9,37 @@ import state_store
 
 
 class SnapshotWriteEfficiencyTests(unittest.TestCase):
+    def test_large_snapshot_does_not_duplicate_all_serialized_payloads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            history = 'x' * (16 * 1024)
+            snapshot = {'channels': {}, 'settings': {},
+                        'recordings': {str(i): {'history': history, 'size': i} for i in range(128)}}
+            state_store.save(path, snapshot)
+            snapshot['recordings']['0']['size'] = 200
+            tracemalloc.start()
+            try:
+                state_store.save(path, snapshot)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            # Measure Python's extra allocations during save, independent of
+            # the existing in-memory library or SQLite's native page cache.
+            self.assertLess(peak, len(history) * len(snapshot['recordings']) // 2)
+            self.assertEqual(state_store.load(path), snapshot)
+
+    def test_late_encoding_failure_rolls_back_streamed_changes_and_deletions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            original = {'channels': {}, 'settings': {},
+                        'recordings': {'keep': {'size': 1}, 'remove': {'size': 2}}}
+            state_store.save(path, original)
+            changed = {'channels': {'new': {'name': 'channel'}}, 'settings': {},
+                       'recordings': {'keep': {'size': 3}, 'add': {'size': 4}, 'bad': object()}}
+            with self.assertRaises(TypeError):
+                state_store.save(path, changed)
+            self.assertEqual(state_store.load(path), original)
+
     def test_only_changed_added_and_removed_entities_are_written(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.json'

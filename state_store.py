@@ -47,16 +47,20 @@ def connect(state_file):
 
 def _save_snapshot(db, data):
     for kind in ('channels','settings','recordings'):
-        rows = [(kind, str(k), _encode(v)) for k,v in data[kind].items()]
         # Keep the full-snapshot contract, but avoid dirtying pages for every
         # historical recording when only an active recording has changed.
-        current_ids = {row[1] for row in rows}
+        entities = data[kind]
+        current_ids = {str(key) for key in entities}
         previous_ids = {row[0] for row in db.execute('SELECT id FROM entities WHERE kind=?', (kind,))}
         db.executemany('DELETE FROM entities WHERE kind=? AND id=?',
                        ((kind, key) for key in previous_ids - current_ids))
+        # Bind one encoded entity at a time. Holding all serialized recording
+        # histories at once duplicates the entire library in Python memory.
+        # A late encoding failure still rolls back the surrounding transaction.
         db.executemany('''INSERT INTO entities VALUES(?,?,?)
             ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload
-            WHERE entities.payload != excluded.payload''', rows)
+            WHERE entities.payload != excluded.payload''',
+                       ((kind, str(key), _encode(value)) for key,value in entities.items()))
     db.execute('INSERT OR REPLACE INTO revisions VALUES(1,?)', (time.time(),))
 
 def _append_signer_events(db, data, append):

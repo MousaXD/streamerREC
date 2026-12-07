@@ -108,6 +108,14 @@ FastAPI parsed multipart bodies and allocated temporary spool files before the e
 
 Validation: four new synthetic ASGI tests and all nine API security tests passed in an offline disposable runtime container. Tests cover declared/chunked oversize, malformed framing, disconnect, timeout, cancellation, concurrency, successful real multipart routing, and authentication before body admission. No production requests. No schema or image recipe change.
 
+## Second pass — stream SQLite snapshot serialization
+
+Commit identifier: `Stream entity serialization into SQLite snapshots`.
+
+Conditional UPSERT reduced disk writes in the first pass, but `_save_snapshot` still materialized a list of all encoded historical recording payloads. `state_store.py` now streams each JSON entity into executemany, keeping reconciliation, writer lock, revision, signer append and rollback semantics. No schema change.
+
+Validation: four snapshot tests passed, including bounded peak allocation and late encoding failure rollback. Old/new/old source compatibility on synthetic SQLite and job journal passed with integrity check. On 512 synthetic recordings with 400 observations each (10.6 MB encoded payload), median of three one-row saves changed from 128.66 to 112.49 ms (~12.6% lower). Separate tracemalloc peak incremental Python allocation fell from 10,777,700 to 116,883 bytes (~98.9% lower). These figures exclude the already-resident library and SQLite native memory. Full JSON export and serialization CPU still scale with total history; production latency was not measured.
+
 ## Final integration review
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.
