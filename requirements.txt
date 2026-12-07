@@ -5,3 +5,6 @@ python-multipart==0.0.34
 streamlink==8.6.3
 uvicorn[standard]==0.54.0
 curl-cffi==0.17.0
+
+# Transitive Streamlink XML dependency: vendor security fixes (2026-11-29).
+lxml==6.2.1
