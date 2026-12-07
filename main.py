@@ -4800,6 +4800,11 @@ async def _backup_monitor():
             # sweep, so an unavailable remote cannot cause a tight retry loop.
             pending = []
             for rid, rec in recordings.items():
+                # Between periodic sweeps, only newly finished, unbacked media
+                # can qualify. Avoid hashing receipt metadata and stat'ing
+                # every historical file on the frequent discovery tick.
+                if not periodic and (rec.get("backup") or rec.get("backup_error")):
+                    continue
                 if not _backup_eligible(rec) or _private_capture_indexed(rec):
                     continue
                 status = _backup_record_status(rec)

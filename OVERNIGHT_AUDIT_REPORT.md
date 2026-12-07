@@ -64,6 +64,12 @@ The canonical like sampler stores milliseconds, but binary floating-point subtra
 
 Validation: 3 new precision tests and 22 existing like, engagement and live-feature tests passed with the isolated runtime dependencies. No fabricated or live provider data was used.
 
+## Phase C — avoid expensive historical receipt scans on discovery ticks
+
+Commit identifier: `Skip historical receipt work between scheduled backup sweeps`.
+
+The 30-second discovery tick previously re-stat'ed media and regenerated metadata digests even for already-receipted and failed records that could not qualify for a fresh upload. `main.py` now skips them before eligibility and receipt status work until the periodic sweep. New completed and interrupted captures still qualify immediately; periodic retry and cleanup gates are unchanged. The regression in `tests/test_reliability_upgrade.py` counts receipt status calls and checks both the fresh and periodic job contents. All 15 reliability tests passed in isolated runtime dependencies. For a 1,000-entry historical library with no new candidates, this eliminates 1,000 unnecessary receipt status evaluations per discovery tick (operation count, not measured wall-clock throughput); the inexpensive dictionary scan remains.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.

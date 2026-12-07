@@ -98,6 +98,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             records={key:{'id':key,'status':status,'filepath':str(media)} for key,status in
                      [('finished','completed'),('disconnected','error'),('live','recording'),('finalizing','completed'),('failed','completed')]}
             records['failed']['backup_error']='Remote unavailable'
+            records['backed']={'id':'backed','status':'completed','filepath':str(media),'backup':{'verified_at':1}}
             now=__import__('time').time()
             settings={'backup_destination':'gdrive:fixture','backup_auto':True,'backup_interval_minutes':30}
             with patch.object(main,'STATE_FILE',path),patch.object(main,'BACKUP_SOCKET',socket),patch.object(main,'_backup_job',None),patch.object(main,'_backup_task',None),patch.object(main,'_backup_progress',{'last_finished':now}),patch.object(main,'settings',settings),patch.object(main,'recordings',records),patch.object(main,'channels',{}),patch.object(main,'_finalizing_ids',{'finalizing'}),patch.object(main,'HARDENED',False),patch.object(main,'_start_backup') as start:
@@ -105,7 +106,9 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                     with patch.object(main.asyncio,'sleep',side_effect=[None,asyncio.CancelledError]):
                         with self.assertRaises(asyncio.CancelledError):
                             await main._backup_monitor()
-                await tick()
+                with patch.object(main,'_backup_record_status',wraps=main._backup_record_status) as status:
+                    await tick()
+                    self.assertEqual([call.args[0]['id'] for call in status.call_args_list],['finished','disconnected'])
                 start.assert_called_once_with('sync',['finished','disconnected'],fresh_only=True)
                 start.reset_mock()
                 state_store.write_job(path,{'id':'paused','state':'paused'})
@@ -118,7 +121,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 settings['backup_auto']=True
                 main._backup_progress['last_periodic_finished']=now-3600
                 await tick()
-                start.assert_called_once_with('sync',['finished','disconnected','failed'],fresh_only=False)
+                start.assert_called_once_with('sync',['finished','disconnected','failed','backed'],fresh_only=False)
 
     async def test_quick_upload_does_not_postpone_periodic_retries(self):
         with tempfile.TemporaryDirectory() as d:
