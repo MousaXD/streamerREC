@@ -62,6 +62,55 @@ class PlaybackOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rec['playback_position'],successes[0]['seconds'])
         self.assertEqual(self.rec['playback_revision'],1)
 
+    async def test_independent_viewers_share_one_durable_commit(self):
+        for i in range(8):
+            main.recordings[str(i)]={**self.rec,'id':str(i)}
+        main.settings['pending']='preserved'
+        with patch.object(main,'_save_state_sync',wraps=main._save_state_sync) as save:
+            replies=await asyncio.gather(*(main.recording_playback(str(i),main.PlaybackPositionRequest(
+                seconds=i,expected_revision=0)) for i in range(8)))
+            save.assert_called_once_with(durable=True)
+        self.assertEqual([r['seconds'] for r in replies],list(range(8)))
+        committed=state_store.load(main.STATE_FILE)
+        self.assertEqual(committed['settings']['pending'],'preserved')
+        self.assertEqual(json.loads(main.STATE_FILE.read_text()),committed)
+        self.assertTrue(all(committed['recordings'][str(i)]['playback_revision']==1 for i in range(8)))
+
+    async def test_batch_failure_undoes_multiple_tentative_revisions(self):
+        await self.write(10,expected_revision=0)
+        before=dict(self.rec);old_export=main.STATE_FILE.read_bytes()
+        with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+            db.execute("CREATE TRIGGER fail_batch BEFORE UPDATE ON entities WHEN NEW.kind='recordings' BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        results=await asyncio.gather(self.write(20,expected_revision=1),self.write(30,expected_revision=2),
+                                     self.write(40,expected_revision=1),return_exceptions=True)
+        self.assertEqual([r.status_code for r in results],[507,507,507])
+        self.assertEqual(self.rec,before)
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['fixture'],before)
+        self.assertEqual(main.STATE_FILE.read_bytes(),old_export)
+
+    async def test_batch_fences_replaced_record_and_cancelled_request(self):
+        first=asyncio.create_task(self.write(25,expected_revision=0))
+        cancelled=asyncio.create_task(self.write(35,expected_revision=0))
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        replacement={**self.rec}
+        main.recordings['fixture']=replacement
+        with self.assertRaises(main.HTTPException) as error:await first
+        self.assertEqual(error.exception.status_code,404)
+        with self.assertRaises(asyncio.CancelledError):await cancelled
+        self.assertNotIn('playback_revision',replacement)
+        self.assertNotIn('playback_revision',self.rec)
+        self.assertFalse(main.STATE_FILE.exists())
+        self.assertEqual((await self.write(50,expected_revision=0))['playback_revision'],1)
+
+    async def test_batch_capacity_and_legacy_order(self):
+        with patch.object(main,'_PLAYBACK_BATCH_LIMIT',3),patch.object(main,'_save_state_sync',wraps=main._save_state_sync) as save:
+            replies=await asyncio.gather(*(self.write(i) for i in range(8)))
+            self.assertEqual(save.call_count,3)
+        self.assertEqual([r['playback_revision'] for r in replies],list(range(1,9)))
+        self.assertEqual([r['seconds'] for r in replies],list(range(8)))
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['fixture']['playback_position'],7)
+
     async def test_concurrent_cas_with_slow_durable_export(self):
         # Inject a small deterministic storage stall without changing actual
         # durability or relying on slow physical storage in hosted CI.

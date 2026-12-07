@@ -6825,33 +6825,93 @@ async def recording_labels(rec_id: str, req: RecordingLabelsRequest):
     return {"tags":tags, "collections":collections, "backup_status":_backup_record_status(rec)}
 
 
-@app.put("/api/recordings/{rec_id}/playback")
-async def recording_playback(rec_id: str, req: PlaybackPositionRequest):
-    rec = recordings.get(rec_id)
-    if not rec or rec.get("status") not in FINISHED or not _library_has_media_or_backup(rec):
+_PLAYBACK_BATCH_LIMIT = 16
+_playback_batch = []
+_playback_batch_handle = None
+_PLAYBACK_KEYS = ("playback_position", "last_played_at", "playback_revision")
+
+
+def _stage_playback(rec_id, rec, req):
+    if (not rec or recordings.get(rec_id) is not rec or rec.get("status") not in FINISHED
+            or not _library_has_media_or_backup(rec)):
         raise HTTPException(404, "Recording not found")
     seconds=req.seconds
     duration=media_duration(rec.get("duration_seconds"))
     if not math.isfinite(seconds) or not 0<=seconds<=100*365*86400 or (duration is not None and seconds>duration+1):
         raise HTTPException(400, "Invalid playback position")
-    # The async handler has no suspension point between the comparison and
-    # durable commit. Legacy callers may omit the revision, but their writes
+    # Staging and committing a batch have no suspension point. Legacy callers
     # also invalidate outstanding conditional writes.
     revision=rec.get("playback_revision",0)
     if type(revision) is not int or not 0<=revision<2**53-1:
         raise HTTPException(507, "Invalid or exhausted playback revision")
     if req.expected_revision is not None and req.expected_revision!=revision:
         raise HTTPException(409, "Playback position changed; reopen the player before saving again")
-    keys=("playback_position","last_played_at","playback_revision")
-    old={k:rec[k] for k in keys if k in rec}
+    old={k:rec[k] for k in _PLAYBACK_KEYS if k in rec}
     rec.update(playback_position=round(min(seconds,duration) if duration is not None else seconds,2),
                last_played_at=time.time(),playback_revision=revision+1)
-    if not _save_state_sync(durable=True):
-        for k in keys:
-            if k in old: rec[k]=old[k]
-            else: rec.pop(k,None)
-        raise HTTPException(507, "Could not save playback position")
-    return {"seconds":rec["playback_position"],"last_played_at":rec["last_played_at"],"playback_revision":rec["playback_revision"]}
+    return old, {"seconds":rec["playback_position"],"last_played_at":rec["last_played_at"],"playback_revision":rec["playback_revision"]}
+
+
+def _flush_playback_batch():
+    """One durable snapshot for a bounded set of already queued requests."""
+    global _playback_batch_handle
+    if _playback_batch_handle is not None:
+        _playback_batch_handle.cancel()
+        _playback_batch_handle = None
+    pending = _playback_batch[:]
+    _playback_batch.clear()
+    staged, replies = [], []
+    for rec_id, rec, req, future in pending:
+        if future.cancelled():
+            continue
+        try:
+            old, result = _stage_playback(rec_id, rec, req)
+            staged.append((rec, old))
+        except HTTPException as exc:
+            result = exc
+        except Exception:
+            logger.exception("Could not stage playback position")
+            result = HTTPException(507, "Could not save playback position")
+        replies.append((future, result))
+    committed = not staged
+    if staged:
+        try:
+            committed = _save_state_sync(durable=True)
+        except Exception:
+            logger.exception("Could not commit playback batch")
+        if not committed:
+            # Undo in reverse order, including multiple writes to one record.
+            # A failed tentative revision must not produce a conflict response.
+            for rec, old in reversed(staged):
+                for key in _PLAYBACK_KEYS:
+                    if key in old:
+                        rec[key] = old[key]
+                    else:
+                        rec.pop(key, None)
+    for future, result in replies:
+        if future.done():
+            continue
+        if not committed and (not isinstance(result, HTTPException) or result.status_code == 409):
+            result = HTTPException(507, "Could not save playback position")
+        if isinstance(result, HTTPException):
+            future.set_exception(result)
+        else:
+            future.set_result(result)
+
+
+@app.put("/api/recordings/{rec_id}/playback")
+async def recording_playback(rec_id: str, req: PlaybackPositionRequest):
+    global _playback_batch_handle
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    _playback_batch.append((rec_id, recordings.get(rec_id), req, future))
+    # Only coalesce requests already runnable on this loop, with no timer or
+    # background persistence. A full batch flushes immediately.
+    if len(_playback_batch) >= _PLAYBACK_BATCH_LIMIT:
+        _flush_playback_batch()
+    elif _playback_batch_handle is None:
+        _playback_batch_handle = loop.call_soon(_flush_playback_batch)
+    return await future
 
 
 _thumbnail_slots = asyncio.Semaphore(1)
