@@ -30,6 +30,9 @@ SAFE_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}\Z')
 SAFE_PART = re.compile(r'[a-zA-Z0-9_.-]{1,180}\Z')
 DIGEST = re.compile(r'[0-9a-f]{32}\Z')
 WORKER_PROTOCOL_VERSION = 1
+READ_RANGE_FAST_PROTOCOL = 1
+FAST_METADATA_CACHE_LIMIT = 64
+FAST_METADATA_CACHE_TTL = 60
 STAGING_SCAN_LIMIT = 256
 STAGE_TOKEN = re.compile(r'[0-9a-f]{32}\.media\Z')
 STAGE_WORKSPACE = re.compile(r'\.restore-[a-zA-Z0-9_-]{1,64}\Z')
@@ -120,6 +123,8 @@ class BackupWorker:
     def __init__(self, root, control, executable='rclone'):
         self.root = Path(root).resolve(); self.control = Path(control).resolve(); self.executable = executable
         self.playback_cache = {}
+        self.fast_metadata_cache = {}
+        self.fast_metadata_generation = 0
         self.playback_lock = threading.Lock()
         self.remote_cache = {}
         self.playback_slots = threading.BoundedSemaphore(2)
@@ -552,15 +557,102 @@ class BackupWorker:
             with self.playback_lock:self.remote_cache.pop(key,None)
             raise
 
-    def read_range(self, ref, offset, count):
+    def read_range(self, ref, offset, count, *, fast=False):
         if not self.playback_slots.acquire(blocking=False):
             raise RuntimeError('Backup playback busy; retry')
         try:
+            if fast:
+                try:
+                    return self.local_read_fast(ref,offset,count)
+                except BaseException:
+                    # Fail closed even when validation fails before a canonical
+                    # cache key is known. Do not let an in-flight read restore
+                    # a proof invalidated by another request.
+                    with self.playback_lock:
+                        self.fast_metadata_cache.clear()
+                        self.fast_metadata_generation += 1
+                    raise
             if ref['destination'].startswith('/'):
                 return self.local_read(ref,offset,count)
             return self.remote_read(ref,offset,count)
         finally:
             self.playback_slots.release()
+
+    def read_range_fast(self, ref, offset, count):
+        return self.read_range(ref,offset,count,fast=True)
+
+    def local_read_fast(self, ref, offset, count):
+        """Explicit mounted size/timestamp/metadata check, not a video checksum.
+
+        Only the requested media bytes are read. Cache metadata verification
+        separately; never reuse the full-media cache or retry a failed quick
+        check with a checksum read.
+        """
+        if type(offset) is not int or type(count) is not int or offset<0 or not 1<=count<=512*1024:
+            raise ValueError('Invalid playback range')
+        self.validate_receipt(ref,playback=True)
+        expected=ref.get('destination_identity')
+        checked=ref.get('quick_checked_at')
+        stamp=ref.get('remote_mtime_ns')
+        destination=ref.get('destination')
+        if (not isinstance(destination,str) or not destination.startswith('/')
+                or not isinstance(expected,dict) or set(expected)!={'device','inode'}
+                or any(type(value) is not int or value<0 for value in expected.values())
+                or ref.get('verification_method')!='size_and_metadata'
+                or type(stamp) is not int or stamp<0
+                or type(checked) not in (int,float) or not 0<checked<=time.time()
+                or offset>=ref['bytes']):
+            raise ValueError('Fast playback requires a mounted quick-check receipt with destination identity and timestamp')
+        target=self.checked_destination(destination,expected)
+        media=Path(self.target_file(target,ref['media']))
+        meta=Path(self.target_file(target,ref['metadata']))
+        count=min(count,ref['bytes']-offset)
+        deadline=time.monotonic()+270
+
+        def check_paths(media_info,meta_info):
+            if (self.checked_destination(destination,expected)!=target
+                    or Path(self.target_file(target,ref['media']))!=media
+                    or Path(self.target_file(target,ref['metadata']))!=meta
+                    or file_identity(media.lstat())!=file_identity(media_info)
+                    or file_identity(meta.lstat())!=file_identity(meta_info)):
+                raise RuntimeError('Backup changed during playback')
+
+        with pinned_file(media,ref['bytes']) as (f,media_info), pinned_file(meta,ref['metadata_bytes'],limit=MAX_REQUEST) as (m,meta_info):
+            if media_info.st_mtime_ns!=stamp:
+                raise RuntimeError('Mounted backup timestamp changed; manual verification required')
+            key=(str(meta),ref['metadata_md5'],ref['metadata_bytes'],expected['device'],expected['inode'],file_identity(meta_info))
+            with self.playback_lock:
+                # Retire an earlier identity for this path, including an old
+                # destination mount identity, instead of keeping its proof.
+                for old in list(self.fast_metadata_cache):
+                    if old[0]==key[0] and old!=key:
+                        self.fast_metadata_cache.pop(old)
+                        self.fast_metadata_generation += 1
+                generation=self.fast_metadata_generation
+                verified_at=self.fast_metadata_cache.get(key)
+                if verified_at is not None and time.monotonic()-verified_at>=FAST_METADATA_CACHE_TTL:
+                    self.fast_metadata_cache.pop(key)
+                    verified_at=None
+            if verified_at is None:
+                if bounded_digest(m,ref['metadata_bytes'],deadline)!=ref['metadata_md5']:
+                    raise RuntimeError('Backup metadata checksum mismatch')
+                verified_at=time.monotonic()
+            check_paths(media_info,meta_info)
+            # pread bypasses the buffered file object's read-ahead and never
+            # requests bytes outside the explicitly bounded media range.
+            data=os.pread(f.fileno(),count,offset)
+        check_paths(media_info,meta_info)
+        if len(data)!=count:
+            raise RuntimeError('Backup changed during playback')
+        with self.playback_lock:
+            # Cache only after both pinned files, the mount and the range
+            # passed all checks. Hits keep the original verification time.
+            if (generation==self.fast_metadata_generation
+                    and time.monotonic()-verified_at<FAST_METADATA_CACHE_TTL):
+                if key not in self.fast_metadata_cache and len(self.fast_metadata_cache)>=FAST_METADATA_CACHE_LIMIT:
+                    self.fast_metadata_cache.pop(min(self.fast_metadata_cache,key=self.fast_metadata_cache.get))
+                self.fast_metadata_cache[key]=max(verified_at,self.fast_metadata_cache.get(key,verified_at))
+        return {'data':base64.b64encode(data).decode('ascii')}
 
     def local_read(self, ref, offset, count):
         """Bounded read of a checksum-verified immutable backup on a host mount."""
@@ -754,6 +846,7 @@ class BackupWorker:
             except (OSError,subprocess.SubprocessError,KeyError): raise RuntimeError('Local transcription failed') from None
             finally:self.transcription_lock.release()
         if op=='read_range': return self.read_range(req['ref'],req['offset'],req['count'])
+        if op=='read_range_fast': return self.read_range_fast(req['ref'],req['offset'],req['count'])
         if op=='validate':
             target=self.destination(req['destination'])
             if target.startswith('/'):
@@ -915,6 +1008,8 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
         with self.playback_activity_lock:
             self.playback_active += 1
         try:
+            if req.get('op')=='read_range_fast':
+                return self.worker.read_range_fast(req['ref'],req['offset'],req['count'])
             return self.worker.read_range(req['ref'],req['offset'],req['count'])
         finally:
             with self.playback_activity_lock:
@@ -949,7 +1044,8 @@ class Handler(socketserver.StreamRequestHandler):
                 # so callers never probe unsupported operations on an older
                 # worker whose execute path implicitly reaps staged files.
                 result={'busy':self.server.transfer_lock.locked(),'transfer':self.server.worker.progress(),
-                        'worker_status_protocol':WORKER_PROTOCOL_VERSION}
+                        'worker_status_protocol':WORKER_PROTOCOL_VERSION,
+                        'read_range_fast_protocol':READ_RANGE_FAST_PROTOCOL}
             elif req.get('op')=='worker_status':
                 result=self.server.worker_status()
             elif req.get('op')=='browse':
@@ -967,7 +1063,7 @@ class Handler(socketserver.StreamRequestHandler):
                     self.server.catalog_lock.release()
             elif req.get('op') in ('transcription_status','transcribe'):
                 result=self.server.worker.execute(req)
-            elif req.get('op')=='read_range':
+            elif req.get('op') in ('read_range','read_range_fast'):
                 result=self.server.read_range(req)
             else:
                 if not self.server.transfer_lock.acquire(blocking=False):

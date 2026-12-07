@@ -78,6 +78,14 @@ Commit identifier: `Check candidate storage on the local Docker daemon`.
 
 Validation: 11 candidate-build and 7 deployment-preflight mock tests passed, including inaccessible filesystem and endpoint cases. No live preflight or image build was executed. The running recorder image has a revision label that is not present in the local Git history, so it cannot currently be used as a source-verified deployment base. Do not bypass that provenance gate.
 
+## Phase E/B — bounded mounted-backup playback
+
+Commit identifier: `Stream mounted backup ranges without full-video checks in quick mode`.
+
+Mounted playback previously hashed an entire video before returning the first range and after the five-minute full-check cache expired. The new explicit worker protocol `read_range_fast` uses only the requested media range, current file size and recorded timestamp, pinned file identities, approved mount identity, and a bounded metadata digest. A separate 64-entry metadata verification cache expires after 60 seconds (no sliding expiry), invalidates on change or error, and never populates the full-media cache. The API selects this path only for bandwidth-saving mode with a current compatible quick receipt, checks worker capability by legacy-safe ping, and fails closed on missing receipt evidence or unsupported worker. Full-check mode and remote provider range behavior remain unchanged. The player explains the selected verification mode and lack of whole-video or cloud durability proof. Range headers are bounded before integer parsing.
+
+Validation: 13 fast playback and 8 worker diagnostics tests, 16 reliability API tests, and viewer browser fixture passed. Synthetic tests prove exact requested range reads, no full-video hash or rclone invocation, metadata cache reuse/expiry/invalidation, mode and receipt checks, capability mismatch, and no fallback. Real FUSE/cloud bandwidth and latency were not measured; OS or mount readahead and uninterruptible filesystem calls remain possible. Same-size, preserved-timestamp corruption is outside quick-check assurance. Host worker and recorder require coordinated upgrade.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.

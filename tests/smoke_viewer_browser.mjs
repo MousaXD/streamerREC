@@ -70,6 +70,22 @@ try {
       checks.chatFollowsMiddle=$('chatReplayRows').children.length===30&&$('chatReplayRows').firstElementChild.textContent.includes('Comment 5')&&$('chatReplayRows').lastElementChild.textContent.includes('Comment 34')&&!$('chatReplayRows').textContent.includes('Comment 35');
       delete $('playerVideo').currentTime;
       resetChatReplay();checks.chatReset=$('chatReplayPanel').hidden&&$('chatReplayRows').children.length===0&&chatRows.length===0;
+      const backed={backup:{},local_available:false,backup_playback:true};
+      const backupNotice=()=>$('playerBackup').textContent;
+      renderPlayerBackup({...backed,backup_playback_mode:'mounted_quick'},'fixture');
+      checks.quickPlayback=!$('playerBackup').hidden&&backupNotice().includes('requested video ranges and metadata only')&&backupNotice().includes('does not verify whole-video integrity or prove cloud durability')&&backupNotice().includes('no fallback to full checksum verification');
+      renderPlayerBackup({...backed,backup_playback_mode:'mounted_checksum'},'fixture');
+      checks.mountedPlayback=backupNotice().includes('full video checksum verification')&&!backupNotice().includes('Bandwidth-saving');
+      renderPlayerBackup({...backed,backup_playback_mode:'remote_checksum'},'fixture');
+      checks.remotePlayback=backupNotice().includes('provider-reported object hash verification')&&!backupNotice().includes('Mounted backup');
+      renderPlayerBackup({...backed,backup_playback:false,backup_playback_mode:null,backup_playback_blocked_reason:'Run a quick check for a current receipt.'},'fixture');
+      checks.blockedPlayback=backupNotice().includes('Backup playback unavailable: Run a quick check for a current receipt.')&&$('playerBackup').querySelector('button')?.textContent==='Manage / restore backup'&&!backupNotice().includes('Playback is available');
+      renderPlayerBackup({...backed,backup_playback:false,backup_playback_mode:null},'fixture');
+      checks.unavailablePlayback=backupNotice().includes('Restore a verified copy')&&!backupNotice().includes('checksum');
+      renderPlayerBackup(backed,'fixture');
+      checks.legacyPlayback=backupNotice().includes('Mounted files are checksum checked; remote playback uses periodic provider-reported object verification.');
+      renderPlayerBackup({...backed,local_available:true},'fixture');
+      checks.localPlayback=$('playerBackup').hidden&&!backupNotice();
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}
@@ -78,5 +94,5 @@ try {
   const result=spawnSync(process.env.CHROME_BIN||'google-chrome',['--headless','--disable-gpu','--no-sandbox','--disable-background-networking','--no-first-run','--no-default-browser-check','--user-data-dir='+join(dir,'profile'),'--window-size=1069,915','--virtual-time-budget=2000','--dump-dom',pathToFileURL(path).href],{encoding:'utf8',timeout:20000,maxBuffer:8*1024*1024});
   const checks=result.stdout?.match(/data-viewer-checks="([^"]*)"/)?.[1];
   if(result.status!==0||!result.stdout?.includes('data-viewer-smoke="PASS"')) throw Error('Browser viewer fixture failed: '+(checks||result.error||result.stderr?.slice(-500)));
-  console.log('Browser viewer layout, sparse coverage, gaps, stale and zero counts, like rates, refusal with and without samples: PASS');
+  console.log('Browser viewer layout, sparse coverage, gaps, stale and zero counts, like rates, refusal and backup playback notices: PASS');
 } finally {rmSync(dir,{recursive:true,force:true});}

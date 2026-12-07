@@ -117,7 +117,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(result['source_fingerprint'],expected.hexdigest())
                 self.assertEqual(result['busy'],{'transfer':True,'transcription':True,'playback':True})
                 self.assertEqual(result['staging']['state'],'missing')
-                self.assertEqual(send({'op':'ping'}),{'ok':True,'busy':True,'transfer':None,'worker_status_protocol':1})
+                self.assertEqual(send({'op':'ping'}),{'ok':True,'busy':True,'transfer':None,'worker_status_protocol':1,'read_range_fast_protocol':1})
             finally:
                 release.set();playback.join(5)
                 server.transfer_lock.release();self.worker.transcription_lock.release()
@@ -218,12 +218,230 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             entered.wait(timeout=3)
             with self.assertRaisesRegex(RuntimeError,'playback busy'):
                 self.worker.read_range({'destination':'/fixture'},0,1)
+            with self.assertRaisesRegex(RuntimeError,'playback busy'):
+                self.worker.read_range_fast({'destination':'/fixture'},0,1)
         finally:
             release.set()
             for thread in threads:thread.join(5)
         self.assertEqual(results,[{'data':'fixture'}]*2)
         with patch.object(self.worker,'remote_read',return_value={'data':'next'}):
             self.assertEqual(self.worker.read_range({'destination':'fixture:'},0,1),{'data':'next'})
+
+
+@unittest.skipUnless(HAS_WORKER and hasattr(os,'pread') and hasattr(os,'O_NOFOLLOW'),
+                     'Mounted fast playback requires Unix file descriptors')
+class FastMountedPlaybackTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import time
+        fixture=tempfile.TemporaryDirectory(prefix='streamrec-fast-playback-')
+        self.addCleanup(fixture.cleanup)
+        self.base=Path(fixture.name).resolve()
+        p=patch('backup_worker.Path.home',return_value=self.base);p.start();self.addCleanup(p.stop)
+        self.source=self.base/'recordings';self.source.mkdir()
+        self.control=self.base/'control';self.control.mkdir()
+        self.dest=self.base/'destination';self.dest.mkdir()
+        self.worker=BackupWorker(self.source,self.control)
+        p=patch.object(self.worker,'run',side_effect=AssertionError('No rclone commands in fast playback'));p.start();self.addCleanup(p.stop)
+        self.payload=b'fixture media'*50000
+        md5=hashlib.md5(self.payload,usedforsecurity=False).hexdigest()
+        relative='StreamRec/TikTok/fixture/r1/'+md5+'/sample.mp4'
+        self.media=self.dest/relative;self.media.parent.mkdir(parents=True)
+        self.media.write_bytes(self.payload)
+        self.ref={'destination':str(self.dest),'destination_identity':self.worker.identity(str(self.dest)),
+                  'media':relative,'md5':md5,'bytes':len(self.payload),
+                  'verification_method':'size_and_metadata','quick_checked_at':time.time(),
+                  'remote_mtime_ns':self.media.stat().st_mtime_ns}
+        metadata=self.worker.metadata_payload(self.ref,{'id':'r1'})
+        meta_md5=hashlib.md5(metadata,usedforsecurity=False).hexdigest()
+        self.meta=self.media.parent/('recording-'+meta_md5+'.json');self.meta.write_bytes(metadata)
+        self.ref.update(metadata=str(self.meta.relative_to(self.dest)),metadata_md5=meta_md5,metadata_bytes=len(metadata))
+
+    def read(self, ref=None, offset=11, count=200):
+        import base64
+        result=self.worker.execute({'op':'read_range_fast','ref':self.ref if ref is None else ref,'offset':offset,'count':count})
+        return base64.b64decode(result['data'],validate=True)
+
+    def test_only_metadata_is_hashed_and_exact_media_range_is_read(self):
+        original_digest=backup_worker.bounded_digest
+        def metadata_only(stream,size,deadline):
+            self.assertEqual(os.fstat(stream.fileno()).st_ino,self.meta.stat().st_ino)
+            self.assertEqual(size,self.ref['metadata_bytes'])
+            return original_digest(stream,size,deadline)
+        with (patch('backup_worker.bounded_digest',side_effect=metadata_only) as hashed,
+              patch('backup_worker.os.pread',wraps=os.pread) as read):
+            self.assertEqual(self.read(),self.payload[11:211])
+            self.assertEqual(self.read(offset=len(self.payload)-3),self.payload[-3:])
+            self.assertEqual([call.args[1:] for call in read.call_args_list],[(200,11),(3,len(self.payload)-3)])
+            self.assertEqual(hashed.call_count,1)
+        self.assertEqual(len(self.worker.fast_metadata_cache),1)
+        self.assertFalse(self.worker.playback_cache)
+        self.assertFalse(self.worker.remote_cache)
+
+    def test_metadata_cache_expiry_is_not_extended_by_hits(self):
+        with (patch('backup_worker.time.monotonic',return_value=100) as clock,
+              patch('backup_worker.bounded_digest',wraps=backup_worker.bounded_digest) as hashed):
+            self.read()
+            clock.return_value=159
+            self.read()
+            self.assertEqual(hashed.call_count,1)
+            clock.return_value=160
+            self.read()
+            self.assertEqual(hashed.call_count,2)
+        self.assertEqual(len(self.worker.fast_metadata_cache),1)
+        self.assertFalse(self.worker.playback_cache)
+
+    def test_metadata_cache_rechecks_replaced_inode_and_rejects_mutation(self):
+        with patch('backup_worker.bounded_digest',wraps=backup_worker.bounded_digest) as hashed:
+            self.read()
+            # Replace with identical contents but a new inode, so a fresh
+            # digest must be calculated even though the receipt is unchanged.
+            original=self.meta.read_bytes()
+            self.meta.rename(self.meta.with_name('old.json'))
+            self.meta.write_bytes(original)
+            self.read()
+            self.assertEqual(hashed.call_count,2)
+            self.assertEqual(len(self.worker.fast_metadata_cache),1)
+            self.meta.write_bytes(b'x'*len(original))
+            with self.assertRaisesRegex(RuntimeError,'metadata checksum mismatch'):self.read()
+            self.assertEqual(hashed.call_count,3)
+            self.assertFalse(self.worker.fast_metadata_cache)
+            self.meta.write_bytes(original)
+            self.read()
+            self.assertEqual(hashed.call_count,4)
+        self.assertFalse(self.worker.playback_cache)
+
+    def test_failed_cached_range_invalidates_metadata_proof(self):
+        with patch('backup_worker.bounded_digest',wraps=backup_worker.bounded_digest) as hashed:
+            self.read()
+            self.assertTrue(self.worker.fast_metadata_cache)
+            with patch('backup_worker.os.pread',return_value=b''):
+                with self.assertRaisesRegex(RuntimeError,'Backup changed during playback'):self.read()
+            self.assertEqual(hashed.call_count,1)
+            self.assertFalse(self.worker.fast_metadata_cache)
+            self.read()
+            self.assertEqual(hashed.call_count,2)
+        self.assertFalse(self.worker.playback_cache)
+
+    def test_failed_uncached_range_never_commits_metadata_proof(self):
+        with patch('backup_worker.os.pread',return_value=b''):
+            with self.assertRaisesRegex(RuntimeError,'Backup changed during playback'):self.read()
+        self.assertFalse(self.worker.fast_metadata_cache)
+        self.assertFalse(self.worker.playback_cache)
+
+    def test_fast_metadata_cache_is_bounded(self):
+        import hashlib
+        with patch('backup_worker.FAST_METADATA_CACHE_LIMIT',2):
+            for i in range(3):
+                metadata=self.worker.metadata_payload(self.ref,{'id':'r1','revision':i})
+                digest=hashlib.md5(metadata,usedforsecurity=False).hexdigest()
+                meta=self.meta.with_name('recording-'+digest+'.json')
+                meta.write_bytes(metadata)
+                self.read({**self.ref,'metadata':str(meta.relative_to(self.dest)),
+                           'metadata_md5':digest,'metadata_bytes':len(metadata)})
+                self.assertLessEqual(len(self.worker.fast_metadata_cache),2)
+        self.assertEqual(len(self.worker.fast_metadata_cache),2)
+
+    def test_inflight_success_does_not_restore_invalidated_cache(self):
+        original_read=os.pread
+        def interleaved(fd,count,offset):
+            # A second admitted request fails while the first is still in
+            # flight, after its metadata digest and before its post-checks.
+            with self.assertRaises(ValueError):self.read(offset=-1)
+            return original_read(fd,count,offset)
+        with patch('backup_worker.os.pread',side_effect=interleaved):
+            self.assertEqual(self.read(),self.payload[11:211])
+        self.assertFalse(self.worker.fast_metadata_cache)
+        self.assertFalse(self.worker.playback_cache)
+
+    def test_invalid_quick_receipt_rejected_before_destination_access(self):
+        import time
+        changes=({'destination':'fixture:folder'},{'destination_identity':None},{'destination_identity':{}},
+                 {'destination_identity':{'device':True,'inode':1}},{'verification_method':'checksum'},
+                 {'remote_mtime_ns':None},{'remote_mtime_ns':True},{'remote_mtime_ns':1.0},
+                 {'quick_checked_at':None},{'quick_checked_at':True},{'quick_checked_at':0},
+                 {'quick_checked_at':float('inf')},{'quick_checked_at':float('nan')},
+                 {'quick_checked_at':time.time()+3600},{'metadata':'../outside.json'})
+        with patch.object(self.worker,'checked_destination',side_effect=AssertionError('unexpected destination access')):
+            for change in changes:
+                with self.subTest(change=change),self.assertRaises(ValueError):self.read({**self.ref,**change})
+            for offset,count in ((True,1),(0,True),(-1,1),(0,0),(0,512*1024+1),(len(self.payload),1)):
+                with self.subTest(offset=offset,count=count),self.assertRaises(ValueError):self.read(offset=offset,count=count)
+
+    def test_changed_mount_size_timestamp_and_metadata_fail_without_media_read(self):
+        with patch('backup_worker.os.pread',side_effect=AssertionError('must fail before reading media')):
+            wrong={**self.ref['destination_identity'],'inode':self.ref['destination_identity']['inode']+1}
+            with self.assertRaisesRegex(RuntimeError,'filesystem changed'):self.read({**self.ref,'destination_identity':wrong})
+            with self.assertRaisesRegex(RuntimeError,'Invalid backup file'):self.read({**self.ref,'bytes':self.ref['bytes']+1})
+            with self.assertRaisesRegex(RuntimeError,'timestamp changed'):self.read({**self.ref,'remote_mtime_ns':self.ref['remote_mtime_ns']+1})
+            self.meta.write_bytes(b'x'*self.ref['metadata_bytes'])
+            with self.assertRaisesRegex(RuntimeError,'metadata checksum mismatch'):self.read()
+        self.assertFalse(self.worker.playback_cache)
+
+    def test_mutation_during_media_read_invalidates_pinned_files(self):
+        self.read()
+        original_read=os.pread
+        def changed(fd,count,offset):
+            result=original_read(fd,count,offset)
+            self.meta.write_bytes(b'x'*self.ref['metadata_bytes'])
+            return result
+        with patch('backup_worker.os.pread',side_effect=changed):
+            with self.assertRaisesRegex(RuntimeError,'Backup file changed'):self.read()
+        self.assertFalse(self.worker.fast_metadata_cache)
+
+    def test_mount_identity_rechecked_after_read(self):
+        self.read()
+        original_read=os.pread
+        with patch.object(self.worker,'identity',wraps=self.worker.identity) as identity:
+            def changed(fd,count,offset):
+                result=original_read(fd,count,offset)
+                identity.return_value={**self.ref['destination_identity'],'inode':self.ref['destination_identity']['inode']+1}
+                return result
+            with patch('backup_worker.os.pread',side_effect=changed):
+                with self.assertRaisesRegex(RuntimeError,'filesystem changed'):self.read()
+        self.assertFalse(self.worker.fast_metadata_cache)
+
+    def test_fast_is_explicit_and_does_not_claim_media_checksum(self):
+        # A same-size modification with restored mtime is outside the quick
+        # check's integrity guarantee. Ordinary playback must still hash it.
+        self.media.write_bytes(b'!'*self.ref['bytes'])
+        os.utime(self.media,ns=(self.media.stat().st_atime_ns,self.ref['remote_mtime_ns']))
+        self.assertEqual(self.read(),b'!'*200)
+        self.assertFalse(self.worker.playback_cache)
+        with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+            self.worker.execute({'op':'read_range','ref':self.ref,'offset':11,'count':200})
+
+    def test_fast_socket_dispatch_shares_playback_activity_not_transfer_lock(self):
+        import base64
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'fast.sock'
+        entered=threading.Event();release=threading.Event()
+        original_read=os.pread
+        def blocked(fd,count,offset):
+            entered.set();release.wait(3)
+            return original_read(fd,count,offset)
+        def send(req):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(4);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        results=[]
+        request={'op':'read_range_fast','ref':self.ref,'offset':11,'count':200}
+        with BoundedBackupServer(str(sock),Handler) as server,patch('backup_worker.os.pread',side_effect=blocked):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            playback=threading.Thread(target=lambda:results.append(send(request)),daemon=True)
+            server.transfer_lock.acquire();playback.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(send({'op':'ping'})['read_range_fast_protocol'],1)
+                self.assertEqual(send({'op':'worker_status'})['busy'],{'transfer':True,'transcription':False,'playback':True})
+            finally:
+                release.set();playback.join(4);server.transfer_lock.release()
+                try:self.assertFalse(send({'op':'worker_status'})['busy']['playback'])
+                finally:server.shutdown();thread.join(4)
+        self.assertEqual(results,[{'ok':True,'data':base64.b64encode(self.payload[11:211]).decode('ascii')}])
 
 @unittest.skipUnless(HAS_WORKER and shutil.which('rclone'),'Host worker integration requires rclone and host source')
 class WorkerTests(unittest.TestCase):

@@ -4145,21 +4145,44 @@ def _backup_metadata(rec):
     return out
 
 
-def _mounted_backup_available(rec):
+def _backup_playback_policy(rec):
     ref = rec.get("backup") or {}
-    return (not _library_media_path(rec) and not rec.get("backup_error")
-            and isinstance(ref.get("destination"), str) and (ref["destination"].startswith("/") or bool(re.fullmatch(r"[A-Za-z0-9_. -]+:.*",ref["destination"])))
-            and type(ref.get("bytes")) is int and ref["bytes"] > 0)
+    if (_library_media_path(rec) or rec.get("backup_error") or _private_capture_indexed(rec)
+            or not isinstance(ref.get("destination"), str)
+            or type(ref.get("bytes")) is not int or ref["bytes"] <= 0):
+        return None, None
+    if ref["destination"].startswith("/"):
+        if _fast_mounted_backup_enabled():
+            location = _backup_receipt_location(ref)
+            stamp = ref.get("remote_mtime_ns")
+            checked = ref.get("quick_checked_at")
+            if (not location or not location["identity"] or ref.get("destination_identity") != location["identity"]
+                    or ref.get("verification_method") != "size_and_metadata"
+                    or type(stamp) is not int or stamp < 0
+                    or type(checked) not in (int, float) or not 0 < checked <= time.time()):
+                return None, "Quick check the backup on the saved mounted destination before playing in bandwidth-saving mode. No full-video check will be started automatically."
+            return "mounted_quick", None
+        return "mounted_checksum", None
+    if re.fullmatch(r"[A-Za-z0-9_. -]+:.*",ref["destination"]):
+        return "remote_checksum", None
+    return None, None
+
+
+def _mounted_backup_available(rec):
+    return _backup_playback_policy(rec)[0] is not None
 
 
 async def _backup_preview(rec, request):
     ref = rec.get("backup")
+    mode, reason = _backup_playback_policy(rec)
+    if mode is None:
+        raise HTTPException(409, reason or "Backup playback is unavailable")
     size = ref["bytes"]
     read_size = 512*1024 if ref["destination"].startswith("/") else 4*1024*1024
     header = request.headers.get("range")
     start, end = 0, size - 1
     if header:
-        m = re.fullmatch(r"bytes=(\d*)-(\d*)", header.strip())
+        m = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", header.strip())
         if not m or not any(m.groups()):
             raise HTTPException(416, "Invalid Range header", headers={"Content-Range": f"bytes */{size}"})
         first, last = m.groups()
@@ -4170,8 +4193,19 @@ async def _backup_preview(rec, request):
             start = max(0,size-int(last))
         if start >= size or end < start:
             raise HTTPException(416, "Requested range not satisfiable", headers={"Content-Range": f"bytes */{size}"})
+    if mode == "mounted_quick":
+        try:
+            worker = await call_backup("ping", timeout=2)
+        except RuntimeError as exc:
+            raise HTTPException(503, "Host backup worker is unavailable") from exc
+        protocol = worker.get("read_range_fast_protocol")
+        if type(protocol) is not int or protocol != 1:
+            raise HTTPException(503, "Update the host backup worker for bandwidth-saving playback; no full-video check was started")
     async def read(offset, count):
-        data = await call_backup("read_range", timeout=300, ref=ref, offset=offset, count=count)
+        if rec.get("backup") is not ref or _backup_playback_policy(rec)[0] != mode:
+            raise RuntimeError("Backup playback policy or receipt changed")
+        op = "read_range_fast" if mode == "mounted_quick" else "read_range"
+        data = await call_backup(op, timeout=300, ref=ref, offset=offset, count=count)
         raw = base64.b64decode(data["data"],validate=True)
         if len(raw) != count:
             raise RuntimeError("Backup returned incomplete data")
@@ -5705,7 +5739,8 @@ async def recording_viewers(rec_id: str):
     finalizing = _recording_finalizing(rec_id, rec)
     available_path = _library_media_path(rec)
     playable = bool(available_path and not finalizing and rec.get("status") not in ("recording", "starting"))
-    backup_playback = not finalizing and _mounted_backup_available(rec)
+    backup_playback_mode, backup_playback_reason = _backup_playback_policy(rec) if not finalizing else (None, None)
+    backup_playback = backup_playback_mode is not None
     suffix = available_path.suffix if playable else Path(rec.get("filename") or "").suffix
     raw_flv = (playable or backup_playback) and suffix.lower() == ".flv"
     return {"samples": samples, "summary": viewer_summary(samples), "interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
@@ -5721,6 +5756,7 @@ async def recording_viewers(rec_id: str):
             "likes": like_analytics(rec.get("like_samples", []), rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)) if platform_key(rec.get("url") or "") == "tiktok" else None,
             "engagement": {"windows":rec.get("engagement_windows", []), "summary":summarize_engagement(rec.get("engagement_windows", [])), "source":rec.get("engagement_source","trusted_local_collector"), "input_enabled":bool(settings.get("engagement_input")), "euler_enabled":bool(settings.get("euler_enabled")), "euler_configured":bool(euler_events.read_key()), "euler_status":_euler_states.get(rec_id), "signer_enabled":settings.get("signer_enabled") is True, "signer_configured":bool(local_signer_events.read_key()) if HARDENED else False, "signer_status":_signer_recording_status(rec), "signer_blocked":_signer_block, "signer_last_accepted_at":_signer_last_accepted.get(rec_id), "signer_diagnostics":_signer_diagnostics(bool(local_signer_events.read_key()) if HARDENED else False)} if platform_key(rec.get("url") or "")=="tiktok" else None,
             "filename": rec.get("filename"), "playable": (playable or backup_playback) and not raw_flv, "backup_playback": backup_playback,
+            "backup_playback_mode": backup_playback_mode, "backup_playback_blocked_reason": backup_playback_reason,
             "raw_flv": raw_flv, "capture_interruption": "storage" if rec.get("storage_stop") else rec.get("capture_interruption"),
             "backup": rec.get("backup"), "local_available": bool(available_path),
             "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),
@@ -5869,8 +5905,11 @@ async def preview_recording(rec_id: str, request: Request):
         except (ValueError, OSError, TypeError):
             raise HTTPException(404, "File not found")
     if not fp or not Path(fp).exists():
-        if _mounted_backup_available(rec):
+        mode, reason = _backup_playback_policy(rec)
+        if mode:
             return await _backup_preview(rec, request)
+        if reason:
+            raise HTTPException(409, reason)
         raise HTTPException(404, "File not found")
     file_path = Path(fp)
     file_size = file_path.stat().st_size

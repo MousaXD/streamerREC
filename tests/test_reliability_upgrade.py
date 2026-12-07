@@ -184,6 +184,33 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),raw[10:20])
             with self.assertRaises(main.HTTPException):await main._backup_preview(rec,SimpleNamespace(headers={'range':'bytes=100-110'}))
 
+    async def test_mounted_quick_playback_never_falls_back_to_full_video_check(self):
+        import base64
+        from types import SimpleNamespace
+        root='/mnt/fixture'; identity={'device':1,'inode':2}
+        ref={'destination':root,'destination_identity':identity,'bytes':100,'verification_method':'size_and_metadata','remote_mtime_ns':123,'quick_checked_at':1}
+        rec={'id':'r','status':'completed','filename':'test.mp4','backup':ref}
+        settings={'backup_destination':root,'backup_destination_identity':identity,'backup_destination_kind':'mounted_folder','backup_fast_mounted_checks':True}
+        request=SimpleNamespace(headers={'range':'bytes=10-19'})
+        async def read(op,**kw):
+            if op=='ping':return {'read_range_fast_protocol':1}
+            self.assertEqual(op,'read_range_fast')
+            self.assertEqual((kw['offset'],kw['count']),(10,10))
+            return {'data':base64.b64encode(b'0123456789').decode()}
+        with patch.object(main,'settings',settings),patch.object(main,'call_backup',AsyncMock(side_effect=read)) as worker:
+            self.assertEqual(main._backup_playback_policy(rec),('mounted_quick',None))
+            response=await main._backup_preview(rec,request)
+            self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),b'0123456789')
+            self.assertEqual([c.args[0] for c in worker.await_args_list],['ping','read_range_fast'])
+            worker.reset_mock();worker.side_effect=None;worker.return_value={}
+            with self.assertRaises(main.HTTPException) as error:await main._backup_preview(rec,request)
+            self.assertEqual(error.exception.status_code,503)
+            self.assertEqual([c.args[0] for c in worker.await_args_list],['ping'])
+            worker.reset_mock();ref.pop('remote_mtime_ns')
+            self.assertFalse(main._mounted_backup_available(rec))
+            with self.assertRaises(main.HTTPException) as error:await main._backup_preview(rec,request)
+            self.assertEqual(error.exception.status_code,409);worker.assert_not_awaited()
+
     async def test_recovered_metadata_preserves_identity_and_rejects_unsafe_paths(self):
         from recovery import recover_record
         with tempfile.TemporaryDirectory() as d:
