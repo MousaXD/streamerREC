@@ -1,0 +1,218 @@
+"""Record canonical build identities and bounded advisory evidence, not clearance.
+
+Run on hosted CI or a dedicated runner against already built, immutable local
+image IDs. No pulls, publication, service startup, mounts or host configuration.
+Only validated public package/version pairs are sent to OSV when requested.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+import tomllib
+import urllib.request
+
+try:
+    from . import build_candidate as images
+except ImportError:
+    import build_candidate as images
+
+ID = re.compile(r'sha256:[0-9a-f]{64}')
+SHA = re.compile(r'[0-9a-f]{64}')
+NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}')
+VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.+:~!\-]{0,127}')
+MAX_OUTPUT = 2 * 1024**2
+MAX_PACKAGES = 2000
+DPKG_FORMAT = '${db:Status-Abbrev}\t${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n'
+
+
+def command(*args, timeout=30):
+    raw = subprocess.check_output(args, cwd=images.ROOT, stderr=subprocess.PIPE, timeout=timeout)
+    if len(raw) > MAX_OUTPUT:
+        raise ValueError('Inventory output exceeds limit')
+    return raw.decode('utf-8', errors='strict')
+
+
+def immutable_id(image):
+    if not ID.fullmatch(image) or command('docker', 'image', 'inspect', '--format', '{{.Id}}', image).strip() != image:
+        raise ValueError('Exact existing local image ID required')
+    return image
+
+
+def in_image(image, executable, *args):
+    return command('docker', 'run', '--rm', '--pull=never', '--network', 'none', '--read-only',
+                   '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--cpus', '1',
+                   '--memory', '512m', '--pids-limit', '64', '--entrypoint', executable, image, *args)
+
+
+def package(ecosystem, name, version):
+    if not isinstance(name, str) or not NAME.fullmatch(name) or not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise ValueError('Invalid public package identity')
+    if ecosystem not in ('PyPI', 'crates.io', 'Go') and not re.fullmatch(r'Debian:[0-9]{1,2}', ecosystem):
+        raise ValueError('Unsupported advisory ecosystem')
+    return ecosystem, name, version
+
+
+def debian_inventory(os_release, dpkg):
+    fields = dict(line.split('=', 1) for line in os_release.splitlines() if '=' in line)
+    version = fields.get('VERSION_ID', '').strip('"')
+    if fields.get('ID', '').strip('"') != 'debian' or not re.fullmatch(r'[0-9]{1,2}', version):
+        raise ValueError('Expected versioned Debian image')
+    rows = dpkg.splitlines()
+    if not rows or len(rows) > MAX_PACKAGES:
+        raise ValueError('Invalid dpkg inventory size')
+    binaries, queries = [], set()
+    for row in rows:
+        status, binary, binary_version, source, source_version = row.split('\t')
+        if not status.startswith('ii'):
+            continue
+        binary_name = binary.split(':', 1)[0]
+        package('Debian:' + version, binary_name, binary_version)
+        query = package('Debian:' + version, source or binary_name, source_version or binary_version)
+        queries.add(query)
+        binaries.append({'binary': binary, 'version': binary_version, 'source': query[1], 'source_version': query[2]})
+    if not queries:
+        raise ValueError('No installed Debian packages observed')
+    return sorted(binaries, key=lambda r: r['binary']), queries
+
+
+def digest_files(image, paths):
+    rows = in_image(image, 'sha256sum', *paths).splitlines()
+    result = {}
+    for line in rows:
+        digest, path = line.split('  ', 1)
+        if not SHA.fullmatch(digest) or path not in paths or path in result:
+            raise ValueError('Invalid image digest observation')
+        result[path] = digest
+    if set(result) != set(paths):
+        raise ValueError('Incomplete image digest observation')
+    return result
+
+
+def python_inventory(raw, lock):
+    normalize = lambda value: re.sub(r'[-_.]+', '-', value).lower()
+    installed = {}
+    rows = json.loads(raw)
+    if not isinstance(rows, list) or not rows or len(rows) > MAX_PACKAGES:
+        raise ValueError('Invalid Python inventory')
+    for name, version in rows:
+        _, name, version = package('PyPI', name, version)
+        name = normalize(name)
+        if name in installed and installed[name] != version:
+            raise ValueError('Conflicting installed Python versions')
+        installed[name] = version
+    expected = {normalize(n): v for n, v in re.findall(r'^([\w.-]+)==([^\s]+)', lock, re.M)}
+    if not expected or any(installed.get(n) != v for n, v in expected.items()):
+        raise ValueError('Installed Python packages do not match lock')
+    return {package('PyPI', n, v) for n, v in installed.items()}
+
+
+def rust_inventory(lock):
+    entries = tomllib.loads(lock)['package']
+    if not entries or len(entries) > MAX_PACKAGES:
+        raise ValueError('Invalid Cargo lock inventory')
+    return {package('crates.io', p['name'], p['version']) for p in entries
+            if p.get('source', '').startswith('registry+https://github.com/rust-lang/crates.io-index')}
+
+
+def osv_query(queries, *, fetch=None):
+    """Report checked count and matches even if a later batch is unavailable."""
+    queries = sorted(set(queries))
+    if len(queries) > MAX_PACKAGES:
+        raise ValueError('Advisory inventory exceeds limit')
+    if fetch is None:
+        def fetch(batch):
+            body = {'queries': [{'package': {'ecosystem': e, 'name': n}, 'version': v} for e, n, v in batch]}
+            req = urllib.request.Request('https://api.osv.dev/v1/querybatch', json.dumps(body).encode(),
+                                         {'Content-Type': 'application/json'})
+            with urllib.request.urlopen(req, timeout=6) as response:
+                raw = response.read(MAX_OUTPUT + 1)
+            if len(raw) > MAX_OUTPUT:
+                raise ValueError('Advisory response exceeds limit')
+            return json.loads(raw)
+    checked, matches = 0, []
+    deadline = time.monotonic() + 75
+    for i in range(0, len(queries), 50):
+        batch = queries[i:i + 50]
+        try:
+            if time.monotonic() > deadline:
+                break
+            rows = fetch(batch)['results']
+            if not isinstance(rows, list) or len(rows) != len(batch):
+                raise ValueError('Incomplete advisory response')
+            pending = []
+            for (ecosystem, name, version), result in zip(batch, rows):
+                vulns = result.get('vulns', [])
+                if not isinstance(vulns, list) or any(not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', v['id']) for v in vulns):
+                    raise ValueError('Invalid advisory response')
+                if vulns:
+                    pending.append({'ecosystem': ecosystem, 'name': name, 'version': version,
+                                    'advisories': sorted({v['id'] for v in vulns})})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            break
+        checked += len(batch)
+        matches.extend(pending)
+    return {'checked': checked, 'total': len(queries), 'complete': checked == len(queries), 'matches': matches}
+
+
+def inspect(kind, image, revision, builder=None, *, audit=False):
+    if images.revision(revision) != revision or images.git('rev-parse', 'HEAD').decode().strip() != revision:
+        raise ValueError('Exact checked-out revision required')
+    image = immutable_id(image)
+    binaries, queries = debian_inventory(in_image(image, 'cat', '/etc/os-release'),
+                                         in_image(image, 'dpkg-query', '-W', '-f=' + DPKG_FORMAT))
+    report = {'schema': 1, 'kind': kind, 'revision': revision, 'image_id': image, 'os_packages': binaries}
+    if kind == 'recorder':
+        dockerfile = images.source(revision, 'Dockerfile')
+        files, _ = images.manifest(dockerfile)
+        files.append('requirements.lock')
+        expected = {'/app/' + name: hashlib.sha256(images.source(revision, name)).hexdigest() for name in files}
+        pin = re.search(rb'^ARG YTDLP_SHA256=([0-9a-f]{64})$', dockerfile, re.M)
+        version = re.search(rb'^ARG YTDLP_VERSION=([0-9.]+)$', dockerfile, re.M)
+        if not pin or not version:
+            raise ValueError('Missing standalone yt-dlp pin')
+        expected['/usr/local/bin/yt-dlp'] = pin[1].decode()
+        if digest_files(image, list(expected)) != expected:
+            raise ValueError('Recorder image source or standalone binary differs from committed inputs')
+        report['verified_file_sha256'] = expected
+        raw = in_image(image, 'python', '-c', 'import importlib.metadata as m,json; print(json.dumps([(d.metadata["Name"],d.version) for d in m.distributions()]))')
+        queries |= python_inventory(raw, images.source(revision, 'requirements.lock').decode())
+        queries.add(package('PyPI', 'yt-dlp', version[1].decode()))
+    elif kind == 'signer':
+        builder = immutable_id(builder or '')
+        lock = images.source(revision, 'signer/Cargo.lock')
+        binary = '/src/target/release/ttl-live-api'
+        built = digest_files(builder, ['/src/Cargo.lock', binary])
+        if built['/src/Cargo.lock'] != hashlib.sha256(lock).hexdigest():
+            raise ValueError('Signer builder lock differs from committed inputs')
+        installed = digest_files(image, ['/usr/local/bin/ttl-live-api'])
+        if installed['/usr/local/bin/ttl-live-api'] != built[binary]:
+            raise ValueError('Signer runtime binary differs from verified builder output')
+        report.update(builder_image_id=builder, verified_file_sha256=installed, builder_file_sha256=built)
+        queries |= rust_inventory(lock.decode())
+    else:
+        raise ValueError('Unknown image kind')
+    report['public_package_versions'] = sorted(queries)
+    report['osv'] = osv_query(queries) if audit else {'checked': 0, 'total': len(queries), 'complete': False, 'matches': []}
+    report['limitations'] = 'Not a full SBOM, signature, reproducible-build proof, registry manifest digest, or security clearance. Cargo lock includes non-runtime crates; bundled native components and reachability need separate review.'
+    return report
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--kind', choices=('recorder', 'signer'), required=True)
+    p.add_argument('--image', required=True)
+    p.add_argument('--revision', required=True)
+    p.add_argument('--builder-image')
+    p.add_argument('--osv', action='store_true')
+    args = p.parse_args()
+    print(json.dumps(inspect(args.kind, args.image, args.revision, args.builder_image, audit=args.osv),
+                     ensure_ascii=True, sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()

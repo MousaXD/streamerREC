@@ -70,6 +70,12 @@ jobs:
       - name: Docker build
         run: docker build -t streamerrec-bigo-audit .
 
+      - name: Canonical recorder identity and package advisory inventory
+        timeout-minutes: 4
+        run: |
+          python3 scripts/audit_runtime_inventory.py --kind recorder --revision "$GITHUB_SHA" \
+            --image "$(docker image inspect --format '{{.Id}}' streamerrec-bigo-audit)" --osv
+
       - name: Offline full regression suite
         run: |
           set -euo pipefail
@@ -167,6 +173,13 @@ jobs:
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --entrypoint /usr/local/bin/ttl-live-api streamrec-signer:ci --help
           bash scripts/check_signer_runtime.sh "$(docker image inspect --format '{{.Id}}' streamrec-signer:ci)"
+
+      - name: Canonical signer identity and package advisory inventory
+        timeout-minutes: 4
+        run: |
+          python3 scripts/audit_runtime_inventory.py --kind signer --revision "$GITHUB_SHA" \
+            --image "$(docker image inspect --format '{{.Id}}' streamrec-signer:ci)" \
+            --builder-image "$(docker image inspect --format '{{.Id}}' streamrec-signer-builder:ci)" --osv
 
   test-windows:
     needs: source-review
