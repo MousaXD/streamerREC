@@ -46,18 +46,31 @@ jobs:
       - name: Compile Python
         run: python -m compileall -q -x '(^|/)(\.git|\.venv|__pycache__)(/|$)' .
 
-      - name: Host backup worker integration (local files only)
+      - name: Install hosted worker fixture dependencies
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y rclone ffmpeg
+          # Bound repository failures independently of test execution. No
+          # partial dependency install or skipped tests count as success.
+          sudo timeout --kill-after=10s 120s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          sudo timeout --kill-after=10s 150s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y rclone ffmpeg
           ffmpeg -version
           ffprobe -version
+          rclone version
+
+      - name: Host backup worker integration (local files only)
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
           fixture=$(mktemp -d)
           trap 'rm -rf -- "$fixture"' EXIT
+          mkdir "$fixture/home" "$fixture/tmp"
           touch "$fixture/rclone.conf"
           chmod 600 "$fixture/rclone.conf"
-          RCLONE_CONFIG="$fixture/rclone.conf" python -m unittest discover -s tests -p 'test_backup_worker.py' -v
+          sudo unshare --net -- bash -ec 'ip link set lo up; exec setpriv --reuid "$1" --regid "$2" --clear-groups -- "${@:3}"' bash \
+            "$(id -u)" "$(id -g)" env HOME="$fixture/home" TMPDIR="$fixture/tmp" \
+            RCLONE_CONFIG="$fixture/rclone.conf" PYTHONDONTWRITEBYTECODE=1 \
+            "$(command -v python)" -m unittest discover -s tests -p 'test_backup_worker.py' -v
 
       - name: Unified deployment configuration and installer fixtures
         run: |
