@@ -100,6 +100,14 @@ Commit identifier: `Exercise viewer HTTP status validation in offline media smok
 
 The complete offline recording smoke recorded and finalized real synthetic MP4 but failed its expected room-info/likes assertions. The fixture curl executable supplied JSON without the HTTP/proxy status emitted by curl's `--write-out`; the existing production probe correctly rejected this incomplete evidence and fell back to yt-dlp. `tests/smoke_live_features.py` now emits the successful synthetic status and timing fields. No production probe, refusal handling or test assertion was relaxed. Rerun passed pairing/replay protection, actual FFmpeg recording, concurrent viewer and like observations, authenticated range playback, drain with active media, restart persistence and generation-matched release. No external provider contacted.
 
+## Second pass — bounded multipart intake
+
+Commit identifier: `Bound multipart upload intake before parsing`.
+
+FastAPI parsed multipart bodies and allocated temporary spool files before the endpoint-level file limits could run. `main.py` now places an ASGI upload admission guard inside authentication and trusted-host checks. Cookie, avatar and platform uploads accept at most their existing file limit plus 64 KiB multipart overhead. Declared over-limit or ambiguous lengths are rejected before reading; chunked bodies are counted, with four concurrent admissions and a 30-second intake deadline. Complete bounded bodies are replayed to the parser; rejected/disconnected bodies never reach it. The same guard limits other API multipart content. The existing file limits still apply. This deliberately trades a bounded in-memory copy for preventing parser spool allocation on rejected bodies; it is not a general JSON-body cap or a complete HTTP server resource limit. Slow legitimate uploads may need retrying.
+
+Validation: four new synthetic ASGI tests and all nine API security tests passed in an offline disposable runtime container. Tests cover declared/chunked oversize, malformed framing, disconnect, timeout, cancellation, concurrency, successful real multipart routing, and authentication before body admission. No production requests. No schema or image recipe change.
+
 ## Final integration review
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.

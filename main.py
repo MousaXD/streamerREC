@@ -323,6 +323,91 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return response
 
 
+MAX_COOKIES_SIZE = 5 * 1024 * 1024
+MAX_AVATAR_SIZE = 2 * 1024 * 1024
+MAX_PLATFORM_UPLOAD_SIZE = 1024 * 1024
+_MULTIPART_OVERHEAD = 64 * 1024
+
+
+class UploadBodyLimitMiddleware:
+    """Bound multipart intake before FastAPI can allocate parser spool files.
+
+    Buffer only admitted, size-limited upload bodies; a complete body is handed
+    to the parser or rejected before parsing. This avoids leaking temporary
+    files when a streaming limit interrupts a multipart parser mid-file.
+    """
+    def __init__(self, app, *, slots=4, timeout=30):
+        self.app = app
+        self.slots = slots
+        self.timeout = timeout
+        self.active = 0
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/api/"):
+            return await self.app(scope, receive, send)
+        path = scope["path"].rstrip("/")
+        headers = scope.get("headers", [])
+        limits = {"/api/cookies/upload": MAX_COOKIES_SIZE, "/api/account/avatar": MAX_AVATAR_SIZE}
+        limit = limits.get(path)
+        if re.fullmatch(r"/api/platform-accounts/[^/]+/upload", path):
+            limit = MAX_PLATFORM_UPLOAD_SIZE
+        if limit is None:
+            if not any(k.lower() == b"content-type" and v.split(b";", 1)[0].strip().lower() == b"multipart/form-data" for k, v in headers):
+                return await self.app(scope, receive, send)
+            limit = MAX_COOKIES_SIZE
+        limit += _MULTIPART_OVERHEAD
+
+        async def reject(status, detail):
+            # Do not drain arbitrarily large or slow rejected uploads.
+            extra = {"Connection": "close"} if scope.get("http_version") in ("1.0", "1.1") else {}
+            await JSONResponse({"detail": detail}, status_code=status, headers=extra)(scope, receive, send)
+
+        lengths = [v for k, v in headers if k.lower() == b"content-length"]
+        if lengths and (len(lengths) != 1 or not re.fullmatch(rb"[0-9]{1,20}", lengths[0])
+                        or any(k.lower() == b"transfer-encoding" for k, _ in headers)):
+            return await reject(400, "Invalid upload content length")
+        declared = int(lengths[0]) if lengths else None
+        if declared is not None and declared > limit:
+            return await reject(413, "Upload body is too large")
+        if self.active >= self.slots:
+            return await reject(429, "Too many concurrent uploads; retry later")
+        self.active += 1
+        try:
+            body = bytearray()
+            try:
+                async with asyncio.timeout(self.timeout):
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.disconnect":
+                            return
+                        chunk = message.get("body", b"")
+                        if len(body) + len(chunk) > limit:
+                            return await reject(413, "Upload body is too large")
+                        body.extend(chunk)
+                        if not message.get("more_body", False):
+                            break
+            except TimeoutError:
+                return await reject(408, "Upload body timed out")
+            if declared is not None and len(body) != declared:
+                return await reject(400, "Upload content length mismatch")
+            payload = bytes(body)
+            del body
+
+            async def replay():
+                nonlocal payload
+                if payload is not None:
+                    data, payload = payload, None
+                    return {"type": "http.request", "body": data, "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay, send)
+        finally:
+            self.active -= 1
+
+
+# Authentication is outermost (apart from the trusted-host check), so rejected
+# sessions cannot occupy the upload admission pool or force body buffering.
+app.add_middleware(UploadBodyLimitMiddleware)
 app.add_middleware(AuthMiddleware)
 if HARDENED:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -6631,9 +6716,6 @@ async def test_webhook():
 
 # ── Cookies endpoints ─────────────────────────────────────────────────────────
 
-MAX_COOKIES_SIZE = 5 * 1024 * 1024   # 5 MiB — cookies files are tiny in practice
-
-
 @app.post("/api/cookies/upload")
 async def upload_cookies(file: UploadFile = File(...)):
     content = await file.read(MAX_COOKIES_SIZE + 1)
@@ -6824,8 +6906,8 @@ async def connect_platform(request: Request):
 async def upload_platform_session(platform: str, file: UploadFile = File(...)):
     if platform not in PLATFORMS:
         raise HTTPException(400, "Unsupported platform")
-    data = await file.read(1024 * 1024 + 1)
-    if len(data) > 1024 * 1024:
+    data = await file.read(MAX_PLATFORM_UPLOAD_SIZE + 1)
+    if len(data) > MAX_PLATFORM_UPLOAD_SIZE:
         raise HTTPException(413, "Cookie file is too large")
     try:
         _store_platform_session(platform, parse_netscape_cookies(data.decode("utf-8-sig")))
@@ -7484,7 +7566,6 @@ async def import_config(req: ImportRequest):
 # lives in the private recordings dir on Windows.
 
 PBKDF2_ITERATIONS = 200_000
-MAX_AVATAR_SIZE   = 2 * 1024 * 1024   # 2 MiB
 _AVATAR_MIME = {
     ".png":  "image/png",
     ".jpg":  "image/jpeg",
