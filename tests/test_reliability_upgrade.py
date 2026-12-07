@@ -91,6 +91,49 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(state_store,'jobs',side_effect=sqlite3.OperationalError('fixture journal failure')):
                     self.assertFalse(main._automatic_backup_ready())
 
+    async def test_new_finished_recordings_bypass_cooldown_but_not_safety_gates(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json';socket=Path(d)/'worker.sock';socket.touch()
+            media=Path(d)/'sample.mp4';media.write_bytes(b'fixture')
+            records={key:{'id':key,'status':status,'filepath':str(media)} for key,status in
+                     [('finished','completed'),('disconnected','error'),('live','recording'),('finalizing','completed'),('failed','completed')]}
+            records['failed']['backup_error']='Remote unavailable'
+            now=__import__('time').time()
+            settings={'backup_destination':'gdrive:fixture','backup_auto':True,'backup_interval_minutes':30}
+            with patch.object(main,'STATE_FILE',path),patch.object(main,'BACKUP_SOCKET',socket),patch.object(main,'_backup_job',None),patch.object(main,'_backup_task',None),patch.object(main,'_backup_progress',{'last_finished':now}),patch.object(main,'settings',settings),patch.object(main,'recordings',records),patch.object(main,'channels',{}),patch.object(main,'_finalizing_ids',{'finalizing'}),patch.object(main,'HARDENED',False),patch.object(main,'_start_backup') as start:
+                async def tick():
+                    with patch.object(main.asyncio,'sleep',side_effect=[None,asyncio.CancelledError]):
+                        with self.assertRaises(asyncio.CancelledError):
+                            await main._backup_monitor()
+                await tick()
+                start.assert_called_once_with('sync',['finished','disconnected'],fresh_only=True)
+                start.reset_mock()
+                state_store.write_job(path,{'id':'paused','state':'paused'})
+                await tick()
+                start.assert_not_called()
+                state_store.write_job(path,{'id':'paused','state':'cancelled'})
+                settings['backup_auto']=False
+                await tick()
+                start.assert_not_called()
+                settings['backup_auto']=True
+                main._backup_progress['last_periodic_finished']=now-3600
+                await tick()
+                start.assert_called_once_with('sync',['finished','disconnected','failed'],fresh_only=False)
+
+    async def test_quick_upload_does_not_postpone_periodic_retries(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json';socket=Path(d)/'worker.sock';socket.touch()
+            rec={'id':'r','status':'completed','bytes':100}
+            before=__import__('time').time()-60
+            progress={'last_finished':before}
+            with patch.object(main,'STATE_FILE',path),patch.object(main,'BACKUP_SOCKET',socket),patch.object(main,'_backup_job',None),patch.object(main,'_backup_task',None),patch.object(main,'_backup_progress',progress),patch.object(main,'_backup_busy',set()),patch.object(main,'settings',{'backup_destination':'gdrive:fixture'}),patch.object(main,'recordings',{'r':rec}),patch.object(main,'_backup_one',AsyncMock(side_effect=RuntimeError('Remote unavailable'))),patch.object(main,'_save_state'),patch.object(main,'_save_state_sync',return_value=True):
+                main._start_backup('sync',['r'],fresh_only=True)
+                await main._backup_task
+                self.assertEqual(progress['last_periodic_finished'],before)
+                self.assertGreater(progress['last_finished'],before)
+                self.assertEqual(rec['backup_error'],'Remote unavailable')
+                self.assertFalse(main._backup_interval_elapsed())
+
     async def test_auto_backup_rechecks_pending_jobs_after_validation(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'state.json';socket=Path(d)/'worker.sock';socket.touch()

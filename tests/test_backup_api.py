@@ -34,6 +34,134 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         detail=await main.account_recordings(a['id']);self.assertFalse(detail['recordings'][0]['local_available']);self.assertEqual(detail['recordings'][0]['backup_status'],'backup_only')
         with self.assertRaises(main.HTTPException):await main.delete_recording('r1')
 
+    async def test_nested_destination_receipt_is_reused_without_video_copy(self):
+        root='/mnt/vault/rec'; nested=root+'/StreamRec'; identity={'device':1,'inode':2}
+        main.settings.update(backup_destination=root,backup_destination_identity={'device':1,'inode':1},
+                             backup_legacy_nested_destination={'destination':nested,'identity':identity})
+        ref={**self.ref,'destination':nested,'destination_identity':identity}
+        self.rec['backup']=ref
+        self.assertEqual(main._backup_record_status(self.rec),'verified')
+        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':ref})) as call:
+            await main._backup_one(self.rec,root,'sync')
+            self.assertEqual([c.args[0] for c in call.await_args_list],['sync_metadata'])
+        self.assertEqual(self.rec['backup']['destination'],nested)
+
+    async def test_fast_mounted_reconciliation_does_not_verify_remote_video(self):
+        root='/mnt/vault/rec'; identity={'device':1,'inode':1}
+        main.settings.update(backup_destination=root,backup_destination_identity=identity,backup_destination_kind='mounted_folder',backup_fast_mounted_checks=True)
+        ref={**self.ref,'destination':root,'destination_identity':{'device':9,'inode':9}}
+        self.rec['backup']=ref;self.rec['backup_error']='Destination filesystem changed'
+        updated={**ref,'destination_identity':identity,'verification_method':'size_and_metadata','quick_checked_at':456}
+        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':updated})) as call:
+            await main._backup_one(self.rec,root,'sync')
+            self.assertEqual([c.args[0] for c in call.await_args_list],['sync_metadata_fast'])
+        self.assertEqual(main._backup_record_status(self.rec),'quick_checked')
+        self.assertEqual(self.rec['backup']['verified_at'],123);self.assertTrue(self.media.exists())
+        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':updated})) as call:
+            await main._backup_one(self.rec,root,'check')
+            self.assertEqual([c.args[0] for c in call.await_args_list],['check_fast'])
+        self.assertEqual(main._backup_record_status(self.rec),'quick_checked')
+        with patch.object(main,'call_backup',AsyncMock()) as call:
+            with self.assertRaisesRegex(RuntimeError,'Explicit mounted removal confirmation required'):
+                await main._backup_one(self.rec,root,'evict')
+            call.assert_not_awaited()
+        self.assertTrue(self.media.exists())
+        self.rec['backup']={**updated,'destination':'/mnt/unapproved'}
+        with patch.object(main,'call_backup',AsyncMock()) as call:
+            with self.assertRaisesRegex(RuntimeError,'outside approved'):
+                await main._backup_one(self.rec,root,'check')
+            call.assert_not_awaited()
+
+    def quick_removal_fixture(self, nested=False):
+        root='/mnt/vault/rec'; identity={'device':1,'inode':1}; legacy={'destination':root+'/StreamRec','identity':{'device':1,'inode':2}}
+        main.settings.update(backup_destination=root,backup_destination_identity=identity,backup_destination_kind='mounted_folder',backup_fast_mounted_checks=True,backup_legacy_nested_destination=legacy)
+        ref={**self.ref,'destination':legacy['destination'] if nested else root,'destination_identity':legacy['identity'] if nested else identity,
+             'verification_method':'size_and_metadata','quick_checked_at':456,'remote_mtime_ns':789}
+        self.rec['backup']=ref
+        job={'state':'running','destination':root,'destination_identity':identity,'mirrors':[],'verified_only':True,'automatic_cleanup':False,'quick_remove':True,'legacy_nested_destination':legacy}
+        return root,ref,job
+
+    async def test_quick_removal_only_checks_metadata_and_preserves_receipt(self):
+        root,ref,job=self.quick_removal_fixture(nested=True)
+        self.assertTrue(main._quick_removal_ready(self.rec))
+        updated={**ref,'quick_checked_at':999}
+        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':updated})) as call:
+            await main._backup_one(self.rec,root,'evict',eviction_job=job)
+            self.assertEqual([c.args[0] for c in call.await_args_list],['check_fast'])
+            self.assertEqual(call.await_args.kwargs['ref'],ref)
+        self.assertFalse(self.media.exists())
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],updated)
+        self.assertEqual(self.rec['viewer_samples'],[{'seconds':1,'viewers':9}])
+
+    async def test_quick_removal_failure_and_changed_policy_retain_local(self):
+        root,ref,job=self.quick_removal_fixture()
+        with patch.object(main,'call_backup',AsyncMock(side_effect=RuntimeError('size differs'))):
+            with self.assertRaisesRegex(RuntimeError,'size differs'):
+                await main._backup_one(self.rec,root,'evict',eviction_job=job)
+        self.assertTrue(self.media.exists())
+        async def cancel(op,**kwargs):
+            self.assertEqual(op,'check_fast');job['state']='cancelling';return {'ref':ref}
+        with patch.object(main,'call_backup',side_effect=cancel):
+            with self.assertRaisesRegex(RuntimeError,'Eviction policy changed'):
+                await main._backup_one(self.rec,root,'evict',eviction_job=job)
+        self.assertTrue(self.media.exists())
+        job['state']='running'; main.settings['backup_fast_mounted_checks']=False
+        with patch.object(main,'call_backup',AsyncMock()) as call:
+            with self.assertRaisesRegex(RuntimeError,'Explicit mounted removal confirmation'):
+                await main._backup_one(self.rec,root,'evict',eviction_job=job)
+            call.assert_not_awaited()
+        self.assertTrue(self.media.exists())
+
+    async def test_quick_removal_requires_explicit_confirmation_and_eligible_selection(self):
+        root,ref,job=self.quick_removal_fixture()
+        with patch.object(main,'_start_backup') as start:
+            with self.assertRaises(main.HTTPException):
+                await main.backup_bulk(main.BackupBulkRequest(ids=['r1'],action='evict',confirm_remove=True))
+            start.assert_not_called()
+            await main.backup_bulk(main.BackupBulkRequest(ids=['r1'],action='evict',confirm_remove=True,confirm_mounted_remove=True))
+            start.assert_called_once_with('evict',['r1'],verified_only=True,quick_remove=True)
+            start.reset_mock()
+            self.rec['is_favorite']=True
+            self.assertFalse(main._quick_removal_ready(self.rec))
+            with self.assertRaises(main.HTTPException):
+                await main.backup_evict('r1',confirm_mounted_remove=True)
+            start.assert_not_called()
+        self.assertTrue(self.media.exists())
+
+    async def test_quick_removal_export_failure_keeps_local(self):
+        root,ref,job=self.quick_removal_fixture()
+        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':ref})),patch.object(main,'_export_state_json',side_effect=OSError('fixture export failure')):
+            with self.assertRaisesRegex(RuntimeError,'JSON rollback export unavailable'):
+                await main._backup_one(self.rec,root,'evict',eviction_job=job)
+        self.assertTrue(self.media.exists())
+
+    async def test_remounted_backup_is_rebound_only_after_hash_verification(self):
+        root='/mnt/vault/rec'; identity={'device':1,'inode':1}
+        main.settings.update(backup_destination=root,backup_destination_identity=identity,
+                             backup_legacy_nested_destination={'destination':root+'/StreamRec','identity':{'device':1,'inode':2}})
+        ref={**self.ref,'destination':root,'destination_identity':{'device':9,'inode':9}}
+        self.rec['backup']=ref; self.rec['backup_error']='Destination filesystem changed'
+        self.media.unlink()
+        with patch.object(main,'call_backup',AsyncMock(return_value={'verified':False})) as call:
+            with self.assertRaisesRegex(RuntimeError,'no duplicate media uploaded'):
+                await main._backup_one(self.rec,root,'sync')
+            self.assertEqual([c.args[0] for c in call.await_args_list],['verify'])
+        self.assertEqual(self.rec['backup'],ref)
+        candidate={**ref,'destination_identity':identity}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'verified':True},{'ref':candidate}])) as call:
+            await main._backup_one(self.rec,root,'sync')
+            self.assertEqual([c.args[0] for c in call.await_args_list],['verify','sync_metadata'])
+        self.assertEqual(self.rec['backup']['destination_identity'],identity)
+        self.assertNotIn('backup_error',self.rec)
+
+    async def test_selecting_managed_nested_folder_is_rejected(self):
+        root='/mnt/vault/rec'; nested=root+'/StreamRec'; identity={'device':1,'inode':2}
+        self.rec['backup']={**self.ref,'destination':root}
+        with patch.object(main,'call_backup',AsyncMock(return_value={'destination':nested,'identity':identity,'kind':'mounted_folder'})):
+            with self.assertRaises(main.HTTPException) as error:
+                await main.backup_settings(main.BackupSettingsRequest(destination=nested,auto_sync=True))
+        self.assertIn('parent backup folder',error.exception.detail)
+
     async def test_failed_remote_verification_keeps_local(self):
         with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':False}])):
             with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','evict')

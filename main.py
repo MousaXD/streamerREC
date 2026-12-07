@@ -424,6 +424,8 @@ settings: dict = {
     "auto_stop_stalled": False,
     "backup_destination": "",
     "backup_destination_identity": None,
+    "backup_legacy_nested_destination": None,
+    "backup_fast_mounted_checks": False,
     "backup_auto": False,
     "backup_interval_minutes": 30,
     "backup_mirrors": [],
@@ -3852,6 +3854,7 @@ class BackupBulkRequest(BaseModel):
     ids: list[str]
     action: str
     confirm_remove: bool = False
+    confirm_mounted_remove: bool = False
 
 
 class BackupJobControl(BaseModel):
@@ -3873,6 +3876,7 @@ class BackupSettingsRequest(BaseModel):
     auto_cleanup: bool | None = None
     keep_local_days: int | None = None
     confirm_cleanup: bool = False
+    fast_mounted_checks: bool | None = None
 
 
 def _mirror_targets():
@@ -3881,6 +3885,27 @@ def _mirror_targets():
 
 def _all_receipts(rec):
     return [ref for ref in [rec.get("backup"), *rec.get("backup_copies", [])] if isinstance(ref,dict)]
+
+
+def _backup_receipt_location(ref):
+    """Only the explicitly approved parent and its historical nested folder."""
+    root = settings.get("backup_destination") or ""
+    if root and ref.get("destination") == root:
+        return {"destination": root, "identity": settings.get("backup_destination_identity")}
+    legacy = settings.get("backup_legacy_nested_destination")
+    if (root.startswith("/") and isinstance(legacy, dict)
+            and legacy.get("destination") == root.rstrip("/") + "/StreamRec"
+            and ref.get("destination") == legacy["destination"] and legacy.get("identity") is not None):
+        return legacy
+    return None
+
+
+def _fast_mounted_backup_enabled():
+    return (settings.get("backup_fast_mounted_checks") is True
+            and settings.get("backup_destination_kind") == "mounted_folder"
+            and bool(settings.get("backup_destination_identity"))
+            and (settings.get("backup_destination") or "").startswith("/")
+            and not _mirror_targets() and not settings.get("backup_auto_cleanup"))
 
 
 def _store_receipt(rec, ref, primary=False):
@@ -3915,16 +3940,18 @@ async def _sync_mirrors(rec, primary, *, targets=None):
             raise RuntimeError("Could not persist secondary backup receipt")
 
 
-def _backup_record_status(rec):
+def _backup_record_status(rec, *, ignore_working=False):
     ref = rec.get("backup")
     local = bool(_library_media_path(rec))
-    if rec.get("id") in _backup_busy:
+    if not ignore_working and rec.get("id") in _backup_busy:
         return "working"
     if rec.get("backup_error"):
         return "unverified"
     if ref:
-        if settings.get("backup_destination") and (ref.get("destination") != settings.get("backup_destination") or ref.get("destination_identity") != settings.get("backup_destination_identity")):
-            return "different_destination"
+        if settings.get("backup_destination"):
+            location = _backup_receipt_location(ref)
+            if not location or ref.get("destination_identity") != location["identity"]:
+                return "different_destination"
         try:
             import hashlib
             payload = json.dumps({"schema":1,"media":ref["media"],"md5":ref["md5"],"bytes":ref["bytes"],"recording":_backup_metadata(rec)}, ensure_ascii=False,sort_keys=True,separators=(",", ":")).encode()
@@ -3938,8 +3965,25 @@ def _backup_record_status(rec):
             other=_mirror_receipt(rec,target)
             if not other or other.get("md5")!=ref.get("md5") or other.get("metadata_md5")!=ref.get("metadata_md5"):
                 return "outdated"
+        if ref.get("verification_method") == "size_and_metadata":
+            return "quick_checked"
         return "verified" if local else "backup_only"
     return "pending" if local else "missing_media"
+
+
+def _quick_removal_ready(rec):
+    """A current receipt and unchanged local media, not proof of cloud durability."""
+    if not _fast_mounted_backup_enabled() or rec.get("is_favorite") or not _backup_eligible(rec):
+        return False
+    ref = rec.get("backup") or {}
+    local = _library_media_path(rec)
+    try:
+        return bool(local and _backup_record_status(rec, ignore_working=True) == "quick_checked"
+                    and type(ref.get("remote_mtime_ns")) is int and ref.get("quick_checked_at")
+                    and ref.get("signature") == _backup_signature(local)
+                    and ref.get("bytes") == local.stat().st_size)
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def _backup_eligible(rec):
@@ -4088,6 +4132,12 @@ def _check_eviction_policy(rec, job):
         raise EvictionPolicyChanged("Eviction policy changed; local media retained")
     if job.get("verified_only") and rec.get("is_favorite"):
         raise EvictionPolicyChanged("Favorite protected; local media retained", stop=False)
+    if job.get("quick_remove"):
+        if (not _fast_mounted_backup_enabled() or job.get("automatic_cleanup")
+                or job.get("legacy_nested_destination") != settings.get("backup_legacy_nested_destination")):
+            raise EvictionPolicyChanged("Mounted removal policy changed; local media retained")
+        if rec.get("is_favorite"):
+            raise EvictionPolicyChanged("Favorite protected; local media retained", stop=False)
     if job.get("automatic_cleanup"):
         reserve = _reserve_bytes()
         cutoff = time.time() - max(0, int(settings.get("backup_keep_local_days", 7))) * 86400
@@ -4110,6 +4160,56 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         raise RuntimeError("Recording is still active or has no media")
     local = _library_media_path(rec)
     ref = rec.get("backup")
+    quick_mode = _fast_mounted_backup_enabled()
+    if quick_mode and action == "check":
+        if not ref:
+            return
+        location = _backup_receipt_location(ref)
+        if not location:
+            raise RuntimeError("Backup outside approved mounted folders; no video downloaded")
+        if local and (not ref.get("signature") or _backup_signature(local) != ref["signature"]):
+            raise RuntimeError("Local recording signature changed; sync required")
+        candidate = {**ref, "destination_identity": location["identity"]}
+        updated = (await call_backup("check_fast", timeout=120, ref=candidate))["ref"]
+        if recordings.get(rid) is not rec or not _backup_eligible(rec) or (local and (_library_media_path(rec) != local or _backup_signature(local) != ref["signature"])):
+            raise RuntimeError("Recording changed during check")
+        _store_receipt(rec, updated, primary=True)
+        rec.pop("backup_error", None)
+        _save_state()
+        return
+    if action == "evict" and (quick_mode or (eviction_job or {}).get("quick_remove")):
+        # Only explicitly authorized manual jobs may use this weaker check.
+        # Never fall through to the full-check removal path after a mode change.
+        if not quick_mode or not eviction_job or not eviction_job.get("quick_remove"):
+            raise RuntimeError("Explicit mounted removal confirmation required; local recording retained")
+        _check_eviction_policy(rec, eviction_job)
+        if not _quick_removal_ready(rec):
+            raise EvictionPolicyChanged("Current quick-checked backup and unchanged local file required; local media retained", stop=False)
+        metadata = _backup_metadata(rec)
+        location = _backup_receipt_location(ref)
+        updated = (await call_backup("check_fast", timeout=120, ref=ref))["ref"]
+        _check_eviction_policy(rec, eviction_job)
+        if (recordings.get(rid) is not rec or not _quick_removal_ready(rec)
+                or _library_media_path(rec) != local or _backup_metadata(rec) != metadata
+                or rec.get("backup") != ref or _backup_receipt_location(ref) != location):
+            raise EvictionPolicyChanged("Recording or backup changed; local media retained", stop=False)
+        if any(updated.get(k) != ref.get(k) for k in ("destination", "destination_identity", "media", "bytes", "md5", "metadata", "metadata_md5", "metadata_bytes", "signature", "remote_mtime_ns")) or updated.get("verification_method") != "size_and_metadata":
+            raise RuntimeError("Backup receipt changed during check; local media retained")
+        prior_copies = list(rec.get("backup_copies", []))
+        _store_receipt(rec, updated, primary=True)
+        if not _save_state_sync(durable=True):
+            rec["backup"] = ref
+            rec["backup_copies"] = prior_copies
+            raise RuntimeError("Could not persist backup receipt; local media retained")
+        if not _state_export_current:
+            raise RuntimeError("JSON rollback export unavailable; local media retained")
+        _check_eviction_policy(rec, eviction_job)
+        if not _quick_removal_ready(rec) or _library_media_path(rec) != local or _backup_metadata(rec) != metadata:
+            raise EvictionPolicyChanged("Recording changed before removal; local media retained", stop=False)
+        local.unlink()
+        rec["local_removed_at"] = time.time()
+        _save_state_sync()
+        return
     if action == "evict":
         _check_eviction_policy(rec, eviction_job)
         eviction_targets = [dict(t) for t in (eviction_job.get("mirrors", []) if eviction_job is not None else _mirror_targets())]
@@ -4145,9 +4245,34 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                 except RuntimeError:
                     pass
         return
+    fast = action == "sync" and quick_mode
+    if action == "sync" and ref and (fast or settings.get("backup_legacy_nested_destination")) and (location := _backup_receipt_location(ref)):
+        # An existing copy in the approved nested tree is not a new upload.
+        # Rebind stale mount identity only after verifying both stored hashes.
+        if (not local or (ref.get("signature") and _backup_signature(local) == ref["signature"])):
+            candidate = {**ref, "destination_identity": location["identity"]}
+            if not fast and (candidate != ref or rec.get("backup_error")):
+                if not (await call_backup("verify", timeout=240, ref=candidate)).get("verified"):
+                    raise RuntimeError("Existing backup could not be verified; no duplicate media uploaded")
+            # Metadata may be stale, but there is no reason to copy the video.
+            updated = (await call_backup("sync_metadata_fast" if fast else "sync_metadata", timeout=300, ref=candidate, metadata=_backup_metadata(rec)))["ref"]
+            if recordings.get(rid) is not rec or not _backup_eligible(rec) or (local and (_library_media_path(rec) != local or _backup_signature(local) != ref["signature"])):
+                raise RuntimeError("Recording changed; existing backup retained")
+            prior_copies = list(rec.get("backup_copies", []))
+            prior_error = rec.pop("backup_error", None)
+            _store_receipt(rec, updated, primary=True)
+            if not _save_state_sync(durable=True):
+                rec["backup"] = ref
+                rec["backup_copies"] = prior_copies
+                if prior_error is not None:
+                    rec["backup_error"] = prior_error
+                raise RuntimeError("Could not persist existing backup receipt")
+            await _sync_mirrors(rec, updated)
+            return
     if action in ("sync", "evict") and local:
         metadata = _backup_metadata(rec)
-        result = await call_backup("sync", timeout=7500, destination=destination, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), metadata=metadata, prior=ref if action == "sync" else None, destination_identity=settings.get("backup_destination_identity"))
+        legacy = settings.get("backup_legacy_nested_destination") if action == "sync" else None
+        result = await call_backup("sync_fast" if fast else "sync_reuse" if legacy else "sync", timeout=7500, destination=destination, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), metadata=metadata, prior=ref if action == "sync" else None, destination_identity=settings.get("backup_destination_identity"), **({"legacy":legacy} if legacy else {}))
         if recordings.get(rid) is not rec or not _backup_eligible(rec) or _library_media_path(rec) != local or _backup_signature(local) != result["signature"]:
             raise RuntimeError("Recording changed; local media retained")
         # Freeze original ownership before deleting local data, even if the
@@ -4194,6 +4319,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         return
     if ref:
         if action == "sync" and not local:
+            if fast:
+                raise RuntimeError("Backup outside approved mounted folders; no video downloaded")
             updated=(await call_backup("sync_metadata", timeout=300, ref=ref, metadata=_backup_metadata(rec)))["ref"]
             _store_receipt(rec,updated,primary=True)
             if not _save_state_sync(durable=True):
@@ -4222,6 +4349,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                 raise RuntimeError("Secondary backup is missing, outdated or unavailable")
             copy["verified_at"]=time.time()
         ref["verified_at"] = time.time()
+        ref["verification_method"] = "checksum"
+        ref.pop("remote_mtime_ns", None)
         rec.pop("backup_error", None)
         _save_state()
     elif action == "check":
@@ -4313,7 +4442,10 @@ async def _run_backup(job):
         job["current"] = None
         job["current_file"] = None
         job["finished_at"] = time.time()
-        _backup_progress.update(running=False, current=None, last_finished=time.time(), error=job.get("error"))
+        finished = time.time()
+        if not job.get("fresh_only"):
+            _backup_progress["last_periodic_finished"] = finished
+        _backup_progress.update(running=False, current=None, last_finished=finished, error=job.get("error"))
         try:
             _journal_backup()
         except Exception:
@@ -4323,6 +4455,10 @@ async def _run_backup(job):
 def _launch_backup(job):
     global _backup_task, _backup_job
     _require_new_work_allowed()
+    if _fast_mounted_backup_enabled() and job.get("action") == "recover":
+        raise HTTPException(409, "This operation requires full video verification and is disabled in bandwidth-saving mode")
+    if job.get("action") == "evict" and (bool(job.get("quick_remove")) != _fast_mounted_backup_enabled() or (job.get("quick_remove") and (job.get("automatic_cleanup") or job.get("legacy_nested_destination") != settings.get("backup_legacy_nested_destination")))):
+        raise HTTPException(409, "Removal mode changed or not authorized; select recordings again")
     _backup_job = job
     job.update(state="running", finished_at=None, error=None)
     try:
@@ -4334,8 +4470,12 @@ def _launch_backup(job):
     _backup_task = asyncio.create_task(_run_backup(job))
 
 
-def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=False):
+def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=False, fresh_only=False, quick_remove=False):
     _require_new_work_allowed()
+    if _fast_mounted_backup_enabled() and action == "recover":
+        raise HTTPException(409, "This operation requires full video verification and is disabled in bandwidth-saving mode")
+    if action == "evict" and (bool(quick_remove) != _fast_mounted_backup_enabled() or (quick_remove and (automatic_cleanup or not verified_only))):
+        raise HTTPException(409, "Explicit mounted removal confirmation required")
     if _backup_task and not _backup_task.done():
         raise HTTPException(409, "Backup job already running")
     destination = settings.get("backup_destination", "")
@@ -4346,7 +4486,12 @@ def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=Fa
         ids=[rid for rid in ids if recordings.get(rid,{}).get("backup")]
     if not ids:
         raise HTTPException(409, "No eligible recordings")
+    if fresh_only:
+        # Keep the periodic retry/cleanup clock independent of quick uploads.
+        _backup_progress.setdefault("last_periodic_finished", _backup_progress.get("last_finished"))
     _launch_backup({"id":uuid.uuid4().hex, "action":action, "ids":ids, "destination":destination,
+                    "fresh_only":fresh_only,
+                    "quick_remove":bool(quick_remove), "legacy_nested_destination":settings.get("backup_legacy_nested_destination") if quick_remove else None,
                     "destination_identity":settings.get("backup_destination_identity"), "mirrors":_mirror_targets(), "verified_only":verified_only, "automatic_cleanup":automatic_cleanup,
                     "done":0, "succeeded":0, "failed":{}, "processed_bytes":0,
                     "total":len(ids), "total_bytes":sum(int(recordings.get(rid,{}).get("bytes") or 0) for rid in ids),
@@ -4425,17 +4570,24 @@ async def backup_bulk(req: BackupBulkRequest):
     ids = list(dict.fromkeys(req.ids))
     if req.action == "evict" and not req.confirm_remove:
         raise HTTPException(400, "Explicit local removal confirmation required")
+    quick_remove = req.action == "evict" and _fast_mounted_backup_enabled()
+    if req.action == "evict" and req.confirm_mounted_remove and not quick_remove:
+        raise HTTPException(409, "Mounted removal mode changed; refresh and select recordings again")
+    if quick_remove and not req.confirm_mounted_remove:
+        raise HTTPException(400, "Confirm the mounted backup has finished syncing to cloud storage before local removal")
     for rid in ids:
         rec = recordings.get(rid)
         if not rec or not _backup_eligible(rec):
             raise HTTPException(409, "Selection includes an unavailable or active recording")
-        if req.action == "evict" and (rec.get("is_favorite") or not _library_media_path(rec) or _backup_record_status(rec) != "verified"):
+        if quick_remove and not _quick_removal_ready(rec):
+            raise HTTPException(409, "Select only current quick-checked local copies; favorites are protected")
+        if req.action == "evict" and not quick_remove and (rec.get("is_favorite") or not _library_media_path(rec) or _backup_record_status(rec) != "verified"):
             raise HTTPException(409, "Bulk removal requires verified local media; favorites are protected")
         if req.action == "check" and not rec.get("backup"):
             raise HTTPException(409, "Verification requires an existing backup receipt")
         if req.action == "restore" and (_library_media_path(rec) or not rec.get("backup")):
             raise HTTPException(409, "Restore selection must contain backup-only recordings")
-    _start_backup(req.action, ids, verified_only=req.action == "evict")
+    _start_backup(req.action, ids, verified_only=req.action == "evict", quick_remove=quick_remove)
     return {"ok":True, "job":_job_public(_backup_job)}
 
 
@@ -4466,7 +4618,12 @@ async def backup_cleanup_plan():
     return {"recordings":rows,"bytes":sum(r["bytes"] for r in rows),"automatic_allowed":settings.get("backup_destination_kind")=="direct_cloud","enabled":bool(settings.get("backup_auto_cleanup"))}
 
 
-def _automatic_backup_ready():
+def _backup_interval_elapsed():
+    last = _backup_progress.get("last_periodic_finished", _backup_progress.get("last_finished"))
+    return time.time() - (last or 0) >= max(5, int(settings.get("backup_interval_minutes", 30))) * 60
+
+
+def _automatic_backup_ready(*, ignore_interval=False):
     if _maintenance_enabled():
         return False
     # The displayed job is only one of potentially several unfinished jobs.
@@ -4474,7 +4631,7 @@ def _automatic_backup_ready():
     pending_states = ("running", "pausing", "cancelling", "paused", "interrupted")
     if (_backup_job and _backup_job.get("state") in pending_states) or not settings.get("backup_auto") or not settings.get("backup_destination") or not BACKUP_SOCKET.exists() or (_backup_task and not _backup_task.done()):
         return False
-    if time.time() - (_backup_progress.get("last_finished") or 0) < max(5, int(settings.get("backup_interval_minutes", 30))) * 60:
+    if not ignore_interval and not _backup_interval_elapsed():
         return False
     try:
         # A zero terminal-history limit returns only unfinished entries;
@@ -4488,10 +4645,11 @@ def _automatic_backup_ready():
 async def _backup_monitor():
     while True:
         await asyncio.sleep(30)
-        if not _automatic_backup_ready():
+        if not _automatic_backup_ready(ignore_interval=True):
             continue
         try:
-            if settings.get("backup_auto_cleanup") and settings.get("backup_destination_kind")=="direct_cloud" and not _space_available():
+            periodic = _backup_interval_elapsed()
+            if periodic and settings.get("backup_auto_cleanup") and settings.get("backup_destination_kind")=="direct_cloud" and not _space_available():
                 destination=settings["backup_destination"]
                 identity=settings.get("backup_destination_identity")
                 validated=await call_backup("validate",timeout=20,destination=destination)
@@ -4504,9 +4662,18 @@ async def _backup_monitor():
                     if candidates:
                         _start_backup("evict",[r["id"] for r in candidates],verified_only=True,automatic_cleanup=True)
                         continue
-            pending=[rid for rid,rec in recordings.items() if _backup_eligible(rec) and _backup_record_status(rec) not in ("verified","backup_only")]
+            # New media must not wait for a previous job's retry interval.
+            # Failed transfers and existing receipts still use the periodic
+            # sweep, so an unavailable remote cannot cause a tight retry loop.
+            pending = []
+            for rid, rec in recordings.items():
+                if not _backup_eligible(rec):
+                    continue
+                status = _backup_record_status(rec)
+                if status == "pending" or (periodic and status not in ("verified", "backup_only", "working") and (status != "quick_checked" or not _fast_mounted_backup_enabled())):
+                    pending.append(rid)
             if pending:
-                _start_backup("sync",pending)
+                _start_backup("sync", pending, fresh_only=not periodic)
         except (HTTPException,RuntimeError,OSError):
             pass
 
@@ -4521,8 +4688,9 @@ async def backup_status():
         rows.append({"id": rec.get("id"), "filename": rec.get("filename"), "platform": meta.get("platform"),
                      "account": meta.get("account_display_name"), "username": meta.get("account_username"),
                      "bytes": rec.get("bytes", 0), "status": _backup_record_status(rec), "local_available": bool(_library_media_path(rec)),
-                     "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite"))})
-    counts = {s: sum(r["status"] == s for r in rows) for s in ("pending", "verified", "backup_only", "unverified", "working", "different_destination", "outdated")}
+                     "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite")),
+                     "quick_removal_ready": _quick_removal_ready(rec)})
+    counts = {s: sum(r["status"] == s for r in rows) for s in ("pending", "verified", "backup_only", "quick_checked", "unverified", "working", "different_destination", "outdated")}
     worker_available = BACKUP_SOCKET.exists()
     transfer=None
     if worker_available:
@@ -4532,6 +4700,8 @@ async def backup_status():
         except RuntimeError:
             worker_available = False
     return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
+            "legacy_nested_destination": settings.get("backup_legacy_nested_destination"),
+            "fast_mounted_checks": _fast_mounted_backup_enabled(),
             "job": _job_public(_backup_job),
             "mirrors": _mirror_targets(), "destination_kind": settings.get("backup_destination_kind") or ("mounted_folder" if settings.get("backup_destination","").startswith("/") else "unknown_remote"),
             "auto_cleanup":bool(settings.get("backup_auto_cleanup")),"keep_local_days":settings.get("backup_keep_local_days",7),
@@ -4571,6 +4741,22 @@ async def backup_settings(req: BackupSettingsRequest):
             target, identity = validated["destination"], validated.get("identity")
         except RuntimeError as exc:
             raise HTTPException(400, str(exc)) from None
+    # StreamRec adds this directory itself. Do not select the managed tree
+    # as a new base when its parent has historical receipts.
+    legacy = None
+    if target.startswith("/"):
+        known = {ref.get("destination") for rec in recordings.values() for ref in _all_receipts(rec)}
+        if target.endswith("/StreamRec") and target.rsplit("/", 1)[0] in known:
+            raise HTTPException(400, "Select the parent backup folder, not its managed StreamRec subfolder")
+        nested = target.rstrip("/") + "/StreamRec"
+        if nested in known:
+            try:
+                nested_result = await call_backup("validate", timeout=20, destination=nested)
+                if nested_result.get("destination") != nested or not nested_result.get("identity"):
+                    raise RuntimeError("Legacy nested backup folder could not be validated")
+                legacy = {"destination": nested, "identity": nested_result["identity"]}
+            except RuntimeError as exc:
+                raise HTTPException(400, "Existing nested backups need their original mounted folder: " + str(exc)) from None
     if _backup_task and not _backup_task.done():
         raise HTTPException(409, "Wait for the running backup to finish")
     if req.auto_sync and not target:
@@ -4596,13 +4782,18 @@ async def backup_settings(req: BackupSettingsRequest):
     if not 0<=keep_days<=3650:
         raise HTTPException(400,"Keep local days must be 0-3650")
     kind=validated.get("kind") if target else None
+    fast_checks = (settings.get("backup_fast_mounted_checks",False) and target==settings.get("backup_destination")) if req.fast_mounted_checks is None else req.fast_mounted_checks
+    if fast_checks and (kind!="mounted_folder" or not identity or mirrors or auto_cleanup):
+        if req.fast_mounted_checks is True:
+            raise HTTPException(400,"Quick checks require a mounted folder with no secondary destinations or automatic cleanup")
+        fast_checks=False
     if auto_cleanup and (not req.auto_sync or kind!="direct_cloud" or not _reserve_bytes()):
         raise HTTPException(400,"Automatic cleanup requires automatic sync, a direct cloud destination and a positive disk reserve; mounted folders are not sufficient")
     if auto_cleanup and (not settings.get("backup_auto_cleanup") or target!=settings.get("backup_destination") or identity!=settings.get("backup_destination_identity") or mirrors!=_mirror_targets() or keep_days!=settings.get("backup_keep_local_days",7)) and not req.confirm_cleanup:
         raise HTTPException(400,"Explicit automatic cleanup confirmation required")
-    previous = {k: settings.get(k) for k in ("backup_destination", "backup_destination_identity", "backup_auto", "backup_interval_minutes","backup_mirrors","backup_destination_kind","backup_auto_cleanup","backup_keep_local_days")}
+    previous = {k: settings.get(k) for k in ("backup_destination", "backup_destination_identity", "backup_legacy_nested_destination", "backup_fast_mounted_checks", "backup_auto", "backup_interval_minutes","backup_mirrors","backup_destination_kind","backup_auto_cleanup","backup_keep_local_days")}
     settings.update(backup_destination=target, backup_destination_identity=identity, backup_auto=req.auto_sync, backup_interval_minutes=req.interval_minutes,
-                    backup_mirrors=mirrors,backup_destination_kind=kind,backup_auto_cleanup=auto_cleanup,backup_keep_local_days=keep_days)
+                    backup_legacy_nested_destination=legacy,backup_fast_mounted_checks=fast_checks,backup_mirrors=mirrors,backup_destination_kind=kind,backup_auto_cleanup=auto_cleanup,backup_keep_local_days=keep_days)
     if not _save_state_sync():
         settings.update(previous)
         raise HTTPException(500, "Could not save backup settings")
@@ -4631,11 +4822,18 @@ async def backup_sync_recording(rec_id: str):
 
 
 @app.post("/api/backup/{rec_id}/evict")
-async def backup_evict(rec_id: str):
+async def backup_evict(rec_id: str, confirm_mounted_remove: bool = False):
     rec = recordings.get(rec_id)
     if not rec or not _backup_eligible(rec) or not _library_media_path(rec):
         raise HTTPException(409, "No finished local recording to remove")
-    _start_backup("evict", [rec_id])
+    if confirm_mounted_remove and not _fast_mounted_backup_enabled():
+        raise HTTPException(409, "Mounted removal mode changed; refresh and select recordings again")
+    if _fast_mounted_backup_enabled():
+        if not confirm_mounted_remove or not _quick_removal_ready(rec):
+            raise HTTPException(409, "Confirm cloud sync and choose a current quick-checked local copy; favorites are protected")
+        _start_backup("evict", [rec_id], verified_only=True, quick_remove=True)
+    else:
+        _start_backup("evict", [rec_id])
     return {"ok": True}
 
 
@@ -7399,4 +7597,4 @@ async def update_ytdlp():
 # ── Static files (must be last) ──────────────────────────────────────────────
 @app.get("/", include_in_schema=False)
 async def index():
-    return FileResponse(Path(_static_dir) / "index.html", media_type="text/html")
+    return FileResponse(Path(_static_dir) / "index.html", media_type="text/html", headers={"Cache-Control": "no-store"})

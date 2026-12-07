@@ -371,6 +371,26 @@ class BackupWorker:
         if not self.stat_matches(destination,relative,md5,size):
             raise RuntimeError('Destination could not verify size and MD5; local file retained')
 
+    def mounted_media_stat(self, destination, relative, size, mtime_ns=None):
+        """Stat the decrypted file, never open or hash its video bytes."""
+        if not destination.startswith('/'):
+            raise ValueError('Quick checks require a mounted folder')
+        info=Path(self.target_file(destination,relative)).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size!=size:
+            raise RuntimeError('Mounted backup size differs; manual verification required')
+        if mtime_ns is not None and info.st_mtime_ns!=mtime_ns:
+            raise RuntimeError('Mounted backup timestamp changed; manual verification required')
+        return info.st_mtime_ns
+
+    def copy_mounted_quick(self, path, destination, relative, size):
+        # Content-addressed paths are immutable. Never overwrite an existing
+        # file or download its video to calculate a destination checksum.
+        try:
+            return self.mounted_media_stat(destination,relative,size)
+        except FileNotFoundError:
+            self.run('copyto','--immutable','--size-only','--ignore-checksum','--',str(path),self.target_file(destination,relative),timeout=7200)
+            return self.mounted_media_stat(destination,relative,size)
+
     @staticmethod
     def metadata_payload(ref, metadata):
         if not isinstance(metadata,dict):
@@ -422,7 +442,7 @@ class BackupWorker:
             if not self.stat_matches(target,path,md5,size):
                 raise RuntimeError('Secondary copy verification failed')
         if self.identity(target)!=target_identity: raise RuntimeError('Destination filesystem changed')
-        return {'ref':{**ref,'destination':target,'destination_identity':target_identity,'verified_at':time.time()}}
+        return {'ref':{**ref,'destination':target,'destination_identity':target_identity,'verified_at':time.time(),'verification_method':'checksum','remote_mtime_ns':None}}
 
     @staticmethod
     def catalog_parts(relative):
@@ -748,17 +768,46 @@ class BackupWorker:
                 kind='direct_cloud' if backend in ('drive','onedrive','dropbox','s3','b2','azureblob','google cloud storage','googlecloudstorage') else 'unknown_remote'
             return {'destination':target,'identity':self.identity(target),'kind':kind}
         if op=='verify': return {'verified':self.verify(req['ref']),'checked_at':time.time()}
+        if op=='check_fast':
+            ref=req['ref']; self.validate_receipt(ref)
+            target=self.checked_destination(ref['destination'],ref.get('destination_identity'))
+            identity=self.identity(target)
+            stamp=self.mounted_media_stat(target,ref['media'],ref['bytes'],ref.get('remote_mtime_ns'))
+            # Only read the small JSON sidecar, never the video bytes.
+            if not self.stat_matches(target,ref['metadata'],ref['metadata_md5'],ref['metadata_bytes']):
+                raise RuntimeError('Backup metadata missing or changed; sync required')
+            if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
+            self.mounted_media_stat(target,ref['media'],ref['bytes'],stamp)
+            return {'ref':{**ref,'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}}
         if op=='replicate': return self.replicate(req['ref'],req['destination'],req.get('destination_identity'))
         if op=='catalog': return self.catalog(req['destination'],req.get('destination_identity'),req.get('offset',0))
         if op=='catalog_record': return self.catalog_record(req['destination'],req['metadata'],req.get('destination_identity'))
-        if op in ('check_metadata','sync_metadata'):
+        if op in ('check_metadata','sync_metadata','sync_metadata_fast'):
             ref=req['ref']; target=self.checked_destination(ref['destination'],ref.get('destination_identity')); payload=self.metadata_payload(ref,req['metadata']); md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
             if op=='check_metadata': return {'verified':md5==ref['metadata_md5']}
-            if not self.stat_matches(target,ref['media'],ref['md5'],ref['bytes']): raise RuntimeError('Backup media could not be verified')
+            self.validate_receipt(ref)
+            identity=self.identity(target)
+            if op=='sync_metadata_fast':
+                stamp=self.mounted_media_stat(target,ref['media'],ref['bytes'],ref.get('remote_mtime_ns'))
+                # Check an existing small sidecar; reconstruct a missing one
+                # from the saved receipt and recording metadata. Neither case
+                # renews verified_at or claims a checksum of the video.
+                try: Path(self.target_file(target,ref['metadata'])).lstat()
+                except FileNotFoundError: pass
+                else:
+                    if not self.stat_matches(target,ref['metadata'],ref['metadata_md5'],ref['metadata_bytes']):
+                        raise RuntimeError('Backup metadata could not be verified; video left untouched')
+            elif not self.stat_matches(target,ref['media'],ref['md5'],ref['bytes']): raise RuntimeError('Backup media could not be verified')
             relative=ref['media'].rsplit('/',1)[0]+'/recording-'+md5+'.json'
             with tempfile.NamedTemporaryFile() as f:
                 f.write(payload);f.flush();self.copy_verified(Path(f.name),target,relative,md5,len(payload))
-            return {'ref':{**ref,'metadata':relative,'metadata_md5':md5,'metadata_bytes':len(payload),'verified_at':time.time()}}
+            if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
+            if op=='sync_metadata_fast':
+                self.mounted_media_stat(target,ref['media'],ref['bytes'],stamp)
+                evidence={'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}
+            else:
+                evidence={'verification_method':'checksum','verified_at':time.time(),'remote_mtime_ns':None}
+            return {'ref':{**ref,'metadata':relative,'metadata_md5':md5,'metadata_bytes':len(payload),**evidence}}
         if op=='check_local':
             source=self.source(req['source']);before=signature(source);ref=req['ref'];md5=digest(source)
             payload=self.metadata_payload({**ref,'md5':md5,'bytes':before[0]},req['metadata'])
@@ -777,7 +826,7 @@ class BackupWorker:
                     raise ValueError('Unsafe staged file')
                 path.unlink()
             return {}
-        if op=='sync':
+        if op in ('sync','sync_reuse','sync_fast'):
             source=self.source(req['source']); before=signature(source); prior=req.get('prior') or {}
             # Only reuse the previous checksum if the file identity is unchanged.
             # Explicit eviction and full check always hash the local bytes afresh.
@@ -790,16 +839,45 @@ class BackupWorker:
             if Path(name).suffix.lower()!=source.suffix.lower():
                 name=component(source.stem)[:100-len(source.suffix)]+source.suffix
             media=base+'/'+name
+            reused=False
+            fast=op=='sync_fast'
+            if fast and (not target.startswith('/') or not req.get('destination_identity')):
+                raise ValueError('Quick sync requires an approved mounted folder')
+            if op=='sync_reuse' or (fast and req.get('legacy')):
+                legacy=req['legacy']
+                if (not target.startswith('/') or not isinstance(legacy,dict)
+                        or legacy.get('destination')!=target.rstrip('/')+'/StreamRec' or not legacy.get('identity')):
+                    raise ValueError('Invalid legacy nested backup folder')
+                old=self.checked_destination(legacy['destination'],legacy['identity'])
+                # An interrupted earlier transfer may have no receipt. Reuse
+                # its exact content-addressed media rather than copying it again.
+                old_media=Path(self.target_file(old,media))
+                try: old_media.lstat()
+                except FileNotFoundError: pass
+                else:
+                    if fast:
+                        self.mounted_media_stat(old,media,before[0])
+                    elif not self.stat_matches(old,media,md5,before[0]):
+                        raise RuntimeError('Existing nested media could not be verified; no duplicate media uploaded')
+                    target=old; identity=self.identity(old); reused=True
             # Immutable, content-addressed media and independently versioned metadata.
             payload=self.metadata_payload({'media':media,'md5':md5,'bytes':before[0]},meta)
             meta_md5=hashlib.md5(payload,usedforsecurity=False).hexdigest(); metadata=base+'/recording-'+meta_md5+'.json'
-            self.copy_verified(source,target,media,md5,before[0])
+            if fast:
+                stamp=self.copy_mounted_quick(source,target,media,before[0])
+            elif not reused:
+                self.copy_verified(source,target,media,md5,before[0])
             if signature(source)!=before: raise RuntimeError('Recording changed during upload')
             with tempfile.NamedTemporaryFile() as f:
                 f.write(payload);f.flush();self.copy_verified(Path(f.name),target,metadata,meta_md5,len(payload))
             if signature(source)!=before: raise RuntimeError('Recording changed during backup')
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
-            return {'ref':{'destination':target,'destination_identity':identity,'media':media,'metadata':metadata,'md5':md5,'bytes':before[0],'metadata_md5':meta_md5,'metadata_bytes':len(payload),'verified_at':time.time(),'signature':before},'signature':before}
+            if fast:
+                self.mounted_media_stat(target,media,before[0],stamp)
+                evidence={'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}
+            else:
+                evidence={'verification_method':'checksum','verified_at':time.time()}
+            return {'ref':{'destination':target,'destination_identity':identity,'media':media,'metadata':metadata,'md5':md5,'bytes':before[0],'metadata_md5':meta_md5,'metadata_bytes':len(payload),'signature':before,**evidence},'signature':before}
         raise ValueError('Unsupported backup operation')
 
 

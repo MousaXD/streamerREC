@@ -191,6 +191,72 @@ class WorkerTests(unittest.TestCase):
         self.media=self.source/'sample.mp4';self.media.write_bytes(b'fixture media'*1024);self.worker=BackupWorker(self.source,self.control)
         self.meta={'id':'r1','platform':'TikTok','account_username':'creator','viewer_samples':[{'seconds':1,'viewers':9}]}
     def sync(self):return self.worker.execute({'op':'sync','source':self.media.name,'destination':str(self.dest),'metadata':self.meta})['ref']
+    def test_fast_mounted_sync_does_not_hash_remote_video(self):
+        target=str(self.dest); identity=self.worker.identity(target)
+        request={'op':'sync_fast','source':self.media.name,'destination':target,'destination_identity':identity,'metadata':self.meta}
+        real_stat=self.worker.stat_matches
+        def metadata_only(destination,relative,md5,size):
+            self.assertTrue(relative.endswith('.json'),'remote video hash requested')
+            return real_stat(destination,relative,md5,size)
+        with patch.object(self.worker,'stat_matches',side_effect=metadata_only):
+            ref=self.worker.execute(request)['ref']
+            self.assertEqual(ref['verification_method'],'size_and_metadata');self.assertNotIn('verified_at',ref)
+            checked=self.worker.execute({'op':'check_fast','ref':ref})['ref']
+            self.assertEqual(checked['verification_method'],'size_and_metadata');self.assertNotIn('verified_at',checked)
+            self.assertEqual((self.dest/ref['media']).read_bytes(),self.media.read_bytes())
+            # A missing database receipt is recoverable without another video copy.
+            with patch.object(self.worker,'run',wraps=self.worker.run) as run:
+                again=self.worker.execute(request)['ref']
+                self.assertFalse(any(c.args[0]=='copyto' for c in run.call_args_list))
+            self.assertEqual(again['media'],ref['media'])
+            self.meta['is_favorite']=True
+            updated=self.worker.execute({'op':'sync_metadata_fast','ref':ref,'metadata':self.meta})['ref']
+            self.assertEqual(updated['verification_method'],'size_and_metadata');self.assertNotIn('verified_at',updated)
+            self.assertNotEqual(updated['metadata'],ref['metadata'])
+            (self.dest/updated['metadata']).unlink()
+            with patch.object(self.worker,'run',wraps=self.worker.run) as run:
+                recovered=self.worker.execute({'op':'sync_metadata_fast','ref':updated,'metadata':self.meta})['ref']
+                self.assertTrue(all(c.args[-1].endswith('.json') for c in run.call_args_list if c.args[0]=='copyto'))
+            self.assertEqual(recovered['metadata'],updated['metadata'])
+            remote=self.dest/ref['media'];os.utime(remote,ns=(remote.stat().st_atime_ns,ref['remote_mtime_ns']+10**9))
+            with self.assertRaisesRegex(RuntimeError,'timestamp changed'):
+                self.worker.execute({'op':'sync_metadata_fast','ref':ref,'metadata':self.meta})
+            with self.assertRaisesRegex(RuntimeError,'timestamp changed'):
+                self.worker.execute({'op':'check_fast','ref':ref})
+        self.assertTrue(self.worker.verify(updated))
+        (self.dest/ref['media']).write_bytes(b'X'*ref['bytes'])
+        self.assertFalse(self.worker.verify(updated))
+
+    def test_fast_mounted_sync_reuses_nested_copy_and_rejects_wrong_size(self):
+        nested=self.dest/'StreamRec';nested.mkdir()
+        old=self.worker.execute({'op':'sync','source':self.media.name,'destination':str(nested),'metadata':self.meta})['ref']
+        request={'op':'sync_fast','source':self.media.name,'destination':str(self.dest),'destination_identity':self.worker.identity(str(self.dest)),
+                 'legacy':{'destination':str(nested),'identity':self.worker.identity(str(nested))},'metadata':self.meta}
+        real_stat=self.worker.stat_matches
+        def metadata_only(destination,relative,md5,size):
+            self.assertTrue(relative.endswith('.json'))
+            return real_stat(destination,relative,md5,size)
+        with patch.object(self.worker,'stat_matches',side_effect=metadata_only):
+            result=self.worker.execute(request)['ref']
+            self.assertEqual(result['destination'],str(nested));self.assertFalse((self.dest/old['media']).exists())
+            (nested/old['media']).write_bytes(b'incomplete')
+            with self.assertRaisesRegex(RuntimeError,'size differs'):self.worker.execute(request)
+            self.assertFalse((self.dest/old['media']).exists())
+    def test_sync_reuses_existing_nested_media_without_copying_it(self):
+        nested=self.dest/'StreamRec';nested.mkdir()
+        old=self.worker.execute({'op':'sync','source':self.media.name,'destination':str(nested),'metadata':self.meta})['ref']
+        request={'op':'sync_reuse','source':self.media.name,'destination':str(self.dest),'destination_identity':self.worker.identity(str(self.dest)),
+                 'legacy':{'destination':str(nested),'identity':self.worker.identity(str(nested))},'metadata':self.meta}
+        with patch.object(self.worker,'copy_verified',wraps=self.worker.copy_verified) as copy:
+            result=self.worker.execute(request)['ref']
+        self.assertEqual(result['destination'],str(nested));self.assertEqual(result['media'],old['media'])
+        self.assertEqual(copy.call_count,1);self.assertTrue(copy.call_args.args[2].endswith('.json'))
+        self.assertFalse((self.dest/old['media']).exists());self.assertTrue(self.worker.verify(result))
+        self.meta['id']='r2';fresh=self.worker.execute(request)['ref']
+        self.assertEqual(fresh['destination'],str(self.dest));self.assertTrue(self.worker.verify(fresh))
+        self.meta['id']='r1';(nested/old['media']).write_bytes(b'corrupt')
+        with self.assertRaisesRegex(RuntimeError,'no duplicate media uploaded'):self.worker.execute(request)
+        self.assertFalse((self.dest/old['media']).exists())
     def test_real_copy_check_update_restore_and_corruption(self):
         ref=self.sync();self.assertTrue(self.worker.verify(ref));self.assertEqual(self.sync()['media'],ref['media'])
         side=json.loads((self.dest/ref['metadata']).read_text());self.assertEqual(side['recording'],self.meta)
