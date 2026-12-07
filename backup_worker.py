@@ -33,6 +33,7 @@ CATALOG_SCAN_TIMEOUT = 120
 MAX_STAT_OUTPUT = 64 * 1024
 MAX_CATALOG_OUTPUT = 32 * 1024 * 1024
 MAX_REMOTE_RANGE = 4 * 1024 * 1024
+MAX_RCLONE_COMMANDS = 5
 MAX_RECEIPT_BYTES = 2**63-2
 SAFE_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}\Z')
 SAFE_PART = re.compile(r'[a-zA-Z0-9_.-]{1,180}\Z')
@@ -144,6 +145,9 @@ class BackupWorker:
         # A cold mounted checksum read (including its preflight stat/open)
         # can block in FUSE. Never let two such reads consume both slots.
         self.mounted_checksum_lane = threading.Lock()
+        self.command_lock = threading.Lock()
+        self.command_active = 0
+        self.unreaped_commands = []
         self.progress_lock = threading.Lock()
         self.transfer_progress = None
         self.transcription_lock = threading.Lock()
@@ -152,14 +156,49 @@ class BackupWorker:
         with self.progress_lock:
             return dict(self.transfer_progress) if self.transfer_progress else None
 
+    def _reap_commands_locked(self):
+        # Popen.poll uses nonblocking waitpid. Do not wait for a kernel-
+        # blocked child while holding the lock used by diagnostics.
+        remaining=[]
+        for proc in self.unreaped_commands:
+            try:
+                if proc.poll() is None:remaining.append(proc)
+            except OSError:
+                remaining.append(proc)
+        self.unreaped_commands=remaining
+
+    def command_quarantined(self):
+        with self.command_lock:
+            self._reap_commands_locked()
+            return bool(self.unreaped_commands)
+
+    def _admit_command(self):
+        with self.command_lock:
+            self._reap_commands_locked()
+            if self.unreaped_commands:
+                raise RuntimeError('Previous backup command has not stopped; retry after it exits')
+            if self.command_active>=MAX_RCLONE_COMMANDS:
+                raise RuntimeError('Backup command capacity busy; retry')
+            self.command_active+=1
+
+    def _finish_command(self, proc, reaped):
+        with self.command_lock:
+            self.command_active-=1
+            if proc is not None and not reaped:
+                # SIGKILL delivery is not evidence that a blocked process
+                # exited. Retain ownership until poll can actually reap it.
+                self.unreaped_commands.append(proc)
+
     def _stream_command(self, command, timeout, consume, *, progress=False):
         """Read one bounded pipe under a wall-clock deadline; discard the other.
 
         Callers own their output budgets. No diagnostic output or command
         arguments are returned to clients on error.
         """
+        self._admit_command()
         proc=None
         success=False
+        reaped=False
         deadline=time.monotonic()+timeout
         try:
             proc=subprocess.Popen(command, stdin=subprocess.DEVNULL,
@@ -177,7 +216,9 @@ class BackupWorker:
                     if not block:
                         break
                     consume(block)
-            if proc.wait(timeout=max(0,deadline-time.monotonic())):
+            returncode=proc.wait(timeout=max(0,deadline-time.monotonic()))
+            reaped=True
+            if returncode:
                 raise RuntimeError('Backup destination unavailable or operation failed')
             success=True
         except subprocess.TimeoutExpired:
@@ -185,14 +226,19 @@ class BackupWorker:
         except OSError:
             raise RuntimeError('Backup destination unavailable or operation failed') from None
         finally:
-            if proc is not None:
-                if not success:
-                    try: os.killpg(proc.pid,signal.SIGKILL)
-                    except ProcessLookupError: pass
-                    try: proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired: pass
-                stream=proc.stderr if progress else proc.stdout
-                if stream is not None: stream.close()
+            try:
+                if proc is not None:
+                    if not success:
+                        try: os.killpg(proc.pid,signal.SIGKILL)
+                        except OSError: pass
+                        try:
+                            proc.wait(timeout=3)
+                            reaped=True
+                        except (subprocess.TimeoutExpired,OSError): pass
+                    stream=proc.stderr if progress else proc.stdout
+                    if stream is not None: stream.close()
+            finally:
+                self._finish_command(proc,reaped)
 
     def _bounded_output(self, args, *, timeout, limit):
         output=bytearray()
@@ -1295,7 +1341,7 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
     def transfer_busy(self):
         # Preserve the legacy diagnostic meaning: staging mutations are
         # busy even when isolated from the remote transfer lock.
-        return self.transfer_lock.locked() or self.staging_lock.locked()
+        return self.transfer_lock.locked() or self.staging_lock.locked() or self.worker.command_quarantined()
 
     def worker_status(self):
         # At most one status request may enter a potentially blocked staging

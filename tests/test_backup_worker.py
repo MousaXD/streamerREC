@@ -321,6 +321,75 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'timed out'):
             self.worker._bounded_output(('fixture',),timeout=.2,limit=64)
 
+    def test_unreaped_command_quarantines_retries_and_reports_busy(self):
+        import os
+        import socket
+        import subprocess
+        import threading
+        from unittest.mock import Mock
+        from backup_worker import BoundedBackupServer,Handler
+        # Model an owned child blocked in the kernel: the read deadline
+        # expires, SIGKILL is delivered, but wait still cannot reap it.
+        read_fd,write_fd=os.pipe();self.addCleanup(os.close,write_fd)
+        proc=Mock();proc.pid=12345;proc.stdout=os.fdopen(read_fd,'rb')
+        self.addCleanup(proc.stdout.close)
+        proc.wait.side_effect=subprocess.TimeoutExpired('fixture',3)
+        proc.poll.return_value=None
+        sock=self.control/'quarantine.sock'
+        def send(op):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(2);client.connect(str(sock));client.sendall(json.dumps({'op':op}).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch('backup_worker.subprocess.Popen',return_value=proc) as spawn,
+              patch('backup_worker.os.killpg') as kill):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError,'timed out'):
+                    self.worker._bounded_output(('fixture',),timeout=.01,limit=64)
+                self.assertEqual(self.worker.command_active,0)
+                self.assertEqual(self.worker.unreaped_commands,[proc])
+                self.assertTrue(proc.stdout.closed)
+                self.assertFalse(server.transfer_lock.locked())
+                self.assertTrue(send('ping')['busy'])
+                self.assertTrue(send('worker_status')['busy']['transfer'])
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError,'has not stopped'):
+                        self.worker._bounded_output(('fixture',),timeout=.01,limit=64)
+                spawn.assert_called_once();kill.assert_called_once_with(proc.pid,backup_worker.signal.SIGKILL)
+                proc.poll.return_value=-9
+                self.assertFalse(send('ping')['busy'])
+                self.assertFalse(send('worker_status')['busy']['transfer'])
+                self.assertEqual(self.worker.unreaped_commands,[])
+                # A real subsequent command is safe only after poll proves
+                # the old process has exited. Model an empty successful pipe.
+                read_fd2,write_fd2=os.pipe();os.close(write_fd2)
+                next_proc=Mock();next_proc.stdout=os.fdopen(read_fd2,'rb')
+                self.addCleanup(next_proc.stdout.close);next_proc.wait.return_value=0
+                spawn.return_value=next_proc
+                self.assertEqual(self.worker._bounded_output(('fixture',),timeout=1,limit=64),b'')
+                self.assertEqual(spawn.call_count,2)
+                self.assertEqual(self.worker.command_active,0)
+                self.assertFalse(self.worker.command_quarantined())
+            finally:server.shutdown();thread.join(3)
+
+    def test_command_admission_released_after_spawn_failure_and_bounded(self):
+        with patch('backup_worker.subprocess.Popen',side_effect=OSError('fixture')):
+            with self.assertRaisesRegex(RuntimeError,'operation failed'):
+                self.worker._bounded_output(('fixture',),timeout=.1,limit=64)
+        self.assertEqual(self.worker.command_active,0)
+        self.assertFalse(self.worker.command_quarantined())
+        with patch('backup_worker.MAX_RCLONE_COMMANDS',2):
+            self.worker._admit_command();self.worker._admit_command()
+            try:
+                with patch('backup_worker.subprocess.Popen',side_effect=AssertionError('must not spawn')):
+                    with self.assertRaisesRegex(RuntimeError,'capacity busy'):
+                        self.worker._bounded_output(('fixture',),timeout=.1,limit=64)
+            finally:
+                self.worker._finish_command(None,False);self.worker._finish_command(None,False)
+        self.assertEqual(self.worker.command_active,0)
+
     def test_interrupted_frame_never_dispatches_and_drip_feed_expires(self):
         import socket
         import threading
