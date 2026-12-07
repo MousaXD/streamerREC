@@ -160,6 +160,14 @@ Commit identifier: `Gate hosted builds on the Docker context regression`.
 
 The context regression added in the earlier phase must run before the Docker build, rather than only inside an image after successful compilation. The existing GitHub-hosted, read-only `source-review` job now runs it before the dependent build jobs. No new trigger, privilege, runner, publication, deployment or production connection was added. The release workflow remains manual with reviewed-SHA and successful-CI gates. The static test passed, and a network-disabled scratch Docker context export using only an archived source tree matched all 24 explicit recorder/ingress/egress COPY inputs byte-for-byte. This validates actual build-context handling, not a canonical runtime build.
 
+## Second pass — locked dependency advisory review and signer URL fix
+
+Commit identifier: `Update signer URL parser to patched release`.
+
+On 2026-12-07 the public OSV query returned no matching advisories for the 41 locked Python package/version pairs or the separately pinned yt-dlp 2026.11.23. Only public dependency identifiers were submitted. The locally cached RustSec database (2026-12-01) identified RUSTSEC-2026-0592 in `url` 2.5.8 (stack overflow in nested blob URL origin evaluation). A targeted Cargo update changed only `url` to 2.5.9 and `form_urlencoded` to 1.2.3, including their registry checksums; the repeat RustSec scan found zero matching vulnerabilities or warning groups. Yank checks were disabled for the offline advisory scan. No provider requests or production installation occurred. A zero-match scan is not evidence that all packages, transitive bundled binaries, base images or OS packages are secure.
+
+Validation: locked targeted registry resolution and network-disabled compilation succeeded for the signer `ttl-live-events` emote test target on Rust 1.97.1, using a disposable archive, one compilation job and bounded resources. Thirteen tests passed, including URL host/obfuscation validation; eight failed because the required `.pb` fixture files are absent from the tracked source tree. This is an existing fixture availability limitation, not a green signer suite. The targeted patched dependencies compiled successfully; full broker and canonical signer image builds remain unverified. Separate signer build/review is required before any future signer deployment.
+
 ## First-pass integration review (historical)
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.
