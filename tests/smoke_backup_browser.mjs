@@ -52,10 +52,30 @@ try {
     let confirmation='';window.confirm=message=>{confirmation=message;return true};await runBackupBulk('evict');
     const bulk=requests.filter(r=>r[0]==='/api/backup/bulk').at(-1);const body=JSON.parse(bulk[2]);
     if(body.ids.join(',')!=='eligible'||!body.confirm_mounted_remove||!confirmation.includes('3 other selected recordings will be skipped'))throw Error('Mixed removal included protected IDs or lacked warning');
+    // Mixed restores use receipt/local-file eligibility, including quick-checked backup-only rows.
+    backupData={...backupData,fast_mounted_checks:true,recordings:[
+      {id:'local',local_available:true,status:'verified',backup:ref,bytes:100},
+      {id:'remote',local_available:false,status:'quick_checked',backup:ref,bytes:200},
+      {id:'pending',local_available:true,status:'pending',bytes:300}]};
+    backupSelected=new Set(backupData.recordings.map(r=>r.id));$('backupSearch').value='';$('backupFilter').value='backup_only';renderBackupRows();
+    if($('backupRows').querySelectorAll('.backup-row').length!==1||!$('backupRows').textContent.includes('No local file')||$('backupBulkRestore').disabled||!$('backupSelection').textContent.includes('1 restorable')||!$('backupSelection').textContent.includes('2 outside current filter'))throw Error('Mixed restore eligibility or backup-only filter incorrect');
+    const checkbox=$('backupRows').querySelector('input');checkbox.focus();renderBackupRows();
+    if(document.activeElement!==$('backupRows').querySelector('input')||!document.activeElement.checked)throw Error('Refresh lost backup checkbox focus or selection');
+    $('backupRows').querySelector('button[data-action="restore"]').focus();renderBackupRows();
+    if(document.activeElement!==$('backupRows').querySelector('button[data-action="restore"]'))throw Error('Refresh lost backup action focus');
+    const invalidStart=requests.length;await backupRecord('local','restore');await backupRecord('remote','evict');
+    if(requests.length!==invalidStart)throw Error('Ineligible per-record action sent a request');
+    const restoreStart=requests.length;await runBackupBulk('restore');
+    const restoreBody=JSON.parse(requests.slice(restoreStart).find(r=>r[0]==='/api/backup/bulk')[2]);
+    if(restoreBody.ids.join(',')!=='remote'||restoreBody.confirm_remove||!confirmation.includes('2 other selected recordings will be skipped'))throw Error('Mixed restore sent ineligible IDs or failed to disclose skips');
+    backupData={...backupData,fast_mounted_checks:false,recordings:[{id:'favorite',local_available:true,favorite:true,status:'verified',backup:ref,bytes:100}]};
+    const favoriteStart=requests.length;window.confirm=message=>{confirmation=message;return false};await backupRecord('favorite','evict');
+    if(requests.length!==favoriteStart||!confirmation.includes('This recording is a favorite')||!confirmation.includes('Saved destination:'))throw Error('Explicit favorite removal confirmation omitted context');
+    backupSelected=new Set(['large-0','large-1']);await openBackup('large-2');if(backupSelected.size||$('backupSearch').value!=='large-2')throw Error('Opening a recording retained unrelated bulk selection');
     document.body.dataset.backupSmoke='PASS';
   }catch(e){document.body.dataset.backupSmoke='FAIL';document.body.dataset.backupError=String(e)}})();</script>`;
   const path=join(dir,'fixture.html');writeFileSync(path,html.replace('<script>',mock+'<script>').replace('</body>',test+'</body>'));
   const r=spawnSync(process.env.CHROME_BIN||'google-chrome',['--headless','--disable-gpu','--no-sandbox','--disable-background-networking','--no-first-run','--no-default-browser-check','--user-data-dir='+join(dir,'profile'),'--virtual-time-budget=3000','--dump-dom',pathToFileURL(path).href],{encoding:'utf8',timeout:20000,maxBuffer:8*1024*1024});
   if(r.status!==0||!r.stdout?.includes('data-backup-smoke="PASS"'))throw Error('Backup browser test failed: '+(r.stdout?.match(/data-backup-error="([^"]*)"/)?.[1]||r.error||r.stderr?.slice(-500)));
-  console.log('Backup cloud preset, folder navigation, selection/cancel, auto-sync, creator identity and removal controls: PASS');
+  console.log('Backup cloud preset, folder navigation, schedule, mixed eligibility, selection, focus and removal controls: PASS');
 } finally {rmSync(dir,{recursive:true,force:true})}

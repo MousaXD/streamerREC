@@ -24,6 +24,14 @@ Commit identifier: `Preserve mounted backup timestamp evidence on retry`.
 
 Validation: `tests/test_backup_worker.py -k fast` (3 passed, isolated local directories and empty rclone config); regression covers root/nested destination, unchanged and changed timestamp, missing media, historical receipt, and asserts that no remote video hash is requested. This remains size-and-metadata evidence only, not a cryptographic verification or an attestation that Google Drive has uploaded encrypted content. Cloud completion needs a trustworthy provider-specific observation and a mapping to encrypted objects; a generic Cryptomator mount cannot attest it.
 
+## Phase D/E — correct backup selection and action feedback
+
+Commit identifier: `Make backup actions respect mixed selection eligibility`.
+
+`index.html` previously disabled an entire restore selection if it contained any local recording, omitted some receipt-only recordings from the backup-only filter and could retain hidden selected IDs when opened from a particular library recording. Restore now submits only eligible backup-only receipts, explains skipped items, and displays counts for each action and hidden selection. Row actions share the dispatch eligibility checks, local/favorite states are explicit, and keyboard focus survives list refresh. Explicit full-check single favorite removal remains supported with a clear confirmation; bulk and quick removal retain favorite protection.
+
+Validation: `node tests/smoke_backup_browser.mjs` passed with synthetic fixtures covering mixed payloads, skipped selection, backup-only filtering, focus, deep links and canceled favorite removal. `git diff --check` passed. No production browser, provider request or backup operation was used.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.
