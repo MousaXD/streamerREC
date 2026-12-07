@@ -1,4 +1,5 @@
 import asyncio
+import anyio
 import base64
 import hashlib
 import hmac
@@ -4515,7 +4516,80 @@ def _mounted_backup_available(rec, *, local_path=_UNOBSERVED_MEDIA):
     return _backup_playback_policy(rec, local_path=local_path)[0] is not None
 
 
-def _preview_byte_range(header, size, *, cap_explicit=False):
+class _ClosingMediaResponse(StreamingResponse):
+    """Close the owned async iterator even if the client disappears mid-send."""
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+def _open_local_media(path, expected, stable):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or
+                (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino) or
+                info.st_size < expected.st_size or
+                (stable and ((info.st_size, info.st_mtime_ns) != (expected.st_size, expected.st_mtime_ns)
+                             or (not IS_WINDOWS and info.st_ctime_ns != expected.st_ctime_ns)))):
+            raise OSError("Recording changed before playback")
+        return fd, info
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+async def _iter_local_media(path, expected, start, length, *, stable):
+    # Open in the iterator, not at response construction: a never-started
+    # response cannot leak a descriptor. Shield ownership transfer and cleanup.
+    with anyio.CancelScope(shield=True):
+        fd, opened = await anyio.to_thread.run_sync(_open_local_media, path, expected, stable)
+    try:
+        await anyio.to_thread.run_sync(os.lseek, fd, start, os.SEEK_SET)
+        def read(count):
+            data = os.read(fd, count)
+            info = os.fstat(fd)
+            # Compare ctime only on the same descriptor (Windows stat/fstat
+            # expose different legacy ctime semantics).
+            if not data or (stable and (info.st_size, info.st_mtime_ns, info.st_ctime_ns) !=
+                            (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
+                raise OSError("Recording changed or truncated during playback")
+            return data
+        remaining = length
+        while remaining:
+            data = await anyio.to_thread.run_sync(read, min(PREVIEW_READ_CHUNK, remaining))
+            remaining -= len(data)
+            yield data
+    finally:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(os.close, fd)
+
+
+def _local_media_response(path, info, request, *, filename=None, media_type=None, stable=True, download=False):
+    # Use Starlette's metadata/Content-Disposition formatting, not its
+    # pathname-based sending implementation. Resume requests use a single range.
+    metadata = FileResponse(path, stat_result=info, filename=filename, media_type=media_type)
+    headers = dict(metadata.headers)
+    headers["cache-control"] = "private, no-store" if download else "private, max-age=3600"
+    header = request.headers.get("range")
+    if_range = request.headers.get("if-range")
+    if if_range and if_range not in (headers.get("etag"), headers.get("last-modified")):
+        header = None
+    start, end = _preview_byte_range(header, info.st_size, open_cap=None if download else PREVIEW_RANGE_CHUNK)
+    length = end - start + 1
+    headers["content-length"] = str(length)
+    if header is not None:
+        headers["content-range"] = f"bytes {start}-{end}/{info.st_size}"
+    return _ClosingMediaResponse(_iter_local_media(path, info, start, length, stable=stable),
+                                 status_code=206 if header is not None else 200,
+                                 media_type=metadata.media_type, headers=headers)
+
+
+def _preview_byte_range(header, size, *, cap_explicit=False, open_cap=PREVIEW_RANGE_CHUNK):
     """Validate one bounded byte-range expression before any media read."""
     if header is None:
         return 0, size - 1
@@ -4526,7 +4600,7 @@ def _preview_byte_range(header, size, *, cap_explicit=False):
     first, last = match.groups()
     if first:
         start = int(first)
-        end = min(int(last) if last else start + PREVIEW_RANGE_CHUNK - 1, size - 1)
+        end = min(int(last) if last else (start + open_cap - 1 if open_cap is not None else size - 1), size - 1)
         if cap_explicit:
             end = min(end, start + PREVIEW_RANGE_CHUNK - 1)
     else:
@@ -4578,7 +4652,7 @@ async def _backup_preview(rec, request):
     mime={".mp4":"video/mp4",".mkv":"video/x-matroska",".webm":"video/webm",".mp3":"audio/mpeg",".m4a":"audio/mp4",".ts":"video/mp2t",".flv":"video/x-flv"}.get(suffix,"application/octet-stream")
     headers={"Accept-Ranges":"bytes","Content-Length":str(end-start+1),"Cache-Control":"private, no-store"}
     if header: headers["Content-Range"]=f"bytes {start}-{end}/{size}"
-    return StreamingResponse(stream(),status_code=206 if header else 200,media_type=mime,headers=headers)
+    return _ClosingMediaResponse(stream(),status_code=206 if header else 200,media_type=mime,headers=headers)
 
 
 def _backup_signature(path):
@@ -6226,19 +6300,20 @@ async def get_log(rec_id: str):
 
 
 @app.get("/api/download/{rec_id}")
-async def download_recording(rec_id: str):
+async def download_recording(rec_id: str, request: Request):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
     fp = rec.get("filepath")
-    if HARDENED and fp:
-        try:
-            fp = str(_media_path(fp))
-        except (ValueError, OSError, TypeError):
-            raise HTTPException(404, "File not found")
-    if not fp or not Path(fp).exists():
-        raise HTTPException(404, "File not found")
-    return FileResponse(fp, filename=rec.get("filename", f"{rec_id}.mp4"))
+    try:
+        path = _media_path(fp) if HARDENED else Path(fp)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Not a regular media file")
+    except (ValueError, OSError, TypeError):
+        raise HTTPException(404, "File not found") from None
+    return _local_media_response(path, info, request, filename=rec.get("filename") or f"{rec_id}.mp4",
+                                 stable=rec.get("status") in FINISHED, download=True)
 
 
 @app.delete("/api/recordings/{rec_id}")
@@ -6377,48 +6452,8 @@ async def preview_recording(rec_id: str, request: Request):
         "video/mp2t"
     )
 
-    range_header = request.headers.get("range")
-    if range_header is not None:
-        start, end = _preview_byte_range(range_header, file_size)
-        length = end - start + 1
-
-        def iterfile():
-            # Open only when streaming begins. A replaced path must not serve
-            # a different recording under the earlier authorized response.
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-            fd = os.open(file_path, flags)
-            try:
-                opened = os.fstat(fd)
-                if (not stat.S_ISREG(opened.st_mode) or
-                        (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino) or
-                        opened.st_size < end + 1):
-                    raise OSError("Recording changed before playback")
-                with os.fdopen(fd, "rb", closefd=False) as f:
-                    f.seek(start)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = f.read(min(PREVIEW_READ_CHUNK, remaining))
-                        if not chunk:
-                            raise OSError("Recording truncated during playback")
-                        remaining -= len(chunk)
-                        yield chunk
-            finally:
-                os.close(fd)
-
-        return StreamingResponse(
-            iterfile(), status_code=206, media_type=content_type,
-            headers={
-                "Content-Range":  f"bytes {start}-{end}/{file_size}",
-                "Accept-Ranges":  "bytes",
-                "Content-Length": str(length),
-                "Cache-Control":  "private, max-age=3600",
-                "Connection":     "keep-alive",
-            },
-        )
-    return FileResponse(fp, media_type=content_type, headers={
-        "Accept-Ranges": "bytes",
-        "Cache-Control":  "private, max-age=3600",
-    })
+    return _local_media_response(file_path, info, request, media_type=content_type,
+                                 stable=rec.get("status") in FINISHED)
 
 
 class RecordingLabelsRequest(BaseModel):

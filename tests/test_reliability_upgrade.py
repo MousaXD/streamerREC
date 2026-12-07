@@ -58,6 +58,50 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                     await main.preview_recording('r',SimpleNamespace(headers={'range':'bytes=0-2'}))
                 self.assertEqual(err.exception.status_code,404)
 
+    async def test_full_preview_and_download_use_same_pinned_media_and_release_on_disconnect(self):
+        from types import SimpleNamespace
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); path=root/'fixture.mp4'; payload=b'0123456789'*100
+            path.write_bytes(payload)
+            rec={'id':'r','filepath':str(path),'filename':'fixture.mp4','status':'completed'}
+            with patch.object(main,'RECORDINGS_DIR',root),patch.object(main,'HARDENED',True),patch.object(main,'recordings',{'r':rec}),patch.object(main,'PREVIEW_READ_CHUNK',32):
+                for endpoint in (main.preview_recording,main.download_recording):
+                    response=await endpoint('r',SimpleNamespace(headers={}))
+                    self.assertEqual(response.status_code,200)
+                    self.assertEqual(response.headers['content-length'],str(len(payload)))
+                    self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),payload)
+                    response=await endpoint('r',SimpleNamespace(headers={'range':'bytes=10-19'}))
+                    self.assertEqual(response.status_code,206)
+                    self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),payload[10:20])
+                    response=await endpoint('r',SimpleNamespace(headers={'range':'bytes=0-2','if-range':'"stale"'}))
+                    self.assertEqual(response.status_code,200)
+                    self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),payload)
+                    response=await endpoint('r',SimpleNamespace(headers={}))
+                    path.rename(root/'old.mp4');path.write_bytes(b'x'*len(payload))
+                    with self.assertRaises(OSError):
+                        async for _ in response.body_iterator:self.fail('replacement was served')
+                    path.unlink();(root/'old.mp4').rename(path)
+                response=await main.download_recording('r',SimpleNamespace(headers={}))
+                self.assertIn('attachment',response.headers['content-disposition'])
+                closed=[]; original_close=os.close
+                def close(fd):closed.append(fd);original_close(fd)
+                async def send(message):
+                    if message['type']=='http.response.body':raise OSError('client disconnected')
+                with patch.object(main.os,'close',side_effect=close):
+                    with self.assertRaisesRegex(OSError,'client disconnected'):
+                        await response.stream_response(send)
+                self.assertEqual(len(closed),1)
+                response=await main.preview_recording('r',SimpleNamespace(headers={}))
+                self.assertEqual(await anext(response.body_iterator),payload[:32])
+                path.write_bytes(b'x'*len(payload))
+                with self.assertRaisesRegex(OSError,'changed or truncated'):
+                    await anext(response.body_iterator)
+                path.unlink();path.mkdir()
+                with self.assertRaises(main.HTTPException) as err:
+                    await main.download_recording('r',SimpleNamespace(headers={}))
+                self.assertEqual(err.exception.status_code,404)
+
     async def test_unreaped_child_preserves_active_ownership_until_exit(self):
         from types import SimpleNamespace
         release=asyncio.Event(); waiting=asyncio.Event()
