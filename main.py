@@ -779,6 +779,26 @@ def _require_new_work_allowed():
 _state_export_current = False
 
 
+def _write_state_json(out, data):
+    """Stream compact JSON by entity, without a library-sized encoded copy.
+
+    Keep ASCII escaping for legacy readers. Each complete entity is encoded
+    using the fast JSON encoder; the outer file remains ordinary JSON.
+    """
+    out.write("{")
+    for section_index, (section, entries) in enumerate(data.items()):
+        if section_index:
+            out.write(",")
+        out.write("\n" + json.dumps(section) + ":{")
+        for entry_index, (key, value) in enumerate(entries.items()):
+            if entry_index:
+                out.write(",")
+            out.write("\n" + json.dumps(key) + ":")
+            out.write(json.dumps(value, separators=(",", ":")))
+        out.write("\n}")
+    out.write("\n}\n")
+
+
 def _export_state_json(data, *, durable):
     # A private, unique temporary file avoids following an existing .tmp
     # symlink and leaves the previous compatibility export intact on failure.
@@ -787,7 +807,7 @@ def _export_state_json(data, *, durable):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_FILE.parent,
                                          prefix=".state-export-", delete=False) as out:
             tmp = Path(out.name)
-            json.dump(data, out, indent=2)
+            _write_state_json(out, data)
             if durable:
                 out.flush()
                 os.fsync(out.fileno())

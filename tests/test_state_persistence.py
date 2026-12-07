@@ -100,6 +100,23 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
     def persisted_samples(self):
         return json.loads(self.path.read_text())["recordings"]["r"]["viewer_samples"]
 
+    async def test_compact_export_preserves_unicode_nested_metadata_and_legacy_load(self):
+        self.record.update(account_display_name='\u0645\u0631\u062d\u0628\u0627',viewer_samples=[{'seconds':1,'viewers':0}],
+                           tags=['quoted "tag"','\U0001f600'],backup={'destination':'fixture:local','signature':[12,34,56]})
+        self.assertTrue(main._save_state_sync(durable=True))
+        expected=state_store.load(self.path)
+        self.assertEqual(json.loads(self.path.read_text(encoding='ascii')),expected)
+        legacy=self.path.with_name('legacy.json');legacy.write_bytes(self.path.read_bytes())
+        self.assertEqual(state_store.load(legacy),expected)
+
+    async def test_partial_serialization_does_not_replace_previous_export(self):
+        self.assertTrue(main._save_state_sync(durable=True))
+        old=self.path.read_bytes()
+        with self.assertRaises(TypeError):
+            main._export_state_json({'channels':{},'settings':{},'recordings':{'r':self.record,'bad':object()}},durable=True)
+        self.assertEqual(self.path.read_bytes(),old)
+        self.assertEqual(list(self.path.parent.glob('.state-export-*')),[])
+
     async def test_sqlite_commit_survives_export_failure_and_next_save_repairs_export(self):
         self.assertTrue(main._save_state_sync(durable=True))
         old = self.path.read_bytes()
