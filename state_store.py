@@ -48,9 +48,15 @@ def connect(state_file):
 def _save_snapshot(db, data):
     for kind in ('channels','settings','recordings'):
         rows = [(kind, str(k), _encode(v)) for k,v in data[kind].items()]
-        # One transaction protects the complete index, including backup receipts.
-        db.execute('DELETE FROM entities WHERE kind=?', (kind,))
-        db.executemany('INSERT INTO entities VALUES(?,?,?)', rows)
+        # Keep the full-snapshot contract, but avoid dirtying pages for every
+        # historical recording when only an active recording has changed.
+        current_ids = {row[1] for row in rows}
+        previous_ids = {row[0] for row in db.execute('SELECT id FROM entities WHERE kind=?', (kind,))}
+        db.executemany('DELETE FROM entities WHERE kind=? AND id=?',
+                       ((kind, key) for key in previous_ids - current_ids))
+        db.executemany('''INSERT INTO entities VALUES(?,?,?)
+            ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload
+            WHERE entities.payload != excluded.payload''', rows)
     db.execute('INSERT OR REPLACE INTO revisions VALUES(1,?)', (time.time(),))
 
 def _append_signer_events(db, data, append):
@@ -90,6 +96,8 @@ def _append_signer_events(db, data, append):
 
 def save(state_file, data, *, signer_append=None):
     with connect(state_file) as db:
+        # Acquire the writer lock before reading the previous snapshot IDs.
+        db.execute('BEGIN IMMEDIATE')
         _save_snapshot(db, data)
         if signer_append is not None:
             _append_signer_events(db,data,signer_append)
