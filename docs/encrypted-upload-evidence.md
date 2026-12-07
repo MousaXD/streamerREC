@@ -228,3 +228,27 @@ required. The synthetic adapter exercises this boundary, but is not a provider
 authentication implementation or a remote durability attestation. No real
 provider requests or content reads are introduced; never deploy a mock adapter
 as a trust source or grant it live credentials without separate owner review.
+
+### Authenticated collector exchange
+
+`collect_authenticated` adds a separate, pinned Ed25519 collector response
+boundary to the existing scoped collection. It accepts an injected byte
+exchange, not a URL, credentials, or a signing key. Each request is bounded
+canonical JSON with a fresh random nonce, challenge, scope digest, method and
+the exact object ID/field list when applicable. The response is a 64-byte
+signature followed by at most 64 KiB of raw JSON. The signed message is the
+ASCII domain `StreamRec independent collector response v1` plus NUL, then
+the raw 32-byte SHA-256 request digest and raw 32-byte SHA-256 response digest.
+The verifier checks the signature before parsing, rejects duplicate keys,
+and rejects replay across requests, altered frames, oversize frames and
+identical uploader/collector key pins. The exchange must enforce its own
+response size and timeout limits before allocating a frame; the verifier
+also checks elapsed time and the returned frame's size. A kernel-blocked
+transport is not interruptible by this interface alone.
+
+The signing service must itself independently authenticate the provider,
+enforce verifier-authorized scope and bind each statement to that context.
+The synthetic exchange exercises the cryptographic boundary only. The
+resulting observation still needs the independent final collector signature
+and single-use ledger consumption. There is no unsigned fallback in this
+entry point and no claim of cloud completion or deletion authorization.

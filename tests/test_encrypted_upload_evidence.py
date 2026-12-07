@@ -346,6 +346,36 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         adapter=Adapter();observation=collect(adapter)
         self.assertEqual(adapter.calls[:2],['vault','nested']);self.assertEqual(len(adapter.calls),5)
         self.assertEqual(adapter.identities,2)
+        # An independent signing process authenticates every exact request
+        # and response. The client possesses only the pinned public key.
+        signed_calls=[]; previous=[]
+        def exchange(request,*,timeout):
+            self.assertTrue(0<timeout<=5)
+            decoded=json.loads(request);signed_calls.append(decoded)
+            self.assertEqual(decoded['challenge'],challenge);self.assertEqual(decoded['scope_sha256'],scope_digest)
+            if decoded['method']=='identity':response=identity
+            else:
+                self.assertEqual(decoded['fields'],list(collector.FIELDS))
+                oid=decoded['object_id'];response={'identity':identity,'requested_id':oid,'redirected':False,'http_status':200,'file':objects[oid]}
+            raw=json.dumps(response,separators=(',',':')).encode()
+            message=root/'transport-message';message.write_bytes(collector.response_message(request,raw))
+            signature=root/'transport-signature'
+            openssl('pkeyutl','-sign','-inkey',root/'observation.pem','-rawin','-in',message,'-out',signature)
+            reply=signature.read_bytes()+raw;previous.append(reply);return reply
+        def authenticated(transport=exchange,**overrides):
+            args=dict(challenge=challenge,scope_digest=scope_digest,manifest_key=keys['manifest_key'],manifest_fingerprint=pins[0],
+                      manifest_signature=keys['manifest_signature'],issued=1000,expires=1060,clock=lambda:1010,
+                      collector_key=keys['observation_key'],collector_fingerprint=pins[1],exchange=transport)
+            return collector.collect_authenticated(self.receipt,self.manifest,scope_path,**{**args,**overrides})
+        observation=authenticated()
+        self.assertEqual(len(signed_calls),7)
+        self.assertEqual(len({r['nonce'] for r in signed_calls}),7)
+        self.assertEqual([r['object_id'] for r in signed_calls if r['method']=='metadata'][:2],['vault','nested'])
+        for transport in (lambda req,timeout:previous[0],lambda req,timeout:exchange(req,timeout=timeout)[:-1]+b'!',
+                          lambda req,timeout:b'x'*(collector.MAX_SIGNED_REPLY+65)):
+            with self.assertRaises(ValueError):authenticated(transport)
+        with self.assertRaises(ValueError):authenticated(collector_fingerprint=pins[0])
+        with self.assertRaises(ValueError):authenticated(collector_fingerprint='0'*64)
         self.write(self.observation,observation);sign('observation',self.observation)
         result=session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,scope_path=scope_path,now=1020,**keys)
         self.assertEqual(result,{'comparison':'matched_scoped_authenticated_statements','objects':5,'cloud_durability':'unknown','deletion_authorized':False})

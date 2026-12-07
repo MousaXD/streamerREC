@@ -7,12 +7,78 @@ No adapter, credentials, endpoint, key custody or signing service is bundled.
 from __future__ import annotations
 
 import hmac
+import hashlib
 import json
+import secrets
 import time
 
 from scripts import check_encrypted_upload_evidence as evidence
 
 FIELDS = ('id','name','parents','mimeType','trashed','size','headRevisionId','sha256Checksum')
+MAX_SIGNED_REPLY = 64 * 1024
+
+
+def response_message(request, response):
+    """Independent response signature binds the exact request and response bytes."""
+    evidence.require(isinstance(request,bytes) and 0<len(request)<=4096
+                     and isinstance(response,bytes) and 0<len(response)<=MAX_SIGNED_REPLY)
+    return (b'StreamRec independent collector response v1\0'+hashlib.sha256(request).digest()
+            +hashlib.sha256(response).digest())
+
+
+class AuthenticatedCollectorAdapter:
+    """Verify a separately pinned collector's per-call statements.
+
+    The exchange transports bytes; it receives no private key, credentials or
+    endpoint. It must enforce its timeout. The remote producer must enforce
+    its own verifier-authorized scope and actual provider authentication.
+    """
+    def __init__(self, *, exchange, challenge, scope_digest, key, fingerprint, monotonic=time.monotonic):
+        evidence.require(all(isinstance(v,str) and evidence.SHA.fullmatch(v) for v in (challenge,scope_digest)))
+        self.key=evidence.verified_key(key,fingerprint)
+        self.exchange=exchange
+        self.challenge=challenge
+        self.scope_digest=scope_digest
+        self.monotonic=monotonic
+
+    def _call(self, method, *, timeout, **args):
+        evidence.require(type(timeout) in (int,float) and 0<timeout<=5)
+        deadline=self.monotonic()+timeout
+        request=json.dumps({'schema':1,'challenge':self.challenge,'scope_sha256':self.scope_digest,
+                            'nonce':secrets.token_hex(32),'method':method,**args},
+                           sort_keys=True,separators=(',',':')).encode('ascii')
+        evidence.require(len(request)<=4096)
+        reply=self.exchange(request,timeout=timeout)
+        evidence.require(isinstance(reply,bytes) and 64<len(reply)<=64+MAX_SIGNED_REPLY
+                         and self.monotonic()<deadline)
+        raw=reply[64:]
+        evidence.verify_signature(self.key,reply[:64],response_message(request,raw))
+        evidence.require(self.monotonic()<=deadline)
+        def unique(pairs):
+            result={}
+            for key,value in pairs:
+                evidence.require(key not in result);result[key]=value
+            return result
+        result=json.loads(raw,object_pairs_hook=unique)
+        evidence.require(isinstance(result,dict))
+        return result
+
+    def identity(self, *, timeout):
+        return self._call('identity',timeout=timeout)
+
+    def metadata(self, object_id, *, fields, timeout):
+        evidence.require(evidence.valid_id(object_id) and fields==FIELDS)
+        return self._call('metadata',timeout=timeout,object_id=object_id,fields=fields)
+
+
+def collect_authenticated(receipt_path, manifest_path, scope_path, *, collector_key,
+                          collector_fingerprint, exchange, **kwargs):
+    """Use only authenticated per-call evidence; no implicit unsigned fallback."""
+    evidence.require(collector_fingerprint!=kwargs.get('manifest_fingerprint') and 'adapter' not in kwargs)
+    adapter=AuthenticatedCollectorAdapter(exchange=exchange,challenge=kwargs['challenge'],
+        scope_digest=kwargs['scope_digest'],key=collector_key,fingerprint=collector_fingerprint,
+        monotonic=kwargs.get('monotonic',time.monotonic))
+    return collect(receipt_path,manifest_path,scope_path,adapter=adapter,**kwargs)
 
 
 def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
