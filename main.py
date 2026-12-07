@@ -2665,6 +2665,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     proc              = None
     duration_task     = None
     file_captured     = False  # pre-init so `finally` can read it even if we fail early
+    capture_refusal   = None
     preferred_ext = "ts" if platform == "bigo" else "flv" if capture_engine == "streamlink" else fmt.lower()
     journal = None
 
@@ -2844,6 +2845,12 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                             journal["opened_identity"] = opened
                             _save_state_sync(durable=True)
                     continue
+                # Keep fixed-status evidence separately from the bounded
+                # log ring, including after partial media has been written.
+                if platform == "bigo" or platform_key(url) == "tiktok":
+                    refusal = extractor_viewer_refusal(line)
+                    if refusal:
+                        capture_refusal = refusal
                 rec["log"].append(line)
                 log_max, log_trim = get_log_limits()
                 if len(rec["log"]) > log_max:
@@ -2874,16 +2881,26 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         file_captured = owned_capture() is not None
         # yt-dlp can return a nonzero exit at a normal broadcast end. The
         # native BIGO reader and Streamlink use a nonzero exit for failures.
-        source_interrupted = (rc != 0 and not rec.get("stopping")
+        refused = capture_refusal is not None and (not rec.get("stopping")
+                    or rec.get("capture_interruption") in ("stalled", "startup_timeout"))
+        source_interrupted = ((rc != 0 or refused) and not rec.get("stopping")
                               and (platform == "bigo" or capture_engine == "streamlink"))
         if source_interrupted and file_captured:
             rec["capture_interruption"] = "source"
-        if source_interrupted or rec.get("capture_interruption") in ("stalled", "startup_timeout"):
+        if refused or source_interrupted or rec.get("capture_interruption") in ("stalled", "startup_timeout"):
             rec["status"] = "error"
         else:
             rec["status"] = "completed" if (rec.get("stopping") or file_captured) else "error"
-        if rec.get("capture_interruption") == "startup_timeout":
+        if refused:
+            rec["live_check_status"] = "unknown"
+            rec["error"] = "Provider declined the capture request; automatic checks will resume after cooldown"
+            _monitor_note_refusal(rec["channel_id"], ch)
+            if channels.get(rec["channel_id"]) is ch:
+                _monitor_state(rec["channel_id"], ch)["last_refusal"] = capture_refusal
+        elif rec.get("capture_interruption") == "startup_timeout":
             rec["error"] = "Recording startup timed out without receiving media"
+            if used_resolved_video and channels.get(rec["channel_id"]) is ch:
+                _monitor_state(rec["channel_id"], ch)["handoff_block_until"] = time.monotonic() + 300
         elif rec.get("capture_interruption") == "stalled":
             rec["error"] = "Recording stopped after the stream stopped sending data"
         elif rc == 0 and rec["status"] == "error":
@@ -3451,7 +3468,9 @@ def _monitor_note_capture_end(ch_id, ch, rec):
     if rec.get("live_check_status") == "offline":
         state.update(capture_failures=0, capture_retry_until=0)
         return
-    elapsed = (rec.get("ended_at") or time.time()) - (rec.get("media_started_at") or rec.get("started_at") or rec.get("created_at") or time.time())
+    # Time spent retrying or stalled after the last actual media growth
+    # must not reset the short-capture failure streak.
+    elapsed = (rec.get("last_media_at") or rec.get("ended_at") or time.time()) - (rec.get("media_started_at") or rec.get("started_at") or rec.get("created_at") or time.time())
     if elapsed >= 120 and rec.get("bytes", 0) > 0:
         state.update(capture_failures=0, capture_retry_until=0)
         return

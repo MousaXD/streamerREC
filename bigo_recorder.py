@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from bigo import BIGO_USER_AGENT, BigoError, decrypt_web_protection_prefix
 from capture_evidence import write_open_evidence
+from live_features import extractor_viewer_refusal
 from streamlink import Streamlink
 from streamlink.exceptions import StreamError
 from streamlink.session.http import SSLContextAdapter
@@ -39,6 +40,22 @@ from streamlink.stream.hls.m3u8 import HLSPlaylist
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from requests import Response
+
+
+class BigoAccessRefused(BigoError):
+    """Only a sanitized status survives a provider exception."""
+
+
+def _raise_if_refused(exc):
+    # Streamlink may wrap a requests exception in several layers. Do not
+    # continue to another advertised rendition/source after explicit denial.
+    seen = set()
+    while exc is not None and id(exc) not in seen and len(seen) < 8:
+        seen.add(id(exc))
+        refusal = extractor_viewer_refusal(str(exc)[:8192])
+        if refusal:
+            raise BigoAccessRefused(f"HTTP Error {refusal['status']}") from None
+        exc = exc.__cause__ or exc.__context__
 
 
 class TLS12Adapter(SSLContextAdapter):
@@ -184,6 +201,7 @@ def _open_stream(session: Streamlink, url: str, quality: str):
         try:
             reader = variants[selected].open()
         except (StreamError, OSError) as exc:
+            _raise_if_refused(exc)
             error = exc
             print(f"[BIGO] Advertised rendition {selected} unavailable; trying next", flush=True)
             continue
@@ -280,6 +298,7 @@ def _open_best_source(session: Streamlink, urls: list[str], quality: str):
                 label = f"{sample.width}x{sample.height}" if sample.resolution else "resolution unverified"
                 print(f"[BIGO] Advertised source {index}/{len(urls)}: {label}", flush=True)
             except Exception as exc:
+                _raise_if_refused(exc)
                 # URLs can contain playback credentials. Never log exceptions
                 # from alternate sources verbatim.
                 print(f"[BIGO] Advertised source {index} unavailable ({type(exc).__name__})", flush=True)
@@ -405,6 +424,11 @@ def main() -> int:
     except Exception as exc:
         # HTTP/Streamlink errors can include signed media URLs or cookies.
         # Keep diagnostics useful without persisting their raw messages.
+        try:
+            _raise_if_refused(exc)
+        except BigoAccessRefused as refusal:
+            print(f"[BIGO] recorder error: {refusal}", file=sys.stderr, flush=True)
+            return 1
         if isinstance(exc, FileExistsError):
             reason = "Capture destination already exists; existing media retained"
         elif isinstance(exc, OSError) and exc.errno == 28:

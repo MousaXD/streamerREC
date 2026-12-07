@@ -119,6 +119,25 @@ class BigoRecorderTests(unittest.TestCase):
         self.assertEqual(selected.read(10), b"tial")
         self.assertEqual(selected.read(10), b"remaining")
 
+    def test_explicit_refusal_does_not_switch_advertised_source_or_rendition(self):
+        from bigo_recorder import BigoAccessRefused
+        from streamlink.exceptions import StreamError
+        reader=Mock()
+        with patch("bigo_recorder._open_stream",side_effect=[StreamError("HTTP Error 429 https://example.invalid/?token=fixture"),reader]) as open_stream:
+            with self.assertRaisesRegex(BigoAccessRefused,"^HTTP Error 429$"):
+                _open_best_source(Mock(),["https://example.invalid/a","https://example.invalid/b"],"best")
+            self.assertEqual(open_stream.call_count,1)
+        first,second=Mock(),Mock()
+        first.open.side_effect=StreamError("HTTP Error 403")
+        with patch("bigo_recorder.BigoHLSStream.parse_variant_playlist",return_value={"720p|1000k":first,"360p|500k":second}):
+            with self.assertRaises(BigoAccessRefused):_open_stream(Mock(),"https://example.invalid/a","best")
+            second.open.assert_not_called()
+
+    def test_refusal_cli_diagnostic_contains_status_not_url(self):
+        with patch('sys.argv',['bigo_recorder','--url','https://example.invalid/live','--output','fixture.ts']),patch('bigo_recorder.record',side_effect=OSError('HTTP Error 429 https://example.invalid/?token=fixture')),redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(),1)
+        self.assertEqual(err.getvalue().strip(),'[BIGO] recorder error: HTTP Error 429')
+
     def test_cross_source_quality_ranking(self):
         low = _SourceSample(Mock(), b"x", 360, 640, 700000)
         high = _SourceSample(Mock(), b"x", 1080, 1920, 3000000)

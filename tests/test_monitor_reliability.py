@@ -74,6 +74,18 @@ class MonitorReliabilityTests(unittest.IsolatedAsyncioTestCase):
             main._monitor_note_capture_end("c",ch,{"status":"completed","started_at":100,"ended_at":250,"bytes":50})
             self.assertEqual(state["capture_retry_until"],0)
 
+    async def test_long_idle_tail_does_not_reset_failure_streak(self):
+        ch={"id":"c","url":URL,"monitoring":True}
+        with patch.object(main,"channels",{"c":ch}),patch.object(main,"_monitor_runtime",{}),patch.dict(main.settings,{"retry_delay":15}):
+            rec={"status":"error","started_at":100,"media_started_at":101,"last_media_at":102,"ended_at":900,"bytes":10}
+            for delay in (15,30,60,120,240,300):
+                main._monitor_note_capture_end("c",ch,rec)
+                state=main._monitor_state("c",ch)
+                self.assertAlmostEqual(state["capture_retry_until"]-time.monotonic(),delay,delta=.1)
+            rec["last_media_at"]=250
+            main._monitor_note_capture_end("c",ch,rec)
+            self.assertEqual(state["capture_retry_until"],0)
+
     async def test_shutdown_and_failed_state_block_manual_and_auto_admission(self):
         ch={"id":"c","url":URL,"monitoring":True}
         with patch.object(main,"channels",{"c":ch}),patch.object(main,"recordings",{}),patch.object(main,"_monitor_runtime",{}):

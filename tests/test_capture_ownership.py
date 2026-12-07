@@ -215,6 +215,29 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec['status'],'error');self.assertFalse(rec.get('filepath'))
         self.assertEqual(unrelated.read_bytes(),b'foreign');self.assertEqual(rec['bytes'],0)
 
+    async def test_bigo_partial_capture_refusal_survives_log_ring_and_blocks_retry(self):
+        rec=self.record('refusal-partial','Bigo')
+        ch=self.channels['refusal-partial'];ch['monitoring']=True
+        resolution=main._bigo_resolution(rec['url'],'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
+        async def spawn(*cmd,**kwargs):
+            out=self.output(cmd)
+            with out.open('xb') as fd:
+                write_open_evidence(out,fd.fileno(),cmd[cmd.index('--ownership-nonce')+1])
+                fd.write(b'owned partial')
+            return FixtureProcess(['[BIGO] HTTP Error 429']+['fixture progress']*160,code=0)
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn) as create,patch.object(main,'_monitor_runtime',{}),patch.dict(main.settings,{'auto_retry':True,'monitor_interval':60}):
+            await main._run_recording(rec['id'],bigo_resolution=resolution)
+            state=main._monitor_state(rec['id'],ch)
+            self.assertEqual(state['last_refusal']['status'],429)
+            self.assertGreater(state['refusal_until']-time.monotonic(),119)
+            self.assertFalse(main._automatic_capture_allowed(rec['id'],ch))
+        self.assertEqual(create.call_count,1)
+        self.assertEqual(rec['status'],'error')
+        self.assertEqual(rec['live_check_status'],'unknown')
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned partial')
+        self.assertNotIn('[BIGO] HTTP Error 429',rec['log'])
+        self.assertIsNone(ch['recording_id'])
+
     async def test_bigo_requires_exclusive_open_marker_even_on_stop(self):
         rec=self.record('bigo','Bigo'); seen=[]
         resolution=main._bigo_resolution(rec['url'],'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
