@@ -154,3 +154,54 @@ the tool cannot provide hardware-backed anti-rollback protection or trust an
 untrusted host. No signing keys, provider credentials, media reads, network
 requests or runtime integration. A successful session still reports unknown
 cloud durability and does not authorize deletion.
+
+## Optional scoped mapping and collector statements (schema 2)
+
+For an independently reviewed future producer/collector integration, the
+verifier can additionally bind an exact context file at challenge issuance.
+Use the existing `issue` and `verify` commands with `--scope scope.json` on
+both. The scope must come from the verifier's trusted private review process,
+not either producer or a mounted folder. It contains exactly:
+
+* `schema: 1`, `provider: "google_drive_v3"`, `namespace_id`, `root_id`,
+  `collector_principal` (opaque, independently reviewed identifiers for the
+  expected storage context, folder and approved collector identity);
+* `mapping_profile_sha256` (digest of the separately reviewed encryption-side
+  mapping contract/version), `receipt_sha256` (exact receipt bytes);
+* `plaintext_sha256` with exactly `media` and `metadata`, each a separately
+  trusted SHA-256 of the intended plaintext. Existing receipt MD5 values,
+  local mount visibility and producer self-assertions are not substitutes.
+
+Schema 2 signed statements retain all schema 1 object/ancestry/checksum checks
+and additionally include `scope_sha256` (exact scope bytes) and `namespace_id`
+on both sides. The manifest includes `mapping_profile_sha256` and `mapping`,
+exactly two rows with `role`, `plaintext_sha256`, `plaintext_bytes`, and
+`object_ids`. The declared plaintext SHA-256 must match the verifier scope,
+size must match the receipt, and each object ID must belong exactly to that
+role's complete declared ciphertext object set, with no duplicates or swaps.
+The collector statement includes the expected `collector_principal`,
+`collection_method: "drive_v3_files_get"`, `started_at`, and every file/folder
+row additionally carries `requested_id`, `http_status: 200`, and its individual
+`observed_at`. The requested ID must equal the observed ID; timestamps must
+fall within the collection window, after challenge issuance and declared upload
+completion. No pagination completeness or atomic multi-object snapshot is
+inferred from this per-object observation contract.
+
+The ledger stores a domain-separated tagged commitment to receipt and scope
+digests using the existing private TEXT column; no ledger migration. Legacy
+sessions still require schema 1 and no scope. A scoped session requires the
+identical scope bytes and schema 2 on both signed statements; there is no
+fallback. Older verifier versions reject tagged commitments (and may consume
+the challenge), so use the matching tool version. Both producers continue to
+sign the exact existing role/challenge/digest framing. The scope is bound by
+both signatures and the verifier's independently stored commitment.
+
+Success is `matched_scoped_authenticated_statements`, still accompanied by
+`cloud_durability: unknown` and `deletion_authorized: false`. This is a stricter
+offline statement contract, not a Drive connector, vault mapper, or proof
+of provider authentication: the verifier must separately establish actual
+plaintext/ciphertext mapping, account/namespace identity, reviewed profile,
+collector authentication, key custody, and completeness of ancillary vault
+objects. No real provider requests, media reads, credentials, signing keys,
+or automatic deletion path are introduced. Never fabricate a scope from
+untrusted evidence or use the old unscoped mode as a scoped-session fallback.

@@ -209,3 +209,73 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
                 session.consume(path,second['challenge'],self.receipt,self.manifest,self.observation,now=1002,**dummy)
             compare.assert_called_once()
             self.assertEqual(compare.call_args.kwargs['expected_receipt_digest'],hashlib.sha256(self.receipt.read_bytes()).hexdigest())
+
+    @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL CLI needed for independent signature fixture')
+    def test_scoped_mapping_and_per_object_observations_fail_closed(self):
+        root=self.receipt.parent; ledger=root/'scoped.sqlite3'; scope_path=root/'scope.json'
+        scope={'schema':1,'provider':'google_drive_v3','namespace_id':'fixture_namespace',
+               'root_id':'vault','collector_principal':'fixture_collector',
+               'mapping_profile_sha256':'c'*64,'receipt_sha256':self.plan['receipt_sha256'],
+               'plaintext_sha256':{'media':'d'*64,'metadata':'e'*64}}
+        scope_digest=self.write(scope_path,scope)
+        plan={**self.plan,'schema':2,'scope_sha256':scope_digest,'namespace_id':scope['namespace_id'],
+              'mapping_profile_sha256':scope['mapping_profile_sha256'],
+              'mapping':[{'role':'media','plaintext_sha256':'d'*64,'plaintext_bytes':10,'object_ids':['video']},
+                         {'role':'metadata','plaintext_sha256':'e'*64,'plaintext_bytes':20,'object_ids':['sidecar']}]}
+        seen={**self.seen,'schema':2,'scope_sha256':scope_digest,'namespace_id':scope['namespace_id'],
+              'collector_principal':scope['collector_principal'],'collection_method':'drive_v3_files_get',
+              'started_at':1005,'files':[dict(row,requested_id=row['id'],http_status=200,observed_at=1007)
+                                         for row in self.seen['files']]}
+        keys={}; pins=[]
+        def openssl(*values):
+            subprocess.run(['openssl',*map(str,values)],check=True,timeout=5,
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for role in ('manifest','observation'):
+            priv=root/(role+'.pem'); pub=root/(role+'.der'); sig=root/(role+'.sig')
+            openssl('genpkey','-algorithm','ED25519','-out',priv)
+            openssl('pkey','-in',priv,'-pubout','-outform','DER','-out',pub)
+            pins.append(hashlib.sha256(pub.read_bytes()).hexdigest())
+            keys.update({role+'_key':pub,role+'_signature':sig})
+        def attempt(p=plan,o=seen,*,fault=None,issue_scope=scope_path,consume_scope=scope_path):
+            issued=session.issue(ledger,self.receipt,*pins,now=1000,ttl=60,scope_path=issue_scope)
+            challenge=issued['challenge']; md=self.write(self.manifest,p)
+            self.write(self.observation,{**o,'manifest_sha256':md})
+            for role,path in (('manifest',self.manifest),('observation',self.observation)):
+                message=root/'message'; message.write_bytes(b'StreamRec encrypted upload evidence v1\0'+role.encode()+b'\0'
+                    +bytes.fromhex(challenge)+hashlib.sha256(path.read_bytes()).digest())
+                openssl('pkeyutl','-sign','-inkey',root/(role+'.pem'),'-rawin','-in',message,'-out',keys[role+'_signature'])
+            if fault=='scope':scope_path.write_bytes(scope_path.read_bytes()+b' ')
+            try:
+                return session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,now=1020,
+                                       scope_path=consume_scope,**keys)
+            finally:
+                # Regardless of outcome, the same claimed session is unusable.
+                self.write(scope_path,scope)
+                with self.assertRaises(ValueError):
+                    session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,now=1020,
+                                    scope_path=consume_scope,**keys)
+        self.assertEqual(attempt(),{'comparison':'matched_scoped_authenticated_statements','objects':5,
+                                    'cloud_durability':'unknown','deletion_authorized':False})
+        for fault in ('scope','missing_scope','downgrade','wrong_namespace','wrong_principal','mapping_profile',
+                      'wrong_plain_hash','wrong_plain_size','swapped_ids','duplicate_ids','missing_id',
+                      'stale_row','future_row','bad_status','wrong_requested_id','early_collection'):
+            p=copy.deepcopy(plan);o=copy.deepcopy(seen); kw={}
+            if fault=='scope':kw['fault']='scope'
+            elif fault=='missing_scope':kw['consume_scope']=None
+            elif fault=='downgrade':p['schema']=o['schema']=1
+            elif fault=='wrong_namespace':o['namespace_id']='other'
+            elif fault=='wrong_principal':o['collector_principal']='other'
+            elif fault=='mapping_profile':p['mapping_profile_sha256']='0'*64
+            elif fault=='wrong_plain_hash':p['mapping'][0]['plaintext_sha256']='0'*64
+            elif fault=='wrong_plain_size':p['mapping'][0]['plaintext_bytes']=11
+            elif fault=='swapped_ids':p['mapping'][0]['object_ids']=['sidecar']
+            elif fault=='duplicate_ids':p['mapping'][0]['object_ids']=['video','video']
+            elif fault=='missing_id':p['mapping'][0]['object_ids']=[]
+            elif fault=='stale_row':o['files'][0]['observed_at']=1004
+            elif fault=='future_row':o['files'][0]['observed_at']=1011
+            elif fault=='bad_status':o['files'][0]['http_status']=403
+            elif fault=='wrong_requested_id':o['files'][0]['requested_id']='other'
+            elif fault=='early_collection':o['started_at']=999
+            with self.subTest(fault=fault),self.assertRaises(ValueError):attempt(p,o,**kw)
+        # Legacy session can't accept scoped input, even when signed correctly.
+        with self.assertRaises(ValueError):attempt(issue_scope=None)

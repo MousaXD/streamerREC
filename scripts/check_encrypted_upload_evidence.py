@@ -68,6 +68,64 @@ def timestamp(value):
     return type(value) is int and 0 < value < 2**53
 
 
+def validate_scope(scope, receipt_digest):
+    """Verifier-owned context, not a claim obtained from either producer."""
+    require(isinstance(scope, dict) and set(scope) == {
+        'schema', 'provider', 'namespace_id', 'root_id', 'collector_principal',
+        'mapping_profile_sha256', 'receipt_sha256', 'plaintext_sha256'})
+    require(type(scope['schema']) is int and scope['schema'] == 1
+            and scope['provider'] == 'google_drive_v3'
+            and all(valid_id(scope[k]) for k in ('namespace_id','root_id','collector_principal'))
+            and scope['receipt_sha256'] == receipt_digest
+            and isinstance(scope['mapping_profile_sha256'], str)
+            and SHA.fullmatch(scope['mapping_profile_sha256']) is not None)
+    plain = scope['plaintext_sha256']
+    require(isinstance(plain, dict) and set(plain) == {'media','metadata'}
+            and all(isinstance(d, str) and SHA.fullmatch(d) is not None for d in plain.values()))
+
+
+def scoped_receipt_commitment(receipt_digest, scope_digest):
+    require(all(isinstance(d, str) and SHA.fullmatch(d) is not None for d in (receipt_digest,scope_digest)))
+    # The v1 ledger treats this tagged commitment as an invalid receipt hash
+    # and fails closed. No schema migration or silent fallback to v1.
+    return 'v2:' + hashlib.sha256(b'StreamRec scoped evidence v2\0' + bytes.fromhex(receipt_digest)
+                                  + bytes.fromhex(scope_digest)).hexdigest()
+
+
+def validate_mapping(receipt, manifest, observation, expected, scope, scope_digest, *, not_before):
+    require(timestamp(not_before) and isinstance(scope_digest,str) and SHA.fullmatch(scope_digest) is not None)
+    for bundle in (manifest, observation):
+        require(bundle.get('scope_sha256') == scope_digest
+                and bundle.get('namespace_id') == scope['namespace_id'])
+    require(manifest['root_id'] == scope['root_id']
+            and manifest.get('mapping_profile_sha256') == scope['mapping_profile_sha256'])
+    require(observation.get('collector_principal') == scope['collector_principal']
+            and observation.get('collection_method') == 'drive_v3_files_get'
+            and timestamp(observation.get('started_at'))
+            and max(not_before,manifest['completed_at']) <= observation['started_at'] <= observation['observed_at'])
+    mapping = manifest.get('mapping')
+    require(isinstance(mapping,list) and len(mapping) == 2)
+    roles = {row['id']:row['role'] for row in manifest['objects']}
+    used_roles = set()
+    for row in mapping:
+        require(isinstance(row,dict) and set(row) == {'role','plaintext_sha256','plaintext_bytes','object_ids'})
+        role = row['role']
+        require(isinstance(role,str) and role in ('media','metadata') and role not in used_roles)
+        used_roles.add(role)
+        require(row['plaintext_sha256'] == scope['plaintext_sha256'][role]
+                and type(row['plaintext_bytes']) is int
+                and row['plaintext_bytes'] == receipt['bytes' if role == 'media' else 'metadata_bytes'])
+        ids = row['object_ids']
+        require(isinstance(ids,list) and 0 < len(ids) <= MAX_OBJECTS and all(valid_id(i) for i in ids))
+        require(len(set(ids)) == len(ids) and set(ids) == {i for i in expected if roles[i] == role})
+    # Every observation is explicitly tied to an exact requested provider ID
+    # and its own collection time, not just a batch-completion timestamp.
+    for row in observation['files']:
+        require(row.get('requested_id') == row['id'] and type(row.get('http_status')) is int
+                and row['http_status'] == 200 and timestamp(row.get('observed_at'))
+                and observation['started_at'] <= row['observed_at'] <= observation['observed_at'])
+
+
 def object_fields(row):
     require(isinstance(row, dict))
     require(valid_id(row.get('id')) and isinstance(row.get('name'), str)
@@ -101,16 +159,18 @@ def compare(receipt_path, manifest_path, observation_path, *, manifest_digest, o
                           now=now, max_age=max_age)
 
 
-def compare_values(receipt, receipt_digest, manifest, manifest_digest, observation, *, now, max_age):
+def compare_values(receipt, receipt_digest, manifest, manifest_digest, observation, *, now, max_age,
+                   scope=None, scope_digest=None, not_before=None):
     require(isinstance(receipt, dict))
     for name, digest, size in (('media', 'md5', 'bytes'), ('metadata', 'metadata_md5', 'metadata_bytes')):
         require(isinstance(receipt.get(name), str) and 0 < len(receipt[name]) <= 1024
                 and isinstance(receipt.get(digest), str) and MD5.fullmatch(receipt[digest]) is not None
                 and type(receipt.get(size)) is int and 0 < receipt[size] < 2**63)
-    require(isinstance(manifest, dict) and type(manifest.get('schema')) is int and manifest['schema'] == 1
+    schema = 2 if scope is not None else 1
+    require(isinstance(manifest, dict) and type(manifest.get('schema')) is int and manifest['schema'] == schema
             and manifest.get('receipt_sha256') == receipt_digest and manifest.get('complete_object_set') is True
             and valid_id(manifest.get('root_id')) and timestamp(manifest.get('completed_at')))
-    require(isinstance(observation, dict) and type(observation.get('schema')) is int and observation['schema'] == 1
+    require(isinstance(observation, dict) and type(observation.get('schema')) is int and observation['schema'] == schema
             and observation.get('manifest_sha256') == manifest_digest and timestamp(observation.get('observed_at')))
     current = int(time.time()) if now is None else now
     require(timestamp(current) and manifest['completed_at'] <= observation['observed_at'] <= current
@@ -143,6 +203,9 @@ def compare_values(receipt, receipt_digest, manifest, manifest_digest, observati
             require(len(parents) == 1 and parents[0] in expected
                     and expected[parents[0]]['mimeType'] == FOLDER)
             object_id = parents[0]
+    if scope is not None:
+        validate_scope(scope,receipt_digest)
+        validate_mapping(receipt,manifest,observation,expected,scope,scope_digest,not_before=not_before)
     return {'comparison': 'matched_supplied_evidence', 'objects': len(expected),
             'cloud_durability': 'unknown', 'deletion_authorized': False}
 
@@ -187,7 +250,8 @@ def verify_signature(key, signature, message):
 def compare_authenticated(receipt_path, manifest_path, observation_path, *, challenge,
                           manifest_key, manifest_fingerprint, manifest_signature,
                           observation_key, observation_fingerprint, observation_signature,
-                          now=None, max_age=300, expected_receipt_digest=None, not_before=None):
+                          now=None, max_age=300, expected_receipt_digest=None, not_before=None,
+                          scope=None, scope_digest=None):
     """Verify two independently pinned producer keys and verifier challenge.
 
     A successful comparison authenticates the supplied statements under those
@@ -209,10 +273,10 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
     verify_signature(second, read_bytes(observation_signature, 64),
                      signature_message('observation', challenge, observation_digest))
     result = compare_values(receipt, receipt_digest, manifest, manifest_digest, observation,
-                            now=now, max_age=max_age)
+                            now=now, max_age=max_age, scope=scope, scope_digest=scope_digest, not_before=not_before)
     if not_before is not None:
         require(timestamp(not_before) and observation['observed_at'] >= not_before)
-    result['comparison'] = 'matched_authenticated_statements'
+    result['comparison'] = 'matched_scoped_authenticated_statements' if scope is not None else 'matched_authenticated_statements'
     return result
 
 

@@ -76,7 +76,7 @@ def ledger(path, *, create=False):
         db.close()
 
 
-def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, ttl=300, now=None):
+def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, ttl=300, now=None, scope_path=None):
     current = int(time.time()) if now is None else now
     evidence.require(evidence.timestamp(current) and type(ttl) is int and 1 <= ttl <= 3600
                      and evidence.timestamp(current + ttl))
@@ -84,12 +84,17 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
         evidence.require(isinstance(pin, str) and evidence.SHA.fullmatch(pin) is not None)
     evidence.require(manifest_fingerprint != observation_fingerprint)
     _, receipt_digest = evidence.read(receipt_path)
+    commitment = receipt_digest
+    if scope_path is not None:
+        scope, scope_digest = evidence.read(scope_path)
+        evidence.validate_scope(scope,receipt_digest)
+        commitment = evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
     challenge = secrets.token_hex(32)
     with ledger(path, create=True) as db:
         db.execute('BEGIN IMMEDIATE')
         evidence.require(db.execute('SELECT count(*) FROM sessions').fetchone()[0] < MAX_SESSIONS)
         db.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?,0)',
-                   (challenge, receipt_digest, manifest_fingerprint, observation_fingerprint, current, current + ttl))
+                   (challenge, commitment, manifest_fingerprint, observation_fingerprint, current, current + ttl))
     # Durable directory entry for a newly created ledger. If sync fails,
     # issue fails closed; a private ledger entry may remain unused.
     if os.name != 'nt':
@@ -102,7 +107,7 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
 
 
 def consume(path, challenge, receipt_path, manifest_path, observation_path, *, manifest_key,
-            manifest_signature, observation_key, observation_signature, now=None):
+            manifest_signature, observation_key, observation_signature, now=None, scope_path=None):
     current = int(time.time()) if now is None else now
     evidence.require(evidence.timestamp(current) and isinstance(challenge, str)
                      and evidence.SHA.fullmatch(challenge) is not None)
@@ -115,13 +120,25 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
                          'FROM sessions WHERE challenge=?', (challenge,)).fetchone()
         evidence.require(row is not None and row[5] == 0 and row[3] <= current <= row[4])
         receipt, manifest_pin, observation_pin, issued, expires, _ = row
+        evidence.require(isinstance(receipt, str))
         changed = db.execute('UPDATE sessions SET consumed=1 WHERE challenge=? AND consumed=0', (challenge,))
         evidence.require(changed.rowcount == 1)
+    scoped = {}
+    if receipt.startswith('v2:'):
+        evidence.require(scope_path is not None)
+        scope, scope_digest = evidence.read(scope_path)
+        _, receipt_digest = evidence.read(receipt_path)
+        evidence.validate_scope(scope,receipt_digest)
+        evidence.require(receipt == evidence.scoped_receipt_commitment(receipt_digest,scope_digest))
+        receipt = receipt_digest
+        scoped = {'scope':scope,'scope_digest':scope_digest}
+    else:
+        evidence.require(scope_path is None)
     result = evidence.compare_authenticated(receipt_path, manifest_path, observation_path,
         challenge=challenge, manifest_key=manifest_key, manifest_fingerprint=manifest_pin,
         manifest_signature=manifest_signature, observation_key=observation_key,
         observation_fingerprint=observation_pin, observation_signature=observation_signature,
-        expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued)
+        expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued, **scoped)
     # A real verification can cross the session deadline. Do not report a
     # successful result after it; deterministic fixture clocks are explicit.
     final = int(time.time()) if now is None else now
@@ -136,6 +153,7 @@ def main():
         p = sub.add_parser(action)
         p.add_argument('--ledger', type=Path, required=True)
         p.add_argument('--receipt', type=Path, required=True)
+        p.add_argument('--scope', type=Path, help='Verifier-owned scoped evidence context (optional v2 mode)')
         if action == 'issue':
             p.add_argument('--manifest-fingerprint', required=True)
             p.add_argument('--observation-fingerprint', required=True)
@@ -150,11 +168,11 @@ def main():
     a = parser.parse_args()
     try:
         if a.action == 'issue':
-            result = issue(a.ledger, a.receipt, a.manifest_fingerprint, a.observation_fingerprint, ttl=a.ttl)
+            result = issue(a.ledger, a.receipt, a.manifest_fingerprint, a.observation_fingerprint, ttl=a.ttl, scope_path=a.scope)
         else:
             result = consume(a.ledger, a.challenge, a.receipt, a.manifest, a.observation,
                              manifest_key=a.manifest_key, manifest_signature=a.manifest_signature,
-                             observation_key=a.observation_key, observation_signature=a.observation_signature)
+                             observation_key=a.observation_key, observation_signature=a.observation_signature, scope_path=a.scope)
     except (ValueError, OSError, TypeError, RecursionError, sqlite3.Error, subprocess.SubprocessError):
         print(json.dumps({'comparison':'unknown','cloud_durability':'unknown','deletion_authorized':False}))
         return 2
