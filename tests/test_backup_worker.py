@@ -287,6 +287,43 @@ class WorkerTests(unittest.TestCase):
             (nested/old['media']).write_bytes(b'incomplete')
             with self.assertRaisesRegex(RuntimeError,'size differs'):self.worker.execute(request)
             self.assertFalse((self.dest/old['media']).exists())
+    def test_fast_retry_preserves_known_timestamp_for_existing_media(self):
+        nested=self.dest/'StreamRec';nested.mkdir()
+        target=str(self.dest); identity=self.worker.identity(target)
+        real_stat=self.worker.stat_matches
+        def metadata_only(destination,relative,md5,size):
+            self.assertTrue(relative.endswith('.json'),'remote video hash requested')
+            return real_stat(destination,relative,md5,size)
+        with patch.object(self.worker,'stat_matches',side_effect=metadata_only):
+            for location in (self.dest,nested):
+                with self.subTest(location=location.name):
+                    self.meta['id']='r1' if location==self.dest else 'r2'
+                    request={'op':'sync_fast','source':self.media.name,'destination':str(location),
+                             'destination_identity':self.worker.identity(str(location)),'metadata':self.meta}
+                    ref=self.worker.execute(request)['ref']
+                    remote=location/ref['media']
+                    os.utime(self.media,ns=(self.media.stat().st_atime_ns,self.media.stat().st_mtime_ns+10**9))
+                    self.assertNotEqual(backup_worker.signature(self.media),ref['signature'])
+                    retry={**request,'destination':target,'destination_identity':identity,'prior':ref}
+                    if location==nested:
+                        retry['legacy']={'destination':str(nested),'identity':self.worker.identity(str(nested))}
+                    unchanged=self.worker.execute(retry)['ref']
+                    self.assertEqual(unchanged['remote_mtime_ns'],ref['remote_mtime_ns'])
+                    os.utime(remote,ns=(remote.stat().st_atime_ns,ref['remote_mtime_ns']+10**9))
+                    with patch.object(self.worker,'run',wraps=self.worker.run) as run:
+                        with self.assertRaisesRegex(RuntimeError,'timestamp changed'):
+                            self.worker.execute(retry)
+                        run.assert_not_called()
+                    # Historical receipts without a stamp remain recoverable.
+                    historical={k:v for k,v in ref.items() if k!='remote_mtime_ns'}
+                    recovered=self.worker.execute({**retry,'prior':historical})['ref']
+                    self.assertEqual(recovered['remote_mtime_ns'],remote.stat().st_mtime_ns)
+                    # A missing object can be safely copied from the local file.
+                    remote.unlink()
+                    restored=self.worker.execute(retry)['ref']
+                    self.assertEqual((Path(restored['destination'])/restored['media']).read_bytes(),self.media.read_bytes())
+                    self.assertEqual(restored['verification_method'],'size_and_metadata')
+                    self.assertNotIn('verified_at',restored)
     def test_sync_reuses_existing_nested_media_without_copying_it(self):
         nested=self.dest/'StreamRec';nested.mkdir()
         old=self.worker.execute({'op':'sync','source':self.media.name,'destination':str(nested),'metadata':self.meta})['ref']

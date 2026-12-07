@@ -382,11 +382,11 @@ class BackupWorker:
             raise RuntimeError('Mounted backup timestamp changed; manual verification required')
         return info.st_mtime_ns
 
-    def copy_mounted_quick(self, path, destination, relative, size):
+    def copy_mounted_quick(self, path, destination, relative, size, mtime_ns=None):
         # Content-addressed paths are immutable. Never overwrite an existing
         # file or download its video to calculate a destination checksum.
         try:
-            return self.mounted_media_stat(destination,relative,size)
+            return self.mounted_media_stat(destination,relative,size,mtime_ns)
         except FileNotFoundError:
             self.run('copyto','--immutable','--size-only','--ignore-checksum','--',str(path),self.target_file(destination,relative),timeout=7200)
             return self.mounted_media_stat(destination,relative,size)
@@ -864,7 +864,14 @@ class BackupWorker:
             payload=self.metadata_payload({'media':media,'md5':md5,'bytes':before[0]},meta)
             meta_md5=hashlib.md5(payload,usedforsecurity=False).hexdigest(); metadata=base+'/recording-'+meta_md5+'.json'
             if fast:
-                stamp=self.copy_mounted_quick(source,target,media,before[0])
+                # If this is the same logical object as a prior receipt, a
+                # retry must not silently adopt a changed timestamp. This also
+                # applies after a remount. A missing object may still be copied
+                # from local media, and older receipts may lack a timestamp.
+                expected_stamp=prior.get('remote_mtime_ns') if (
+                    prior.get('destination')==target and prior.get('media')==media
+                    and prior.get('md5')==md5 and prior.get('bytes')==before[0]) else None
+                stamp=self.copy_mounted_quick(source,target,media,before[0],expected_stamp)
             elif not reused:
                 self.copy_verified(source,target,media,md5,before[0])
             if signature(source)!=before: raise RuntimeError('Recording changed during upload')

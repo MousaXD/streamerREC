@@ -16,6 +16,14 @@ Validation: `tests/test_snapshot_write_efficiency.py` (2 passed, host synthetic 
 
 Measured on the host with 1,500 synthetic recording entities, 80 samples per entity, five saves each changing one row. Baseline median 357.4 ms and 15,000 entity mutations total; candidate median 72.9 ms and 5 entity mutations. This trigger-instrumented microbenchmark is not an end-to-end or production latency measurement. Serialization and ID scanning still scale with library size. Existing SQLite schema and rollback reader remain compatible.
 
+## Phase B — preserve mounted backup timestamp evidence on retry
+
+Commit identifier: `Preserve mounted backup timestamp evidence on retry`.
+
+`sync_fast` previously accepted the size of an existing content-addressed object and silently refreshed its timestamp, even when a previous receipt for the same logical object recorded a different timestamp. A local metadata/signature change could route a retry through this path, bypassing the continuity check used by `check_fast` and `sync_metadata_fast`. `backup_worker.py` now retains the expected timestamp when destination, media locator, digest and size match the prior receipt. Existing media with a changed timestamp fails before an rclone operation. Missing objects can be copied from local media; old receipts without timestamps and historical nested layouts remain supported. No new provider requests or video downloads were introduced.
+
+Validation: `tests/test_backup_worker.py -k fast` (3 passed, isolated local directories and empty rclone config); regression covers root/nested destination, unchanged and changed timestamp, missing media, historical receipt, and asserts that no remote video hash is requested. This remains size-and-metadata evidence only, not a cryptographic verification or an attestation that Google Drive has uploaded encrypted content. Cloud completion needs a trustworthy provider-specific observation and a mapping to encrypted objects; a generic Cryptomator mount cannot attest it.
+
 ## Prioritized backlog
 
 1. Capture finalization and restart recovery: avoid indexing private staged media as a normal backup source; preserve ownership evidence and historical artifacts, recover only through explicit authorization or verified normal crash handling.
