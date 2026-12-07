@@ -31,6 +31,7 @@ SAFE_PART = re.compile(r'[a-zA-Z0-9_.-]{1,180}\Z')
 DIGEST = re.compile(r'[0-9a-f]{32}\Z')
 WORKER_PROTOCOL_VERSION = 1
 READ_RANGE_FAST_PROTOCOL = 1
+CATALOG_RECORD_FAST_PROTOCOL = 1
 FAST_METADATA_CACHE_LIMIT = 64
 FAST_METADATA_CACHE_TTL = 60
 STAGING_SCAN_LIMIT = 256
@@ -491,17 +492,7 @@ class BackupWorker:
         ordered=sorted(latest.values(),key=lambda x:x['id'])
         return {'entries':ordered[offset:offset+200],'total':len(ordered),'next_offset':offset+200 if offset+200<len(ordered) else None}
 
-    def catalog_record(self, destination, relative, identity=None):
-        parts=self.catalog_parts(relative)
-        target=self.checked_destination(destination,identity)
-        obj=self.target_file(target,relative)
-        if target.startswith('/'):
-            path=Path(obj)
-            with pinned_file(path,limit=MAX_REQUEST) as (stream,_):
-                payload=stream.read(MAX_REQUEST+1)
-        else:
-            # Limit the provider response to the largest supported metadata document.
-            payload=self._bounded_output(('cat','--count',str(MAX_REQUEST+1),'--',obj),timeout=120,limit=MAX_REQUEST)
+    def parse_catalog_record(self, payload, relative, parts, target, identity):
         md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
         if len(payload)>MAX_REQUEST or parts[5]!='recording-'+md5+'.json':
             raise ValueError('Metadata checksum mismatch')
@@ -514,10 +505,64 @@ class BackupWorker:
             or data['recording'].get('id')!=parts[3] or Path(media).suffix.lower() not in MEDIA_SUFFIXES
             or type(data.get('bytes')) is not int or data['bytes']<=0):
             raise ValueError('Invalid recording metadata')
-        ref={'destination':target,'destination_identity':self.identity(target),'media':media,'md5':data['md5'],'bytes':data['bytes'],
-             'metadata':relative,'metadata_md5':md5,'metadata_bytes':len(payload),'verified_at':time.time()}
-        if not self.verify(ref): raise RuntimeError('Recovered media or metadata failed checksum verification')
+        ref={'destination':target,'destination_identity':identity,'media':media,'md5':data['md5'],'bytes':data['bytes'],
+             'metadata':relative,'metadata_md5':md5,'metadata_bytes':len(payload)}
         return {'recording':data['recording'],'ref':ref}
+
+    def catalog_record(self, destination, relative, identity=None):
+        parts=self.catalog_parts(relative)
+        target=self.checked_destination(destination,identity)
+        obj=self.target_file(target,relative)
+        if target.startswith('/'):
+            path=Path(obj)
+            with pinned_file(path,limit=MAX_REQUEST) as (stream,_):
+                payload=stream.read(MAX_REQUEST+1)
+        else:
+            # Limit the provider response to the largest supported metadata document.
+            payload=self._bounded_output(('cat','--count',str(MAX_REQUEST+1),'--',obj),timeout=120,limit=MAX_REQUEST)
+        result=self.parse_catalog_record(payload,relative,parts,target,self.identity(target))
+        ref=result['ref'];ref['verified_at']=time.time()
+        if not self.verify(ref): raise RuntimeError('Recovered media or metadata failed checksum verification')
+        return result
+
+    def catalog_record_fast(self, destination, relative, identity=None):
+        """Recover mounted metadata and current media stat, not video integrity."""
+        parts=self.catalog_parts(relative)
+        if (not isinstance(destination,str) or not destination.startswith('/')
+                or not isinstance(identity,dict) or set(identity)!={'device','inode'}
+                or any(type(value) is not int or value<0 for value in identity.values())):
+            raise ValueError('Fast catalog recovery requires a mounted destination identity')
+        target=self.checked_destination(destination,identity)
+        meta=Path(self.target_file(target,relative))
+
+        def check_metadata(info):
+            if (self.checked_destination(destination,identity)!=target
+                    or Path(self.target_file(target,relative))!=meta
+                    or file_identity(meta.lstat())!=file_identity(info)):
+                raise RuntimeError('Backup metadata changed during catalog recovery')
+
+        def media_stat(ref):
+            path=Path(self.target_file(target,ref['media']))
+            info=path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size!=ref['bytes'] or info.st_mtime_ns<0:
+                raise RuntimeError('Mounted backup size or timestamp invalid; manual verification required')
+            return file_identity(info)
+
+        with pinned_file(meta,limit=MAX_REQUEST) as (stream,meta_info):
+            check_metadata(meta_info)
+            payload=stream.read(meta_info.st_size+1)
+            if len(payload)!=meta_info.st_size:
+                raise RuntimeError('Backup metadata size changed')
+            result=self.parse_catalog_record(payload,relative,parts,target,dict(identity))
+            ref=result['ref']
+            self.validate_receipt(ref,playback=True)
+            before=media_stat(ref)
+            check_metadata(meta_info)
+        if media_stat(ref)!=before:
+            raise RuntimeError('Mounted backup changed during catalog recovery')
+        check_metadata(meta_info)
+        ref.update(verification_method='size_and_metadata',quick_checked_at=time.time(),remote_mtime_ns=before[3])
+        return result
 
     def remote_read(self, ref, offset, count):
         """Read a bounded remote range after provider MD5/size checks.
@@ -875,6 +920,7 @@ class BackupWorker:
         if op=='replicate': return self.replicate(req['ref'],req['destination'],req.get('destination_identity'))
         if op=='catalog': return self.catalog(req['destination'],req.get('destination_identity'),req.get('offset',0))
         if op=='catalog_record': return self.catalog_record(req['destination'],req['metadata'],req.get('destination_identity'))
+        if op=='catalog_record_fast': return self.catalog_record_fast(req['destination'],req['metadata'],req.get('destination_identity'))
         if op in ('check_metadata','sync_metadata','sync_metadata_fast'):
             ref=req['ref']; target=self.checked_destination(ref['destination'],ref.get('destination_identity')); payload=self.metadata_payload(ref,req['metadata']); md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
             if op=='check_metadata': return {'verified':md5==ref['metadata_md5']}
@@ -1045,7 +1091,8 @@ class Handler(socketserver.StreamRequestHandler):
                 # worker whose execute path implicitly reaps staged files.
                 result={'busy':self.server.transfer_lock.locked(),'transfer':self.server.worker.progress(),
                         'worker_status_protocol':WORKER_PROTOCOL_VERSION,
-                        'read_range_fast_protocol':READ_RANGE_FAST_PROTOCOL}
+                        'read_range_fast_protocol':READ_RANGE_FAST_PROTOCOL,
+                        'catalog_record_fast_protocol':CATALOG_RECORD_FAST_PROTOCOL}
             elif req.get('op')=='worker_status':
                 result=self.server.worker_status()
             elif req.get('op')=='browse':

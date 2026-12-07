@@ -1,7 +1,9 @@
 """Validate untrusted recovered metadata before inserting it in the local library."""
 import re
 import os
+import posixpath
 import stat
+import time
 from pathlib import Path
 from recording_library import MEDIA_SUFFIXES
 from network_policy import approved_url
@@ -82,14 +84,31 @@ def publish_recovered_capture(source, identity, target):
     finally:
         os.close(fd)
 
-def recover_record(payload, root):
+def recover_record(payload, root, *, allow_quick=False):
     if not isinstance(payload,dict) or not isinstance(payload.get('recording'),dict) or not isinstance(payload.get('ref'),dict):
         raise ValueError('Invalid recovery payload')
     raw,ref=payload['recording'],payload['ref']
     def number(x):return type(x) in (int,float) and 0<=x<=1e18
     if (type(ref.get('bytes')) is not int or not 0<ref['bytes']<=1e18 or
-            not number(ref.get('verified_at')) or not ref['verified_at'] or
             not isinstance(ref.get('media'),str)):
+        raise ValueError('Invalid backup receipt')
+    quick=ref.get('verification_method')=='size_and_metadata'
+    if quick:
+        # This validates evidence from the host worker, not the host mount
+        # itself. The caller must bind it to the approved destination/identity.
+        destination=ref.get('destination')
+        identity=ref.get('destination_identity')
+        checked=ref.get('quick_checked_at')
+        if (allow_quick is not True or ref.get('verified_at') is not None or ref.get('signature') is not None
+                or not isinstance(destination,str) or not 0<len(destination)<=1024
+                or not destination.startswith('/') or destination.startswith('//') or destination=='/'
+                or posixpath.normpath(destination)!=destination or any(ord(c)<32 for c in destination)
+                or not isinstance(identity,dict) or set(identity)!={'device','inode'}
+                or any(type(v) is not int or v<0 for v in identity.values())
+                or type(ref.get('remote_mtime_ns')) is not int or ref['remote_mtime_ns']<0
+                or not number(checked) or not 0<checked<=time.time()):
+            raise ValueError('Invalid quick backup receipt')
+    elif not number(ref.get('verified_at')) or not ref['verified_at']:
         raise ValueError('Invalid backup receipt')
     rid=raw.get('id')
     if not isinstance(rid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',rid): raise ValueError('Invalid recording ID')
@@ -169,5 +188,9 @@ def recover_record(payload, root):
         else: raise ValueError('Recovery path is already occupied')
     except (OSError,RuntimeError) as exc:
         raise ValueError('Recovery path is unsafe') from exc
-    record.update(filepath=str(path),filename=filename,backup=ref,local_removed_at=ref['verified_at'])
+    record.update(filepath=str(path),filename=filename,backup=ref)
+    if quick:
+        record['catalog_recovered_at']=ref['quick_checked_at']
+    else:
+        record['local_removed_at']=ref['verified_at']
     return record

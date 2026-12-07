@@ -81,6 +81,79 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         job={'state':'running','destination':root,'destination_identity':identity,'mirrors':[],'verified_only':True,'automatic_cleanup':False,'quick_remove':True,'legacy_nested_destination':legacy}
         return root,ref,job
 
+    async def test_quick_catalog_recovery_binds_nested_receipt_and_skips_duplicates(self):
+        root,ref,job=self.quick_removal_fixture(nested=True)
+        target=main._catalog_location(True)
+        job.update(quick_recover=True,catalog_legacy=True,catalog_target=target)
+        ref={k:v for k,v in ref.items() if k not in ('verified_at','signature')}
+        ref['media']=ref['media'].replace('/r1/','/r2/')
+        ref['metadata']=ref['media'].rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        payload={'ref':ref,'recording':{**self.meta,'id':'r2'}}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'catalog_record_fast_protocol':1},payload])) as call:
+            self.assertEqual(await main._recover_one(ref['metadata'],job),0)
+            self.assertEqual(await main._recover_one(ref['metadata'],job),0)
+            self.assertEqual([c.args[0] for c in call.await_args_list],['ping','catalog_record_fast'])
+            self.assertEqual(call.await_args.kwargs['destination'],target['destination'])
+        recovered=state_store.load(main.STATE_FILE)['recordings']['r2']
+        self.assertEqual(recovered['backup'],ref)
+        self.assertEqual(recovered['catalog_recovered_at'],456)
+        self.assertNotIn('local_removed_at',recovered)
+        self.assertFalse(Path(recovered['filepath']).exists())
+        self.assertTrue(self.media.exists())
+
+    async def test_catalog_recovery_rejects_mode_drift_and_wrong_receipt(self):
+        root,ref,job=self.quick_removal_fixture()
+        job.update(quick_recover=True,catalog_legacy=False,catalog_target=main._catalog_location())
+        relative=ref['media'].replace('/r1/','/r2/').rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        with patch.object(main,'call_backup',AsyncMock()) as call:
+            with self.assertRaisesRegex(RuntimeError,'mode changed'):
+                await main._recover_one(relative,{**job,'quick_recover':'true'})
+            with self.assertRaisesRegex(RuntimeError,'Invalid catalog'):
+                await main._recover_one('../metadata.json',job)
+            call.assert_not_awaited()
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'catalog_record_fast_protocol':1},{'ref':{**ref,'metadata':relative,'destination':'/wrong'}}])):
+            with self.assertRaisesRegex(RuntimeError,'invalid or unsupported'):
+                await main._recover_one(relative,job)
+        async def changed(op,**kwargs):
+            main.settings['backup_fast_mounted_checks']=False
+            return {'catalog_record_fast_protocol':1}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=changed)) as call:
+            with self.assertRaisesRegex(RuntimeError,'mode changed'):
+                await main._recover_one(relative,job)
+            self.assertEqual(call.await_count,1)
+        self.assertNotIn('r2',main.recordings)
+
+    async def test_quick_catalog_confirmation_and_worker_capability(self):
+        root,ref,job=self.quick_removal_fixture(nested=True)
+        relative=ref['media'].rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        req=main.BackupCatalogRequest(metadata=[relative],legacy=True,confirm_mounted_recovery=True)
+        with patch.object(main,'_start_backup') as start,patch.object(main,'call_backup',AsyncMock(return_value={})) as call:
+            with self.assertRaises(main.HTTPException) as rejected:
+                await main.backup_catalog_recover(main.BackupCatalogRequest(metadata=[relative]))
+            self.assertEqual(rejected.exception.status_code,409)
+            call.assert_not_awaited()
+            with self.assertRaises(main.HTTPException) as unsupported:
+                await main.backup_catalog_recover(req)
+            self.assertEqual(unsupported.exception.status_code,503)
+            start.assert_not_called()
+            call.return_value={'catalog_record_fast_protocol':1}
+            await main.backup_catalog_recover(req)
+            start.assert_called_once_with('recover',[relative],quick_recover=True,catalog_legacy=True)
+        with patch.object(main,'call_backup',AsyncMock(return_value={'entries':[]})) as call,patch.object(main,'_backup_progress',{'running':False}):
+            await main.backup_catalog(legacy=True)
+            self.assertEqual(call.await_args.kwargs['destination'],root+'/StreamRec')
+
+    async def test_full_catalog_legacy_job_without_saved_mount_identity(self):
+        root='/mnt/vault/rec'
+        main.settings.update(backup_destination=root,backup_destination_identity=None)
+        ref={**self.ref,'destination':root,'destination_identity':{'device':1,'inode':2},'media':self.ref['media'].replace('/r1/','/r2/')}
+        ref['metadata']=ref['media'].rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        job={'destination':root,'destination_identity':None,'mirrors':[]}
+        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':ref,'recording':{**self.meta,'id':'r2'}})) as call:
+            self.assertEqual(await main._recover_one(ref['metadata'],job),ref['bytes'])
+            self.assertEqual(call.await_args.args[0],'catalog_record')
+        self.assertEqual(main.recordings['r2']['backup'],ref)
+
     async def test_quick_removal_only_checks_metadata_and_preserves_receipt(self):
         root,ref,job=self.quick_removal_fixture(nested=True)
         self.assertTrue(main._quick_removal_ready(self.rec))

@@ -15,15 +15,68 @@ class RecoveryValidationTests(unittest.TestCase):
         self.raw={'id':'r1','status':'completed','filename':'test.mp4','created_at':123,'bytes':100}
         self.ref={'media':'test.mp4','bytes':100,'verified_at':1000}
 
-    def recover(self, raw=None, ref=None):
+    def recover(self, raw=None, ref=None, **kwargs):
         return recover_record({'recording':self.raw if raw is None else raw,
-                               'ref':self.ref if ref is None else ref},self.root)
+                               'ref':self.ref if ref is None else ref},self.root,**kwargs)
+
+    def quick_receipt(self):
+        return {'media':'test.mp4','bytes':100,'verification_method':'size_and_metadata',
+                'destination':'/mnt/fixture','destination_identity':{'device':7,'inode':9},
+                'remote_mtime_ns':0,'quick_checked_at':999}
 
     def test_valid_record_does_not_create_or_overwrite_media(self):
         result=self.recover()
         self.assertEqual(result['bytes'],100)
+        self.assertEqual(result['local_removed_at'],1000)
+        self.assertNotIn('catalog_recovered_at',result)
         self.assertFalse(Path(result['filepath']).exists())
         self.assertEqual(list(self.root.iterdir()),[])
+
+    def test_quick_recovery_requires_explicit_opt_in_and_no_checksum_claim(self):
+        ref=self.quick_receipt()
+        with patch('recovery.time.time',return_value=1000):
+            for candidate in (ref,{**ref,'verified_at':1000}):
+                with self.assertRaises(ValueError):self.recover(ref=candidate)
+            with self.assertRaises(ValueError):self.recover(ref=ref,allow_quick=1)
+            for candidate in (ref,{**ref,'verified_at':None,'signature':None}):
+                result=self.recover(ref=candidate,allow_quick=True)
+                self.assertEqual(result['backup'],candidate)
+                self.assertEqual(result['catalog_recovered_at'],999)
+                self.assertNotIn('local_removed_at',result)
+                self.assertFalse(Path(result['filepath']).exists())
+                self.assertEqual(list(self.root.iterdir()),[])
+            for method in (None,'checksum','other'):
+                with self.assertRaises(ValueError):self.recover(ref={**ref,'verification_method':method},allow_quick=True)
+            self.assertEqual(self.recover(allow_quick=True)['local_removed_at'],1000)
+
+    def test_quick_recovery_rejects_malformed_evidence(self):
+        ref=self.quick_receipt()
+        invalid={
+            'destination':(None,'fixture:folder','mnt/fixture','/','//mnt/fixture','/mnt//fixture','/mnt/fixture/','/mnt/../fixture','/mnt/./fixture','/mnt/\x00fixture'),
+            'destination_identity':(None,[],{}, {'device':True,'inode':9},{'device':7,'inode':9.0},
+                                    {'device':-1,'inode':9},{'device':7,'inode':-1},{'device':7,'inode':9,'extra':1}),
+            'remote_mtime_ns':(None,-1,True,1.0,'1'),
+            'quick_checked_at':(None,0,-1,True,1001,float('inf'),float('nan'),10**5000),
+            'verified_at':(0,False,999,float('nan')),
+            'signature':([], [100,1,2],False),
+        }
+        with patch('recovery.time.time',return_value=1000):
+            for field,values in invalid.items():
+                for value in values:
+                    with self.subTest(field=field),self.assertRaises(ValueError):
+                        self.recover(ref={**ref,field:value},allow_quick=True)
+
+    def test_quick_recovery_preserves_metadata_and_local_path_validation(self):
+        ref=self.quick_receipt()
+        with patch('recovery.time.time',return_value=1000):
+            for raw in ({**self.raw,'filename':'../test.mp4'},{**self.raw,'bytes':99},
+                        {**self.raw,'status':'recording'},{**self.raw,'is_favorite':1}):
+                with self.assertRaises(ValueError):self.recover(raw=raw,ref=ref,allow_quick=True)
+            target=self.root/'_recovered'/'r1'/'test.mp4'
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b'preserve')
+            with self.assertRaises(ValueError):self.recover(ref=ref,allow_quick=True)
+            self.assertEqual(target.read_bytes(),b'preserve')
 
     def test_extreme_and_nonfinite_values_fail_as_validation_errors(self):
         for value in (10**5000,float('inf'),float('nan'),True,-1):

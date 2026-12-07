@@ -418,6 +418,15 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 await main.publish_historical_capture('historical',main.CapturePublicationRequest(confirm=confirm,expected_bytes=size))
             self.assertIn(error.exception.status_code,(400,409))
         self.assertTrue(media.exists())
+        with patch.object(main,'_maintenance_enabled',return_value=True):
+            with self.assertRaises(main.HTTPException) as error:
+                await main.publish_historical_capture('historical',main.CapturePublicationRequest(confirm=True,expected_bytes=11))
+            self.assertEqual(error.exception.status_code,409)
+        with patch.object(main,'_state_load_failed',True):
+            with self.assertRaises(main.HTTPException) as error:
+                await main.publish_historical_capture('historical',main.CapturePublicationRequest(confirm=True,expected_bytes=11))
+            self.assertEqual(error.exception.status_code,503)
+        self.assertFalse((workspace.parent/media.name).exists())
         result=await main.publish_historical_capture('historical',main.CapturePublicationRequest(confirm=True,expected_bytes=11))
         self.assertFalse(result['stage_retained'])
         target=workspace.parent/media.name

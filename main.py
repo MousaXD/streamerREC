@@ -3967,7 +3967,7 @@ def _recover_backup_jobs():
 def _job_public(job):
     if not job:
         return None
-    return {k: v for k,v in job.items() if k not in ("ids", "destination_identity")}
+    return {k: v for k,v in job.items() if k not in ("ids", "destination_identity", "catalog_target")}
 
 
 class BackupBulkRequest(BaseModel):
@@ -3983,6 +3983,8 @@ class BackupJobControl(BaseModel):
 
 class BackupCatalogRequest(BaseModel):
     metadata: list[str]
+    legacy: bool = Field(default=False, strict=True)
+    confirm_mounted_recovery: bool = Field(default=False, strict=True)
 
 
 
@@ -4026,6 +4028,43 @@ def _fast_mounted_backup_enabled():
             and bool(settings.get("backup_destination_identity"))
             and (settings.get("backup_destination") or "").startswith("/")
             and not _mirror_targets() and not settings.get("backup_auto_cleanup"))
+
+
+def _catalog_location(legacy=False):
+    root = settings.get("backup_destination") or ""
+    if not root:
+        return None
+    target = _backup_receipt_location({"destination": root.rstrip("/") + "/StreamRec" if legacy else root})
+    if target is None:
+        return None
+    identity = target["identity"]
+    return {"destination": target["destination"], "identity": dict(identity) if isinstance(identity, dict) else identity}
+
+
+def _catalog_job_location(job):
+    quick = job.get("quick_recover", False)
+    legacy = job.get("catalog_legacy", False)
+    target = _catalog_location(legacy is True)
+    # Historical journal jobs are always full-check, primary-destination jobs.
+    saved_target = job.get("catalog_target", {"destination": job.get("destination"), "identity": job.get("destination_identity")})
+    if (type(quick) is not bool or type(legacy) is not bool or not target or target != saved_target
+            or job.get("destination") != settings.get("backup_destination")
+            or job.get("destination_identity") != settings.get("backup_destination_identity")
+            or job.get("mirrors", []) != _mirror_targets()
+            or quick != _fast_mounted_backup_enabled()):
+        raise RuntimeError("Catalog destination or verification mode changed; cancel and select recordings again")
+    return target
+
+
+def _catalog_fast_supported(worker):
+    version = worker.get("catalog_record_fast_protocol")
+    return type(version) is int and version == 1
+
+
+def _valid_catalog_metadata(relative):
+    return (isinstance(relative, str)
+            and re.fullmatch(r"StreamRec/[A-Za-z0-9_.-]{1,180}/[A-Za-z0-9_.-]{1,180}/[A-Za-z0-9_-]{1,64}/[0-9a-f]{32}/recording-[0-9a-f]{32}\.json", relative) is not None
+            and all(part not in (".", "..") for part in relative.split("/")))
 
 
 def _store_receipt(rec, ref, primary=False):
@@ -4525,10 +4564,29 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         raise RuntimeError("No local media or backup receipt")
 
 
-async def _recover_one(metadata, destination):
-    payload=await call_backup("catalog_record",timeout=400,destination=destination,metadata=metadata,destination_identity=settings.get("backup_destination_identity"))
+async def _recover_one(metadata, job):
+    target = _catalog_job_location(job)
+    quick = job.get("quick_recover") is True
+    if not _valid_catalog_metadata(metadata):
+        raise RuntimeError("Invalid catalog metadata path")
+    rid = metadata.split("/")[3]
+    if rid in recordings:
+        return 0
+    if quick:
+        if not _catalog_fast_supported(await call_backup("ping", timeout=2)):
+            raise RuntimeError("Update the host worker for quick catalog recovery; no video checksum was started")
+        _catalog_job_location(job)
+    payload=await call_backup("catalog_record_fast" if quick else "catalog_record",timeout=400,destination=target["destination"],metadata=metadata,destination_identity=target["identity"])
+    _catalog_job_location(job)
     try:
-        rec=recover_record(payload,RECORDINGS_DIR.resolve())
+        ref=payload["ref"]
+        if (not isinstance(ref, dict) or ref.get("metadata") != metadata or ref.get("destination") != target["destination"]
+                or ((quick or target["identity"] is not None) and ref.get("destination_identity") != target["identity"])
+                or (ref.get("verification_method") == "size_and_metadata") != quick):
+            raise ValueError("Receipt does not match the approved catalog scope")
+        rec=recover_record(payload,RECORDINGS_DIR.resolve(),allow_quick=quick)
+        if rec["id"] != rid:
+            raise ValueError("Catalog recording identity changed")
     except (ValueError,KeyError,TypeError) as exc:
         raise RuntimeError("Backup contains invalid or unsupported metadata") from exc
     rid=rec["id"]
@@ -4538,7 +4596,7 @@ async def _recover_one(metadata, destination):
     if not _save_state_sync(durable=True):
         recordings.pop(rid,None)
         raise RuntimeError("Could not persist recovered index")
-    return rec["bytes"]
+    return 0 if quick else rec["bytes"]
 
 
 async def _run_backup(job):
@@ -4555,7 +4613,7 @@ async def _run_backup(job):
             _backup_busy.add(rid)
             try:
                 if job["action"] == "recover":
-                    job["processed_bytes"] += await _recover_one(rid,job["destination"])
+                    job["processed_bytes"] += await _recover_one(rid,job)
                     job["succeeded"] += 1
                     job["done"] = index + 1
                     _backup_progress["done"] = job["done"]
@@ -4620,8 +4678,11 @@ async def _run_backup(job):
 def _launch_backup(job):
     global _backup_task, _backup_job
     _require_new_work_allowed()
-    if _fast_mounted_backup_enabled() and job.get("action") == "recover":
-        raise HTTPException(409, "This operation requires full video verification and is disabled in bandwidth-saving mode")
+    if job.get("action") == "recover":
+        try:
+            _catalog_job_location(job)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
     if job.get("action") == "evict" and (bool(job.get("quick_remove")) != _fast_mounted_backup_enabled() or (job.get("quick_remove") and (job.get("automatic_cleanup") or job.get("legacy_nested_destination") != settings.get("backup_legacy_nested_destination")))):
         raise HTTPException(409, "Removal mode changed or not authorized; select recordings again")
     _backup_job = job
@@ -4635,10 +4696,14 @@ def _launch_backup(job):
     _backup_task = asyncio.create_task(_run_backup(job))
 
 
-def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=False, fresh_only=False, quick_remove=False):
+def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=False, fresh_only=False, quick_remove=False, quick_recover=False, catalog_legacy=False):
     _require_new_work_allowed()
-    if _fast_mounted_backup_enabled() and action == "recover":
-        raise HTTPException(409, "This operation requires full video verification and is disabled in bandwidth-saving mode")
+    catalog_fields = {}
+    if action == "recover":
+        target = _catalog_location(catalog_legacy)
+        if not target or bool(quick_recover) != _fast_mounted_backup_enabled():
+            raise HTTPException(409, "Explicit mounted catalog recovery confirmation or approved destination required")
+        catalog_fields = {"quick_recover": bool(quick_recover), "catalog_legacy": bool(catalog_legacy), "catalog_target": target}
     if action == "evict" and (bool(quick_remove) != _fast_mounted_backup_enabled() or (quick_remove and (automatic_cleanup or not verified_only))):
         raise HTTPException(409, "Explicit mounted removal confirmation required")
     if _backup_task and not _backup_task.done():
@@ -4656,7 +4721,7 @@ def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=Fa
     if fresh_only:
         # Keep the periodic retry/cleanup clock independent of quick uploads.
         _backup_progress.setdefault("last_periodic_finished", _backup_progress.get("last_finished"))
-    _launch_backup({"id":uuid.uuid4().hex, "action":action, "ids":ids, "destination":destination,
+    _launch_backup({**catalog_fields, "id":uuid.uuid4().hex, "action":action, "ids":ids, "destination":destination,
                     "fresh_only":fresh_only,
                     "quick_remove":bool(quick_remove), "legacy_nested_destination":settings.get("backup_legacy_nested_destination") if quick_remove else None,
                     "destination_identity":settings.get("backup_destination_identity"), "mirrors":_mirror_targets(), "verified_only":verified_only, "automatic_cleanup":automatic_cleanup,
@@ -4666,14 +4731,16 @@ def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=Fa
 
 
 @app.get("/api/backup/catalog")
-async def backup_catalog(offset: int = 0):
-    destination=settings.get("backup_destination")
-    if not destination:
+async def backup_catalog(offset: int = 0, legacy: bool = False):
+    target = _catalog_location(legacy)
+    if not target:
         raise HTTPException(400,"Choose a backup destination")
     if _backup_progress["running"]:
         raise HTTPException(409,"Wait for the current backup job")
     try:
-        result=await call_backup("catalog",timeout=240,destination=destination,destination_identity=settings.get("backup_destination_identity"),offset=offset)
+        result=await call_backup("catalog",timeout=240,destination=target["destination"],destination_identity=target["identity"],offset=offset)
+        if _catalog_location(legacy) != target:
+            raise HTTPException(409, "Catalog destination changed; scan again")
         for entry in result["entries"]:
             entry["indexed"]=entry["id"] in recordings
         return result
@@ -4687,9 +4754,22 @@ async def backup_catalog_recover(req: BackupCatalogRequest):
         raise HTTPException(400,"Choose a destination and up to 1000 metadata files")
     # Validate exact catalog path shape before sending to the worker.
     for relative in req.metadata:
-        if not re.fullmatch(r"StreamRec/[A-Za-z0-9_.-]{1,180}/[A-Za-z0-9_.-]{1,180}/[A-Za-z0-9_-]{1,64}/[0-9a-f]{32}/recording-[0-9a-f]{32}\.json",relative):
+        if not _valid_catalog_metadata(relative):
             raise HTTPException(400,"Invalid catalog metadata path")
-    _start_backup("recover",req.metadata)
+    target = _catalog_location(req.legacy)
+    quick = _fast_mounted_backup_enabled()
+    if not target or req.confirm_mounted_recovery != quick:
+        raise HTTPException(409, "Confirm the current catalog destination and verification mode")
+    if quick:
+        try:
+            supported = _catalog_fast_supported(await call_backup("ping", timeout=2))
+        except RuntimeError as exc:
+            raise HTTPException(503, "Host backup worker is unavailable") from exc
+        if not supported:
+            raise HTTPException(503, "Update the host worker for quick catalog recovery; no video checksum was started")
+        if _catalog_location(req.legacy) != target or not _fast_mounted_backup_enabled():
+            raise HTTPException(409, "Catalog destination or verification mode changed; scan again")
+    _start_backup("recover",req.metadata,quick_recover=quick,catalog_legacy=req.legacy)
     return {"ok":True,"job":_job_public(_backup_job)}
 
 
@@ -4865,15 +4945,17 @@ async def backup_status():
     counts = {s: sum(r["status"] == s for r in rows) for s in ("pending", "verified", "backup_only", "quick_checked", "unverified", "working", "different_destination", "outdated")}
     worker_available = BACKUP_SOCKET.exists()
     transfer=None
+    catalog_fast_available=False
     if worker_available:
         try:
             worker=await call_backup("ping", timeout=2)
             transfer=worker.get("transfer") if _backup_progress["running"] else None
+            catalog_fast_available=_catalog_fast_supported(worker)
         except RuntimeError:
             worker_available = False
     return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
             "legacy_nested_destination": settings.get("backup_legacy_nested_destination"),
-            "fast_mounted_checks": _fast_mounted_backup_enabled(),
+            "fast_mounted_checks": _fast_mounted_backup_enabled(), "catalog_fast_available": catalog_fast_available,
             "job": _job_public(_backup_job),
             "mirrors": _mirror_targets(), "destination_kind": settings.get("backup_destination_kind") or ("mounted_folder" if settings.get("backup_destination","").startswith("/") else "unknown_remote"),
             "auto_cleanup":bool(settings.get("backup_auto_cleanup")),"keep_local_days":settings.get("backup_keep_local_days",7),
@@ -7037,6 +7119,9 @@ class CapturePublicationRequest(BaseModel):
 
 @app.post("/api/operations/capture-publication/{rid}")
 async def publish_historical_capture(rid: str, req: CapturePublicationRequest):
+    _require_new_work_allowed()
+    if _state_load_failed:
+        raise HTTPException(503, "Recording state is unavailable; publication paused")
     if not req.confirm:
         raise HTTPException(400, "Explicit capture publication confirmation required")
     rec = recordings.get(rid)

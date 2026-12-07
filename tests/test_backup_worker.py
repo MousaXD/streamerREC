@@ -117,7 +117,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(result['source_fingerprint'],expected.hexdigest())
                 self.assertEqual(result['busy'],{'transfer':True,'transcription':True,'playback':True})
                 self.assertEqual(result['staging']['state'],'missing')
-                self.assertEqual(send({'op':'ping'}),{'ok':True,'busy':True,'transfer':None,'worker_status_protocol':1,'read_range_fast_protocol':1})
+                self.assertEqual(send({'op':'ping'}),{'ok':True,'busy':True,'transfer':None,'worker_status_protocol':1,'read_range_fast_protocol':1,'catalog_record_fast_protocol':1})
             finally:
                 release.set();playback.join(5)
                 server.transfer_lock.release();self.worker.transcription_lock.release()
@@ -261,6 +261,138 @@ class FastMountedPlaybackTests(unittest.TestCase):
         import base64
         result=self.worker.execute({'op':'read_range_fast','ref':self.ref if ref is None else ref,'offset':offset,'count':count})
         return base64.b64decode(result['data'],validate=True)
+
+    def recover_fast(self, **changes):
+        return self.worker.execute({'op':'catalog_record_fast','destination':str(self.dest),
+                                    'destination_identity':self.ref['destination_identity'],
+                                    'metadata':self.ref['metadata'],**changes})
+
+    def test_catalog_fast_only_opens_metadata_and_returns_quick_receipt(self):
+        import hashlib
+        metadata=self.meta.read_bytes()
+        original_open=os.open
+        def metadata_only(path,*args,**kwargs):
+            self.assertEqual(Path(path),self.meta)
+            return original_open(path,*args,**kwargs)
+        with (patch('backup_worker.os.open',side_effect=metadata_only) as opened,
+              patch('backup_worker.hashlib.md5',wraps=hashlib.md5) as hashed,
+              patch.object(self.worker,'verify',side_effect=AssertionError('unexpected full verification')),
+              patch('backup_worker.bounded_digest',side_effect=AssertionError('unexpected digest stream'))):
+            result=self.recover_fast()
+            self.assertEqual(opened.call_count,1)
+            hashed.assert_called_once_with(metadata,usedforsecurity=False)
+        self.assertEqual(result['recording'],{'id':'r1'})
+        ref=result['ref']
+        self.assertEqual({k:v for k,v in ref.items() if k!='quick_checked_at'},
+                         {k:v for k,v in self.ref.items() if k!='quick_checked_at'})
+        self.assertGreaterEqual(ref['quick_checked_at'],self.ref['quick_checked_at'])
+        self.assertNotIn('verified_at',ref)
+        self.assertNotIn('signature',ref)
+        self.assertEqual(self.read(ref),self.payload[11:211])
+
+    def test_catalog_fast_requires_exact_mounted_identity_before_io(self):
+        with patch.object(self.worker,'checked_destination',side_effect=AssertionError('unexpected destination access')):
+            for changes in ({'destination_identity':None},{'destination_identity':{}},
+                            {'destination_identity':{'device':True,'inode':1}},
+                            {'destination_identity':{'device':1,'inode':-1}},
+                            {'destination':'fixture:folder'},{'metadata':'../outside.json'}):
+                with self.subTest(changes=changes),self.assertRaises(ValueError):self.recover_fast(**changes)
+        wrong={**self.ref['destination_identity'],'inode':self.ref['destination_identity']['inode']+1}
+        with self.assertRaisesRegex(RuntimeError,'filesystem changed'):self.recover_fast(destination_identity=wrong)
+
+    def test_catalog_fast_allows_explicit_historical_nested_destination(self):
+        nested=self.dest/'legacy';nested.mkdir()
+        (self.dest/'StreamRec').rename(nested/'StreamRec')
+        identity=self.worker.identity(str(nested))
+        result=self.recover_fast(destination=str(nested),destination_identity=identity)
+        self.assertEqual(result['ref']['destination'],str(nested))
+        self.assertEqual(result['ref']['destination_identity'],identity)
+        self.assertEqual(self.read(result['ref']),self.payload[11:211])
+
+    def test_catalog_fast_rejects_bad_hash_schema_and_content_addressed_paths(self):
+        import hashlib
+        self.meta.write_bytes(b'wrong metadata')
+        with self.assertRaisesRegex(ValueError,'checksum mismatch'):self.recover_fast()
+        def recover_payload(payload):
+            digest=hashlib.md5(payload,usedforsecurity=False).hexdigest()
+            meta=self.meta.with_name('recording-'+digest+'.json');meta.write_bytes(payload)
+            return self.recover_fast(metadata=str(meta.relative_to(self.dest)))
+        for payload in (b'not JSON',b'[]',b'{"schema":2,"recording":{}}',
+                        self.worker.metadata_payload({**self.ref,'media':self.ref['media'].replace('sample.mp4','../sample.mp4')},{'id':'r1'}),
+                        self.worker.metadata_payload({**self.ref,'media':self.ref['media'].replace('sample.mp4','bad name.mp4')},{'id':'r1'}),
+                        self.worker.metadata_payload({**self.ref,'bytes':2**63},{'id':'r1'}),
+                        self.worker.metadata_payload(self.ref,{'id':'other'})):
+            with self.subTest(payload=payload),self.assertRaises(ValueError):recover_payload(payload)
+
+    def test_catalog_fast_rejects_missing_wrong_size_and_symlink_media(self):
+        self.media.unlink()
+        with self.assertRaises(OSError):self.recover_fast()
+        self.media.write_bytes(b'short')
+        with self.assertRaisesRegex(RuntimeError,'size or timestamp invalid'):self.recover_fast()
+        self.media.unlink()
+        foreign=self.base/'foreign.mp4';foreign.write_bytes(self.payload)
+        self.media.symlink_to(foreign)
+        with self.assertRaisesRegex(ValueError,'symlink'):self.recover_fast()
+
+    def test_catalog_fast_rejects_changes_after_first_media_stat(self):
+        original=self.worker.checked_destination
+        for mutation in ('timestamp','metadata','mount','size'):
+            with self.subTest(mutation=mutation):
+                metadata=self.meta.read_bytes()
+                calls=0
+                def changed(target,identity):
+                    nonlocal calls
+                    calls+=1
+                    if calls==3:
+                        if mutation=='timestamp':
+                            info=self.media.stat();os.utime(self.media,ns=(info.st_atime_ns,info.st_mtime_ns+10**9))
+                        elif mutation=='metadata': self.meta.write_bytes(b'x'*len(metadata))
+                        elif mutation=='mount': identity_check.return_value={**self.ref['destination_identity'],'inode':self.ref['destination_identity']['inode']+1}
+                        else: self.media.write_bytes(b'short')
+                    return original(target,identity)
+                with (patch.object(self.worker,'identity',wraps=self.worker.identity) as identity_check,
+                      patch.object(self.worker,'checked_destination',side_effect=changed)):
+                    with self.assertRaisesRegex(RuntimeError,'changed|size or timestamp invalid'):self.recover_fast()
+                self.meta.write_bytes(metadata);self.media.write_bytes(self.payload)
+
+    def test_catalog_full_still_requires_verification(self):
+        with patch.object(self.worker,'verify',return_value=False) as verify:
+            with self.assertRaisesRegex(RuntimeError,'failed checksum verification'):
+                self.worker.catalog_record(str(self.dest),self.ref['metadata'])
+            verify.assert_called_once()
+        with patch.object(self.worker,'verify',return_value=True):
+            result=self.worker.catalog_record(str(self.dest),self.ref['metadata'])
+        self.assertIn('verified_at',result['ref'])
+        self.assertNotIn('quick_checked_at',result['ref'])
+
+    def test_catalog_fast_socket_capability_and_transfer_lock(self):
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'catalog-fast.sock'
+        request={'op':'catalog_record_fast','destination':str(self.dest),
+                 'destination_identity':self.ref['destination_identity'],'metadata':self.ref['metadata']}
+        def send(req):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        with BoundedBackupServer(str(sock),Handler) as server:
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                self.assertEqual(send({'op':'ping'})['catalog_record_fast_protocol'],1)
+                server.transfer_lock.acquire()
+                try:
+                    with patch.object(self.worker,'catalog_record_fast',side_effect=AssertionError('must respect transfer lock')):
+                        blocked=send(request)
+                    self.assertFalse(blocked['ok'])
+                    self.assertIn('transfer already running',blocked['error'])
+                finally:server.transfer_lock.release()
+                result=send(request)
+                self.assertTrue(result['ok'])
+                self.assertEqual(result['recording'],{'id':'r1'})
+                self.assertEqual(result['ref']['verification_method'],'size_and_metadata')
+            finally:server.shutdown();thread.join(4)
 
     def test_only_metadata_is_hashed_and_exact_media_range_is_read(self):
         original_digest=backup_worker.bounded_digest
