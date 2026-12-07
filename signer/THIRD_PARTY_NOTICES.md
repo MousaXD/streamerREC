@@ -63,7 +63,14 @@ MIT metadata but no standalone license text; `rquickjs-core` and
 `rquickjs-sys` 0.14.0 omit their own root MIT file, while the selected
 `rquickjs` 0.14.0 package contains a project MIT license and all three
 published manifests identify the same upstream commit. The index records
-these gaps without inventing replacement texts. Unknown missing root license
+these gaps without inventing replacement texts. The later 0.15.0 upgrade
+was independently checked against the checksum-pinned crate archives:
+`rquickjs`, `rquickjs-core` and `rquickjs-sys` share upstream commit
+`65683b3eb73a1818287357ddf2c3fddd23d281d4`; the umbrella crate supplies its
+MIT license, core and sys still lack root notices, and sys supplies the
+QuickJS-NG native `quickjs/LICENSE`. The exact-version gap remains explicit;
+the new build must regenerate and review the actual selected inventory.
+Unknown missing root license
 files fail packaging. Independent review of the known gaps, actual license
 obligations, the modified AGPL schema and the source distribution remains
 required; neither metadata nor this bundled text inventory grants clearance.

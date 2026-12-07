@@ -130,13 +130,13 @@ def collect(lock_bytes, all_tree, normal_tree, registry_src, out, target):
         if not has_root:
             # Exact published versions share a repository commit with the
             # selected umbrella crate; do not fabricate a missing license.
-            if name in ('rquickjs-core', 'rquickjs-sys') and version == '0.14.0':
+            if name in ('rquickjs-core', 'rquickjs-sys') and version in ('0.14.0', '0.15.0'):
                 sibling = root/f'rquickjs-{version}'
                 other = json.loads(read_text(sibling/'.cargo_vcs_info.json'))['git']['sha1']
                 if ('rquickjs', version) not in selected or revision is None or revision != other or expression != 'MIT':
                     raise ValueError('QuickJS shared project notice provenance mismatch')
                 read_text(sibling/'LICENSE')
-                entry['notice_gap'] = 'No crate-root license text; shared project MIT text in selected rquickjs-0.14.0/LICENSE (same upstream commit); review scope independently.'
+                entry['notice_gap'] = f'No crate-root license text; shared project MIT text in selected rquickjs-{version}/LICENSE (same upstream commit); review scope independently.'
             elif name in PROTOC_GAPS and version == '3.3.0' and not entry['normal_edge_graph'] and not paths:
                 entry['notice_gap'] = 'Published build-only crate has no standalone license text; metadata only; independent review required.'
             else:

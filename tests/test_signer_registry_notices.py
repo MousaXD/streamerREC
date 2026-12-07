@@ -66,6 +66,21 @@ class RegistryNoticeTests(unittest.TestCase):
         self.assertEqual(result['notice_gaps'], ['rquickjs-core-0.14.0'])
         self.assertIn('same upstream commit', result['packages'][1]['notice_gap'])
 
+    def test_quickjs_new_exact_version_retains_provenance_gate(self):
+        self.package('rquickjs','0.15.0',files={'LICENSE':'shared project text'},revision='a'*40)
+        self.package('rquickjs-core','0.15.0',revision='a'*40)
+        self.package('rquickjs-sys','0.15.0',files={'quickjs/LICENSE':'native notice'},revision='b'*40)
+        with self.assertRaisesRegex(ValueError,'provenance mismatch'):
+            self.collect([('rquickjs','0.15.0'),('rquickjs-core','0.15.0'),('rquickjs-sys','0.15.0')])
+
+    def test_quickjs_new_notice_preserves_native_license(self):
+        self.package('rquickjs','0.15.0',files={'LICENSE':'shared project text'},revision='a'*40)
+        self.package('rquickjs-core','0.15.0',revision='a'*40)
+        self.package('rquickjs-sys','0.15.0',files={'quickjs/LICENSE':'native notice'},revision='a'*40)
+        result=self.collect([('rquickjs','0.15.0'),('rquickjs-core','0.15.0'),('rquickjs-sys','0.15.0')])
+        self.assertEqual(result['notice_gaps'],['rquickjs-core-0.15.0','rquickjs-sys-0.15.0'])
+        self.assertEqual((self.out/'rquickjs-sys-0.15.0/quickjs/LICENSE').read_text(),'native notice')
+
     def test_symlink_notice_rejected_without_reading(self):
         root = self.package('unsafe')
         (root/'LICENSE').symlink_to(self.root/'synthetic-outside')

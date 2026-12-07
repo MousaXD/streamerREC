@@ -29,7 +29,7 @@ run=(docker run --rm --pull never --network none --read-only --cap-drop ALL
   command -v sha256sum >/dev/null
   test -s /usr/share/doc/ttl-live-api/registry-notices/INDEX.json
   test -s /usr/share/doc/ttl-live-api/registry-notices/aws-lc-sys-0.47.0/aws-lc/LICENSE
-  test -s /usr/share/doc/ttl-live-api/registry-notices/rquickjs-sys-0.14.0/quickjs/LICENSE
+  test -s /usr/share/doc/ttl-live-api/registry-notices/rquickjs-sys-0.15.0/quickjs/LICENSE
   awk '"'"'$1 == "CapEff:" { cap = ($2 == "0000000000000000") }
        $1 == "NoNewPrivs:" { nnp = ($2 == "1") }
        END { exit !(cap && nnp) }'"'"' /proc/self/status
