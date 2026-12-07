@@ -5,6 +5,7 @@ import sqlite3
 import time
 import re
 import math
+from functools import lru_cache
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -45,7 +46,8 @@ def connect(state_file):
     finally:
         db.close()
 
-def _save_snapshot(db, data):
+def _save_snapshot(db, data, *, reuse_revision=None):
+    before_changes = db.total_changes
     for kind in ('channels','settings','recordings'):
         # Keep the full-snapshot contract, but avoid dirtying pages for every
         # historical recording when only an active recording has changed.
@@ -70,6 +72,10 @@ def _save_snapshot(db, data):
         prior = previous[0]
         if type(prior) not in (int, float) or not math.isfinite(prior):
             raise ValueError('Invalid persisted snapshot revision')
+        # Only an explicitly identified, already exported revision can be
+        # reused, and only after a complete comparison under the writer lock.
+        if reuse_revision == prior and db.total_changes == before_changes:
+            return prior
         if saved <= prior:
             saved = math.nextafter(prior, math.inf)
     if not math.isfinite(saved):
@@ -112,11 +118,11 @@ def _append_signer_events(db, data, append):
                (rid,room,start,revision,expected))
 
 
-def save(state_file, data, *, signer_append=None):
+def save(state_file, data, *, signer_append=None, reuse_revision=None):
     with connect(state_file) as db:
         # Acquire the writer lock before reading the previous snapshot IDs.
         db.execute('BEGIN IMMEDIATE')
-        saved = _save_snapshot(db, data)
+        saved = _save_snapshot(db, data, reuse_revision=reuse_revision if signer_append is None else None)
         if signer_append is not None:
             _append_signer_events(db,data,signer_append)
         # Match the lifecycle of the recording; do not retain orphaned events.
@@ -139,6 +145,16 @@ def write_snapshot_json(state_file, out, *, saved):
     if path.is_symlink():
         raise OSError('Unsafe database path')
     db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=5)
+    # Per-export cache, bounded in both entry count and key length. Repeated
+    # Unicode account labels and event strings otherwise invoke json.dumps
+    # once per non-ASCII run, even for identical text. No cross-export state.
+    @lru_cache(maxsize=512)
+    def escape_run(value):
+        return json.dumps(value)[1:-1]
+
+    def escape_match(match):
+        value = match.group()
+        return escape_run(value) if len(value) <= 128 else json.dumps(value)[1:-1]
     try:
         db.execute('BEGIN')
         if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
@@ -156,7 +172,7 @@ def write_snapshot_json(state_file, out, *, saved):
                 # our encoded payloads. Preserve legacy ASCII escaping without
                 # reparsing or reserializing ASCII-only history.
                 if not payload.isascii() or '\x7f' in payload:
-                    payload = re.sub(r'[^\x00-\x7e]+', lambda m: json.dumps(m.group())[1:-1], payload)
+                    payload = re.sub(r'[^\x00-\x7e]+', escape_match, payload)
                 out.write('\n'+json.dumps(key)+':')
                 out.write(payload)
             out.write('\n}')

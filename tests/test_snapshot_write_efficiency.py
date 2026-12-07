@@ -121,6 +121,19 @@ class SnapshotWriteEfficiencyTests(unittest.TestCase):
                 state_store.write_snapshot_json(path, out, saved=saved)
             self.assertEqual(out.getvalue(), '')
 
+    def test_unicode_export_cache_handles_eviction_large_runs_and_ascii_escapes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'state.json'
+            labels=[chr(0x400+i)+'😀' for i in range(600)]
+            snapshot={'channels':{},'settings':{'labels':labels},'recordings':{
+                str(i):{'name':'مرحبا 😀 日本語','text':label+'\x7f\\u1234\n"'+('日'*200)}
+                for i,label in enumerate(labels)}}
+            saved=state_store.save(path,snapshot)
+            out=io.StringIO();state_store.write_snapshot_json(path,out,saved=saved)
+            self.assertTrue(out.getvalue().isascii())
+            self.assertEqual(json.loads(out.getvalue()),snapshot)
+            self.assertEqual(state_store.load(path),snapshot)
+
     def test_large_snapshot_does_not_duplicate_all_serialized_payloads(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.json'

@@ -80,6 +80,7 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
             ("_save_state_pending", False),
             ("_save_state_task", None),
             ("_state_export_current", False),
+            ("_state_export_proof", None),
             ("_state_load_failed", False),
         ):
             patcher = patch.object(main, name, value)
@@ -255,3 +256,42 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
             await main._save_state_task
             save.assert_not_called()
         self.assertFalse(self.path.exists())
+
+    @unittest.skipIf(main.IS_WINDOWS, 'local POSIX export identity optimization')
+    async def test_redundant_save_reuses_only_exact_unchanged_export(self):
+        import sqlite3
+        self.assertTrue(main._save_state_sync(durable=True))
+        proof=main._state_export_proof
+        self.assertIsNotNone(proof)
+        with patch.object(main,'_export_state_json',wraps=main._export_state_json) as export:
+            self.assertTrue(main._save_state_sync())
+            export.assert_not_called()
+            self.assertEqual(main._state_export_proof,proof)
+            # Dirty flags cannot substitute for comparing the actual snapshot.
+            self.record['viewer_samples'].append({'seconds':1,'viewers':2})
+            self.assertTrue(main._save_state_sync())
+            self.assertEqual(export.call_count,1)
+            self.assertNotEqual(main._state_export_proof[0],proof[0])
+            self.assertEqual(json.loads(self.path.read_text()),state_store.load(self.path))
+            # A durable request must always perform the established sync path.
+            self.assertTrue(main._save_state_sync(durable=True))
+            self.assertEqual(export.call_count,2)
+            self.assertTrue(export.call_args.kwargs['durable'])
+            # Same bytes, different inode; never trust the old export proof.
+            clone=self.path.with_name('replacement.json'); clone.write_bytes(self.path.read_bytes());clone.replace(self.path)
+            self.assertTrue(main._save_state_sync())
+            self.assertEqual(export.call_count,3)
+            self.path.unlink()
+            self.assertTrue(main._save_state_sync())
+            self.assertEqual(export.call_count,4)
+            # A different DB revision even with equal data cannot be reused.
+            data=state_store.load(self.path); state_store.save(self.path,data)
+            self.assertTrue(main._save_state_sync())
+            self.assertEqual(export.call_count,5)
+            self.assertEqual(json.loads(self.path.read_text()),data)
+            # A failed commit invalidates the in-process proof.
+            with patch.object(state_store,'save',side_effect=sqlite3.OperationalError('fixture')):
+                self.assertFalse(main._save_state_sync())
+            self.assertIsNone(main._state_export_proof)
+            self.assertTrue(main._save_state_sync())
+            self.assertEqual(export.call_count,6)

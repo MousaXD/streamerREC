@@ -832,6 +832,19 @@ def _require_new_work_allowed():
     if _maintenance_enabled():
         raise HTTPException(409, "Maintenance drain is enabled; new work is paused")
 _state_export_current = False
+_state_export_proof = None
+
+
+def _state_export_identity():
+    """Local export identity, not an independent integrity attestation."""
+    try:
+        info = STATE_FILE.lstat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+            return None
+        return (str(STATE_FILE.absolute()), info.st_dev, info.st_ino,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except OSError:
+        return None
 
 
 def _write_state_json(out, data):
@@ -869,6 +882,9 @@ def _export_state_json(data, *, durable, saved=None):
             if durable:
                 out.flush()
                 os.fsync(out.fileno())
+        # Capture the identity of our own completed temporary file, not
+        # arbitrary bytes subsequently found at the published pathname.
+        written = tmp.lstat()
         tmp.replace(STATE_FILE)
         if durable and not IS_WINDOWS:
             fd = os.open(str(STATE_FILE.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -876,14 +892,22 @@ def _export_state_json(data, *, durable, saved=None):
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        identity = _state_export_identity() if not IS_WINDOWS else None
+        if identity is not None and identity[1:5] == (written.st_dev, written.st_ino, written.st_size, written.st_mtime_ns):
+            return identity
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
 
 def _save_state_sync(*, durable=False, signer_append=None):
     """Return whether the authoritative SQLite snapshot committed."""
-    global _state_export_current
+    global _state_export_current, _state_export_proof
+    # A redundant, non-durable debounce may reuse only the same export
+    # produced by this process. Always flush durable callers, and do not
+    # infer a clean snapshot merely from the dirty flag or a file timestamp.
+    proof = _state_export_proof if _state_export_current and not durable and not IS_WINDOWS and signer_append is None else None
     _state_export_current = False
+    _state_export_proof = None
     if _state_load_failed:
         return False
     saved_channels = {}
@@ -909,14 +933,23 @@ def _save_state_sync(*, durable=False, signer_append=None):
             saved_settings[_MAINTENANCE_KEY] = dict(_maintenance_state)
         data = {"channels": saved_channels, "settings": saved_settings, "recordings": saved_recordings}
         if signer_append is None:
-            saved = state_store.save(STATE_FILE, data)
+            if proof is not None and _state_export_identity() == proof[1]:
+                saved = state_store.save(STATE_FILE, data, reuse_revision=proof[0])
+            else:
+                proof = None
+                saved = state_store.save(STATE_FILE, data)
         else:
             saved = state_store.save(STATE_FILE, data, signer_append=signer_append)
     except Exception as e:
         logger.warning("Failed to commit SQLite state: %s", e)
         return False
     try:
-        _export_state_json(data, durable=durable, saved=saved)
+        if proof is None or saved != proof[0] or _state_export_identity() != proof[1]:
+            identity = _export_state_json(data, durable=durable, saved=saved)
+        else:
+            identity = proof[1]
+        if identity is not None:
+            _state_export_proof = (saved, identity)
         _state_export_current = True
     except Exception as e:
         # SQLite is already committed. Returning False would cause callers to
