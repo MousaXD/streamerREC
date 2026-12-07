@@ -253,6 +253,14 @@ Restore previously closed its verified media descriptor and reopened a pathname 
 
 Validation: 61 host backup worker tests and four new socket-bridge tests passed using local synthetic aliases, private empty rclone config, two CPUs and bounded process memory/time. New cases cover incomplete and drip-fed frames, blocked-socket timeout and cancellation, invalid response, pre-publication path replacement and replacement exactly at link. No production cloud/mount requests, transfers or receipt changes; no protocol-version or schema migration.
 
+## Third pass — accessible player dialog and stale playback-request cancellation
+
+Commit identifier: `Own player dialog focus and abort superseded viewer requests`.
+
+The player declared aria-modal but did not move focus, prevent background keyboard interaction or restore the opener. Closing/reopening also only invalidated the viewer request token without aborting the expensive GET, and an old transcript-search continuation could seek a newly reopened same-ID player. The frontend now focuses Close, temporarily marks background siblings inert, wraps Tab/Shift+Tab, restores the connected opener or active navigation control, clears the modal without stale focus on logout, aborts superseded viewer requests, and guards the exact player generation before deferred seeks. It retains the existing 10-second request timeout. Browser cancellation is not proof that server-side work was interrupted.
+
+Validation: updated real headless Chrome viewer smoke passed in a private network namespace with synthetic fetch responses, including existing sparse/zero/refusal/backup playback cases, held-response abort, same-ID reopening, late response rejection, focus trap and restoration. The first new reverse-Tab assertion had only one visible control in its loading fixture; corrected it to expose the synthetic download link, then reran successfully. Node syntax and diff checks passed. Other modals, secondary player requests and actual remote playback load remain separate targets.
+
 ## Prioritized remaining work
 
 1. **Deployment provenance and safe admission (blocker).** The running recorder image's source revision does not resolve locally and the exact remote fetch was rejected. Preserve its actual image and loaded worker version; recover and verify their source from an independent archive before choosing a source-layer upgrade. The running Compose service uses configuration beyond the repository-default file. Review all original Compose files, environment and overrides privately. Never replace them with guessed defaults. If exact source cannot be recovered, an independently built canonical candidate requires a separately reviewed compatibility/rollback plan using the preserved actual production image and worker, not a guessed historical revision. Source-overlay rehearsal passed between the first and second audit commits; it does not unblock the unknown running-image provenance.

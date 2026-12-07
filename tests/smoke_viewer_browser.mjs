@@ -7,8 +7,17 @@ import {pathToFileURL} from 'node:url';
 const dir = mkdtempSync(join(tmpdir(), 'streamrec-viewer-browser-'));
 try {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const mock = `<script>
+    const heldViewerRequests=[];
+    window.fetch=(path,opt)=>{
+      if(path.endsWith('/viewers'))return new Promise(resolve=>heldViewerRequests.push({signal:opt.signal,resolve:filename=>resolve(new Response(JSON.stringify({filename,status:'recording',playable:false,samples:[],summary:{}}),{status:200}))}));
+      const data=path==='/api/channels'?[]:path==='/api/account'?{exists:false}:{};
+      return Promise.resolve(new Response(JSON.stringify(data),{status:200}));
+    };
+  </script>`;
   const test = `<script>
-    try {
+    (async()=>{try {
+      await new Promise(r=>setTimeout(r,50));clearInterval(pollTimer);
       playerId='fixture';
       playerData={status:'completed',playable:false,elapsed_seconds:3435,interval_seconds:30,
         samples:[390,620,883,1596,1757,2146,2400,3278].map((seconds,i)=>({seconds,viewers:[148,166,153,144,145,128,122,152][i]})),
@@ -86,11 +95,32 @@ try {
       checks.legacyPlayback=backupNotice().includes('Mounted files are checksum checked; remote playback uses periodic provider-reported object verification.');
       renderPlayerBackup({...backed,local_available:true},'fixture');
       checks.localPlayback=$('playerBackup').hidden&&!backupNotice();
+      closePlayer();const opener=$('tab-channels');opener.focus();
+      const firstOpen=openPlayer('same-fixture'),first=heldViewerRequests.at(-1);
+      checks.modalFocus=document.activeElement===$('playerClose')&&document.querySelector('.shell').inert;
+      opener.focus();checks.backgroundInert=document.activeElement===$('playerClose');
+      // During loading Close is the sole tab stop. Expose the synthetic
+      // download link to exercise wrapping between two actual controls.
+      $('playerDownload').hidden=false;
+      const reverseTab=new KeyboardEvent('keydown',{key:'Tab',shiftKey:true,bubbles:true,cancelable:true});document.activeElement.dispatchEvent(reverseTab);
+      checks.reverseTab=reverseTab.defaultPrevented&&document.activeElement===$('playerDownload');
+      const forwardTab=new KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true});document.activeElement.dispatchEvent(forwardTab);
+      checks.forwardTab=forwardTab.defaultPrevented&&document.activeElement===$('playerClose');
+      await refreshPlayer();checks.singleFlight=heldViewerRequests.length===1;
+      const secondOpen=openPlayer('same-fixture'),second=heldViewerRequests.at(-1);
+      checks.supersededAbort=first.signal.aborted&&!second.signal.aborted;
+      second.resolve('New player');checks.currentOpen=await secondOpen;
+      first.resolve('Stale player');checks.staleOpen=!(await firstOpen)&&$('playerTitle').textContent==='New player'&&playerData.filename==='New player';
+      const closing=refreshPlayer(),last=heldViewerRequests.at(-1);
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+      checks.closeAbort=last.signal.aborted&&!playerId&&!$('playerOv').classList.contains('open');
+      checks.focusRestored=document.activeElement===opener&&!document.querySelector('.shell').inert;
+      last.resolve('Closed player');await closing;checks.closedResponse=!playerData&&!playerId&&!$('playerOv').classList.contains('open');
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
-    }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}
+    }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}})();
   </script>`;
-  const path=join(dir,'fixture.html'); writeFileSync(path,html.replace('</body>',test+'</body>'));
+  const path=join(dir,'fixture.html'); writeFileSync(path,html.replace('<script>',mock+'<script>').replace('</body>',test+'</body>'));
   const result=spawnSync(process.env.CHROME_BIN||'google-chrome',['--headless','--disable-gpu','--no-sandbox','--disable-background-networking','--no-first-run','--no-default-browser-check','--user-data-dir='+join(dir,'profile'),'--window-size=1069,915','--virtual-time-budget=2000','--dump-dom',pathToFileURL(path).href],{encoding:'utf8',timeout:20000,maxBuffer:8*1024*1024});
   const checks=result.stdout?.match(/data-viewer-checks="([^"]*)"/)?.[1];
   if(result.status!==0||!result.stdout?.includes('data-viewer-smoke="PASS"')) throw Error('Browser viewer fixture failed: '+(checks||result.error||result.stderr?.slice(-500)));
