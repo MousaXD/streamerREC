@@ -21,6 +21,10 @@ class ImagePublicationTests(unittest.TestCase):
         root = Path(fixture.name)
         self.log = root / 'calls'
         self.summary = root / 'summary'
+        self.evidence = root / 'evidence.json'
+        self.evidence.write_text(json.dumps({'schema': 1, 'revision': SHA,
+            'reviewed_inventory_sha256': 'd' * 64, 'publication_inventory_sha256': 'e' * 64,
+            'image_ids': {kind: 'sha256:' + 'c' * 64 for kind in ('recorder', 'egress', 'ingress', 'signer')}}))
         docker = root / 'docker'
         docker.write_text('''#!/bin/sh
 printf '%s\\n' "$*" >> "$FIXTURE_LOG"
@@ -57,6 +61,7 @@ esac
             'GITHUB_SHA': SHA, 'GITHUB_STEP_SUMMARY': str(self.summary),
             'RELEASE_VERSION': 'v1.2.3', 'FIXTURE_LOG': str(self.log),
             'FIXTURE_DIGEST': DIGEST, 'FIXTURE_IMAGE_ID': 'sha256:' + 'c' * 64, 'FIXTURE_MODE': '',
+            'RELEASE_EVIDENCE_FILE': str(self.evidence), 'REVIEWED_INVENTORY_SHA256': 'd' * 64,
         }
 
     def invoke(self, **overrides):
@@ -97,6 +102,7 @@ esac
         self.assertEqual(len(pushes), 8)
         manifest = json.loads(self.summary.read_text().split('```json\n')[1].split('\n```')[0])
         self.assertEqual(manifest['revision'], SHA)
+        self.assertEqual(manifest['reviewed_inventory_sha256'], 'd' * 64)
         self.assertEqual(len(manifest['images']), 4)
         self.assertTrue(all(i['digest'] == DIGEST for i in manifest['images']))
 
@@ -112,3 +118,16 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Unverified local candidate', result.stderr)
         self.assertFalse(any(call.startswith(('manifest ', 'push ')) for call in self.calls()))
+
+    def test_changed_image_after_inventory_rejected_before_registry_access(self):
+        result = self.invoke(FIXTURE_IMAGE_ID='sha256:' + 'f' * 64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from verified publication evidence', result.stderr)
+        self.assertFalse(any(call.startswith(('manifest ', 'push ')) for call in self.calls()))
+
+    def test_wrong_review_digest_or_missing_evidence_refused(self):
+        self.assertNotEqual(self.invoke(REVIEWED_INVENTORY_SHA256='f' * 64).returncode, 0)
+        self.assertEqual(self.calls(), [])
+        self.evidence.unlink()
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.calls(), [])

@@ -1,0 +1,47 @@
+# Manual image publication inventory review
+
+No routine push publishes or deploys images. This process is for a separately
+authorized owner-only publication, not an instruction to publish immediately.
+All existing license, reachable-source privacy and no-cost review gates remain.
+
+1. Select an exact reviewed main SHA with a successful push CI run and all four
+   required jobs green in the same run attempt. Retrieve the three small
+   nonexpired artifacts for that exact SHA and attempt (recorder, proxy pair,
+   signer), extract their four `*-inventory.json` files into one directory.
+2. Independently review complete advisory coverage, actual installed packages,
+   verified runtime files, signer builder lock/executable equality, remaining
+   vulnerabilities, native components and reachability. Complete coverage is
+   not a security clearance. Record the exact reviewed bytes:
+
+   ```sh
+   python3 scripts/verify_release_evidence.py --reviewed "$INVENTORY_DIR" --revision "$REVIEWED_SHA"
+   ```
+
+   This prints the length-framed, domain-separated SHA-256 of the four inventory
+   files in recorder/egress/ingress/signer order, including their image IDs. It
+   does not sign the files or establish their provenance. Obtain them from the
+   exact trusted CI run, not an arbitrary local source. If the artifacts expire,
+   the release fails closed; perform a new independently reviewed validation.
+3. Only with separate explicit authorization, the existing manual workflow
+   requires `security_reviewed: true` and the exact `reviewed_inventory_sha256`
+   digest in addition to the previous review inputs. It re-downloads the exact
+   successful run-attempt evidence and rejects a mismatching digest before build.
+4. The hosted publication build independently inventories its actual immutable
+   local image IDs. Complete advisory results, package lists, file hashes and
+   signer lock/executable hashes must equal the reviewed evidence. The expected
+   OCI labels change local image IDs, so the comparison does not equate those
+   IDs or prove all image layers reproducible. Any observed drift, even a newly
+   fixed package or a changed advisory result, requires a new review. This can
+   block publication on nonreproducible signer binary output or changing OS
+   repositories; do not relax the gate to force publication.
+5. Small publication evidence JSON and actual image IDs are retained before
+   registry access. The publication script refuses any local tag whose ID differs
+   from the verified evidence, rejects existing tags and unknown registry errors,
+   and requires equal version/SHA tag manifest digests. A full manifest is
+   printed only after all pushes succeed. Partial publication remains auditable.
+
+The inventory does not independently retain CI image bytes, establish whole-
+image identity, or authorize a deployment. Preserve actual reviewed registry
+digests, complete native/host dependency evidence and independently verified
+rollback prerequisites before a separate deployment decision. Existing exact
+production revision and source-layer build-contract gates remain unchanged.

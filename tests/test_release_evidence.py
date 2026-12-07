@@ -1,0 +1,101 @@
+"""Release inventory comparison is offline and fails closed on drift."""
+import copy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts import verify_release_evidence as gate
+
+
+REVISION = 'a' * 40
+
+
+def report(kind):
+    files = {'recorder': ['/app/main.py', '/app/index.html', '/app/requirements.lock', '/usr/local/bin/yt-dlp'],
+             'ingress': ['/app/ingress.py'], 'egress': ['/etc/squid/squid.conf'],
+             'signer': ['/usr/local/bin/ttl-live-api']}[kind]
+    row = {'schema': 1, 'kind': kind, 'revision': REVISION, 'image_id': 'sha256:' + 'b' * 64,
+           'os_packages': [{'binary': 'libfixture', 'version': '1', 'source': 'fixture', 'source_version': '1'}],
+           'public_package_versions': [['Debian:13', 'fixture', '1']],
+           'verified_file_sha256': {path: 'c' * 64 for path in files},
+           'osv': {'complete': True, 'checked': 1, 'total': 1, 'matches': []},
+           'limitations': 'Synthetic fixture, not clearance'}
+    if kind == 'signer':
+        row.update(builder_image_id='sha256:' + 'd' * 64,
+                   builder_file_sha256={'/src/Cargo.lock': 'e' * 64,
+                                        '/src/target/release/ttl-live-api': 'c' * 64})
+    return row
+
+
+class ReleaseEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.reviewed = Path(temp.name) / 'reviewed'
+        self.actual = Path(temp.name) / 'actual'
+        self.reviewed.mkdir(); self.actual.mkdir()
+        for kind in gate.KINDS:
+            row = report(kind)
+            self.write(self.reviewed, row)
+            row['image_id'] = 'sha256:' + 'f' * 64
+            self.write(self.actual, row)
+        self.digest = gate.load_bundle(self.reviewed, REVISION)[1]
+
+    def write(self, directory, row):
+        (directory / (row['kind'] + '-inventory.json')).write_text(json.dumps(row))
+
+    def compare(self):
+        return gate.compare(self.reviewed, self.actual, REVISION, self.digest)
+
+    def test_same_observations_different_label_image_ids(self):
+        result = self.compare()
+        self.assertEqual(result['reviewed_inventory_sha256'], self.digest)
+        self.assertNotEqual(result['publication_inventory_sha256'], self.digest)
+        self.assertEqual(result['image_ids'], {k: 'sha256:' + 'f' * 64 for k in gate.KINDS})
+
+    def test_incomplete_or_wrong_reviewed_bundle(self):
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            gate.compare(self.reviewed, self.actual, REVISION, '0' * 64)
+        (self.reviewed / 'egress-inventory.json').unlink()
+        with self.assertRaises(ValueError):
+            self.compare()
+
+    def test_actual_drift_is_not_approved_by_source_revision(self):
+        original = json.loads((self.actual / 'recorder-inventory.json').read_text())
+        for change in ('package', 'file', 'advisory', 'partial', 'revision'):
+            with self.subTest(change=change):
+                row = copy.deepcopy(original)
+                if change == 'package':
+                    row['os_packages'][0].update(version='2', source_version='2')
+                    row['public_package_versions'][0][2] = '2'
+                elif change == 'file':
+                    row['verified_file_sha256']['/app/main.py'] = '0' * 64
+                elif change == 'advisory':
+                    row['osv']['matches'] = [{'ecosystem': 'Debian:13', 'name': 'fixture', 'version': '1', 'advisories': ['CVE-fixture']}]
+                elif change == 'partial':
+                    row['osv'].update(complete=False, checked=0)
+                else:
+                    row['revision'] = '0' * 40
+                self.write(self.actual, row)
+                with self.assertRaises(ValueError):
+                    self.compare()
+
+    def test_signer_executable_drift_even_when_builder_matches(self):
+        row = report('signer')
+        row['verified_file_sha256']['/usr/local/bin/ttl-live-api'] = '0' * 64
+        row['builder_file_sha256']['/src/target/release/ttl-live-api'] = '0' * 64
+        self.write(self.actual, row)
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            self.compare()
+
+    def test_duplicate_json_keys_and_duplicate_package_rows_rejected(self):
+        path = self.actual / 'egress-inventory.json'
+        path.write_text('{"schema":1,"schema":1}')
+        with self.assertRaisesRegex(ValueError, 'Duplicate JSON'):
+            self.compare()
+        row = report('egress')
+        row['public_package_versions'] *= 2
+        self.write(self.actual, row)
+        with self.assertRaisesRegex(ValueError, 'Duplicate public package'):
+            self.compare()
