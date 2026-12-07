@@ -41,9 +41,9 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         ref={**self.ref,'destination':nested,'destination_identity':identity}
         self.rec['backup']=ref
         self.assertEqual(main._backup_record_status(self.rec),'verified')
-        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':ref})) as call:
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'verified':True},{'ref':ref}])) as call:
             await main._backup_one(self.rec,root,'sync')
-            self.assertEqual([c.args[0] for c in call.await_args_list],['sync_metadata'])
+            self.assertEqual([c.args[0] for c in call.await_args_list],['check_local','sync_metadata'])
         self.assertEqual(self.rec['backup']['destination'],nested)
 
     async def test_fast_mounted_reconciliation_does_not_verify_remote_video(self):
@@ -52,14 +52,14 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         ref={**self.ref,'destination':root,'destination_identity':{'device':9,'inode':9}}
         self.rec['backup']=ref;self.rec['backup_error']='Destination filesystem changed'
         updated={**ref,'destination_identity':identity,'verification_method':'size_and_metadata','quick_checked_at':456}
-        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':updated})) as call:
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'media_verified':True,'verified':False},{'ref':updated}])) as call:
             await main._backup_one(self.rec,root,'sync')
-            self.assertEqual([c.args[0] for c in call.await_args_list],['sync_metadata_fast'])
+            self.assertEqual([c.args[0] for c in call.await_args_list],['check_local','sync_metadata_fast'])
         self.assertEqual(main._backup_record_status(self.rec),'quick_checked')
         self.assertEqual(self.rec['backup']['verified_at'],123);self.assertTrue(self.media.exists())
-        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':updated})) as call:
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'ref':updated},{'verified':True}])) as call:
             await main._backup_one(self.rec,root,'check')
-            self.assertEqual([c.args[0] for c in call.await_args_list],['check_fast'])
+            self.assertEqual([c.args[0] for c in call.await_args_list],['check_fast','check_local'])
         self.assertEqual(main._backup_record_status(self.rec),'quick_checked')
         with patch.object(main,'call_backup',AsyncMock()) as call:
             with self.assertRaisesRegex(RuntimeError,'Explicit mounted removal confirmation required'):
@@ -189,13 +189,13 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call.await_args.args[0],'catalog_record')
         self.assertEqual(main.recordings['r2']['backup'],ref)
 
-    async def test_quick_removal_only_checks_metadata_and_preserves_receipt(self):
+    async def test_quick_removal_checks_local_bytes_and_remote_metadata_preserves_receipt(self):
         root,ref,job=self.quick_removal_fixture(nested=True)
         self.assertTrue(main._quick_removal_ready(self.rec))
         updated={**ref,'quick_checked_at':999}
-        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':updated})) as call:
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'verified':True},{'ref':updated}])) as call:
             await main._backup_one(self.rec,root,'evict',eviction_job=job)
-            self.assertEqual([c.args[0] for c in call.await_args_list],['check_fast'])
+            self.assertEqual([c.args[0] for c in call.await_args_list],['check_local','check_fast'])
             self.assertEqual(call.await_args.kwargs['ref'],ref)
         self.assertFalse(self.media.exists())
         self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],updated)
@@ -208,6 +208,7 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
                 await main._backup_one(self.rec,root,'evict',eviction_job=job)
         self.assertTrue(self.media.exists())
         async def cancel(op,**kwargs):
+            if op=='check_local':return {'verified':True}
             self.assertEqual(op,'check_fast');job['state']='cancelling';return {'ref':ref}
         with patch.object(main,'call_backup',side_effect=cancel):
             with self.assertRaisesRegex(RuntimeError,'Eviction policy changed'):
@@ -238,10 +239,43 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_quick_removal_export_failure_keeps_local(self):
         root,ref,job=self.quick_removal_fixture()
-        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':ref})),patch.object(main,'_export_state_json',side_effect=OSError('fixture export failure')):
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'verified':True},{'ref':ref}])),patch.object(main,'_export_state_json',side_effect=OSError('fixture export failure')):
             with self.assertRaisesRegex(RuntimeError,'JSON rollback export unavailable'):
                 await main._backup_one(self.rec,root,'evict',eviction_job=job)
         self.assertTrue(self.media.exists())
+
+    async def test_preserved_mtime_edit_cannot_be_quick_removed(self):
+        import os
+        root,ref,job=self.quick_removal_fixture()
+        stamp=self.media.stat().st_mtime_ns; edited=b'x'*ref['bytes']
+        self.media.write_bytes(edited);os.utime(self.media,ns=(self.media.stat().st_atime_ns,stamp))
+        self.assertEqual(main._backup_signature(self.media),ref['signature'])
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'verified':False,'media_verified':False}])) as call:
+            with self.assertRaisesRegex(RuntimeError,'Local media or metadata differs'):
+                await main._backup_one(self.rec,root,'evict',eviction_job=job)
+            self.assertEqual([c.args[0] for c in call.await_args_list],['check_local'])
+        self.assertEqual(self.media.read_bytes(),edited)
+
+    async def test_preserved_mtime_edit_after_worker_sync_is_rejected(self):
+        import os
+        stamp=self.media.stat().st_mtime_ns;edited=b'x'*self.ref['bytes']
+        async def mutate(op,**kwargs):
+            self.assertEqual(op,'sync')
+            self.media.write_bytes(edited);os.utime(self.media,ns=(self.media.stat().st_atime_ns,stamp))
+            self.assertEqual(main._backup_signature(self.media),self.ref['signature'])
+            return self.result
+        with patch.object(main,'call_backup',side_effect=mutate):
+            with self.assertRaisesRegex(RuntimeError,'Recording changed'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertEqual(self.media.read_bytes(),edited);self.assertNotIn('backup',self.rec)
+
+    async def test_metadata_reuse_requires_local_media_match_and_old_worker_cannot_reuse_digest(self):
+        root,ref,job=self.quick_removal_fixture()
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'media_verified':False,'verified':False},self.result])) as call:
+            await main._backup_one(self.rec,root,'sync')
+            self.assertEqual([c.args[0] for c in call.await_args_list],['check_local','sync_fast'])
+            prior=call.await_args.kwargs['prior'];self.assertNotIn('signature',prior)
+            self.assertEqual(prior['remote_mtime_ns'],ref['remote_mtime_ns'])
 
     async def test_remounted_backup_is_rebound_only_after_hash_verification(self):
         root='/mnt/vault/rec'; identity={'device':1,'inode':1}

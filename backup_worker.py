@@ -1048,7 +1048,8 @@ class BackupWorker:
             source,before,source_identity=self.source_snapshot(req['source']);md5=digest(source,expected=source_identity)
             payload=self.metadata_payload({**ref,'md5':md5,'bytes':before[0]},req['metadata'])
             self.check_source(req['source'],source,source_identity)
-            return {'verified':before[0]==ref['bytes'] and md5==ref['md5'] and len(payload)==ref['metadata_bytes'] and hashlib.md5(payload,usedforsecurity=False).hexdigest()==ref['metadata_md5']}
+            media_verified=before[0]==ref['bytes'] and md5==ref['md5']
+            return {'media_verified':media_verified,'verified':media_verified and len(payload)==ref['metadata_bytes'] and hashlib.md5(payload,usedforsecurity=False).hexdigest()==ref['metadata_md5']}
         if op=='restore':
             return self.restore(req['ref'],req['token'])
         if op=='discard_stage':

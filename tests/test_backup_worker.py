@@ -950,6 +950,7 @@ class WorkerTests(unittest.TestCase):
         side=json.loads((self.dest/ref['metadata']).read_text());self.assertEqual(side['recording'],self.meta)
         self.assertTrue(self.worker.execute({'op':'check_local','source':self.media.name,'ref':ref,'metadata':self.meta})['verified'])
         self.meta['is_favorite']=True;self.assertFalse(self.worker.execute({'op':'check_metadata','ref':ref,'metadata':self.meta})['verified'])
+        self.assertEqual(self.worker.execute({'op':'check_local','source':self.media.name,'ref':ref,'metadata':self.meta}),{'media_verified':True,'verified':False})
         updated=self.worker.execute({'op':'sync_metadata','ref':ref,'metadata':self.meta})['ref'];self.assertTrue(self.worker.verify(updated));self.assertNotEqual(updated['metadata'],ref['metadata'])
         token='a'*32;self.worker.execute({'op':'restore','ref':updated,'token':token});self.assertEqual((self.control/'staging'/(token+'.media')).read_bytes(),self.media.read_bytes());self.worker.execute({'op':'discard_stage','token':token})
         (self.dest/ref['media']).write_bytes(b'corrupt');self.assertFalse(self.worker.verify(ref));self.assertTrue(self.media.exists())

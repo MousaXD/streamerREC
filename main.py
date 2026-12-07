@@ -4574,6 +4574,24 @@ def _backup_signature(path):
     return [st.st_size, st.st_mtime_ns, st.st_ino]
 
 
+def _local_media_identity(path):
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        raise RuntimeError("Local recording changed")
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+async def _check_local_receipt(local, ref, metadata, *, require_metadata=False):
+    # Quick mode saves remote bandwidth, not local integrity. The old
+    # three-element stat signature cannot prove same-size edits did not occur.
+    result = await call_backup("check_local", timeout=7500,
+                               source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())),
+                               ref=ref, metadata=metadata)
+    if require_metadata or "media_verified" not in result:
+        return result.get("verified") is True
+    return result.get("media_verified") is True
+
+
 def _restore_backup_file(staged, target, ref):
     import hashlib
     import tempfile
@@ -4664,8 +4682,17 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
     if not _backup_eligible(rec):
         raise RuntimeError("Recording is still active or has no media")
     local = _library_media_path(rec)
+    local_identity = _local_media_identity(local) if local else None
     ref = rec.get("backup")
     quick_mode = _fast_mounted_backup_enabled()
+
+    def same_local():
+        try:
+            return (_library_media_path(rec) == local and
+                    (not local or _local_media_identity(local) == local_identity))
+        except (OSError, RuntimeError):
+            return False
+
     if quick_mode and action == "check":
         if not ref:
             return
@@ -4676,7 +4703,9 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             raise RuntimeError("Local recording signature changed; sync required")
         candidate = {**ref, "destination_identity": location["identity"]}
         updated = (await call_backup("check_fast", timeout=120, ref=candidate))["ref"]
-        if recordings.get(rid) is not rec or not _backup_eligible(rec) or (local and (_library_media_path(rec) != local or _backup_signature(local) != ref["signature"])):
+        if local and not await _check_local_receipt(local, ref, _backup_metadata(rec)):
+            raise RuntimeError("Local media differs or could not be verified; sync required")
+        if recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local() or rec.get("backup") is not ref:
             raise RuntimeError("Recording changed during check")
         _store_receipt(rec, updated, primary=True)
         rec.pop("backup_error", None)
@@ -4692,10 +4721,14 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             raise EvictionPolicyChanged("Current quick-checked backup and unchanged local file required; local media retained", stop=False)
         metadata = _backup_metadata(rec)
         location = _backup_receipt_location(ref)
+        if not same_local() or not await _check_local_receipt(local, ref, metadata, require_metadata=True):
+            raise RuntimeError("Local media or metadata differs; local media retained")
+        _check_eviction_policy(rec, eviction_job)
+        # Refresh remote evidence after potentially lengthy local hashing.
         updated = (await call_backup("check_fast", timeout=120, ref=ref))["ref"]
         _check_eviction_policy(rec, eviction_job)
         if (recordings.get(rid) is not rec or not _quick_removal_ready(rec)
-                or _library_media_path(rec) != local or _backup_metadata(rec) != metadata
+                or not same_local() or _backup_metadata(rec) != metadata
                 or rec.get("backup") != ref or _backup_receipt_location(ref) != location):
             raise EvictionPolicyChanged("Recording or backup changed; local media retained", stop=False)
         if any(updated.get(k) != ref.get(k) for k in ("destination", "destination_identity", "media", "bytes", "md5", "metadata", "metadata_md5", "metadata_bytes", "signature", "remote_mtime_ns")) or updated.get("verification_method") != "size_and_metadata":
@@ -4709,7 +4742,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         if not _state_export_current:
             raise RuntimeError("JSON rollback export unavailable; local media retained")
         _check_eviction_policy(rec, eviction_job)
-        if not _quick_removal_ready(rec) or _library_media_path(rec) != local or _backup_metadata(rec) != metadata:
+        if not _quick_removal_ready(rec) or not same_local() or _backup_metadata(rec) != metadata:
             raise EvictionPolicyChanged("Recording changed before removal; local media retained", stop=False)
         local.unlink()
         rec["local_removed_at"] = time.time()
@@ -4754,14 +4787,19 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
     if action == "sync" and ref and (fast or settings.get("backup_legacy_nested_destination")) and (location := _backup_receipt_location(ref)):
         # An existing copy in the approved nested tree is not a new upload.
         # Rebind stale mount identity only after verifying both stored hashes.
-        if (not local or (ref.get("signature") and _backup_signature(local) == ref["signature"])):
+        reuse = not local
+        if local and ref.get("signature") and _backup_signature(local) == ref["signature"]:
+            reuse = await _check_local_receipt(local, ref, _backup_metadata(rec))
+            if not same_local() or recordings.get(rid) is not rec or rec.get("backup") is not ref:
+                raise RuntimeError("Recording changed; existing backup retained")
+        if reuse:
             candidate = {**ref, "destination_identity": location["identity"]}
             if not fast and (candidate != ref or rec.get("backup_error")):
                 if not (await call_backup("verify", timeout=240, ref=candidate)).get("verified"):
                     raise RuntimeError("Existing backup could not be verified; no duplicate media uploaded")
             # Metadata may be stale, but there is no reason to copy the video.
             updated = (await call_backup("sync_metadata_fast" if fast else "sync_metadata", timeout=300, ref=candidate, metadata=_backup_metadata(rec)))["ref"]
-            if recordings.get(rid) is not rec or not _backup_eligible(rec) or (local and (_library_media_path(rec) != local or _backup_signature(local) != ref["signature"])):
+            if recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local() or rec.get("backup") is not ref:
                 raise RuntimeError("Recording changed; existing backup retained")
             prior_copies = list(rec.get("backup_copies", []))
             prior_error = rec.pop("backup_error", None)
@@ -4777,8 +4815,11 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
     if action in ("sync", "evict") and local:
         metadata = _backup_metadata(rec)
         legacy = settings.get("backup_legacy_nested_destination") if action == "sync" else None
-        result = await call_backup("sync_fast" if fast else "sync_reuse" if legacy else "sync", timeout=7500, destination=destination, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), metadata=metadata, prior=ref if action == "sync" else None, destination_identity=settings.get("backup_destination_identity"), **({"legacy":legacy} if legacy else {}))
-        if recordings.get(rid) is not rec or not _backup_eligible(rec) or _library_media_path(rec) != local or _backup_signature(local) != result["signature"]:
+        # Old workers reused a digest based on signature alone. Preserve
+        # prior timestamp evidence but never authorize that optimization.
+        prior = {k:v for k,v in ref.items() if k != "signature"} if action == "sync" and ref else None
+        result = await call_backup("sync_fast" if fast else "sync_reuse" if legacy else "sync", timeout=7500, destination=destination, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), metadata=metadata, prior=prior, destination_identity=settings.get("backup_destination_identity"), **({"legacy":legacy} if legacy else {}))
+        if recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local() or _backup_signature(local) != result["signature"]:
             raise RuntimeError("Recording changed; local media retained")
         # Freeze original ownership before deleting local data, even if the
         # monitored channel is later replaced or removed.
@@ -4810,7 +4851,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                         not (await call_backup("verify", timeout=240, ref=copy))["verified"]):
                     raise RuntimeError("Backup verification failed; local media retained")
             _check_eviction_policy(rec, eviction_job)
-            if recordings.get(rid) is not rec or not _backup_eligible(rec) or _library_media_path(rec) != local or _backup_signature(local) != result["signature"]:
+            if recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local() or _backup_signature(local) != result["signature"]:
                 raise RuntimeError("Recording changed; local media retained")
             if _backup_metadata(rec) != metadata:
                 raise RuntimeError("Recording metadata changed; sync again before removing the local file")
@@ -4818,6 +4859,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                 raise RuntimeError("Could not persist all backup receipts; local media retained")
             if not _state_export_current:
                 raise RuntimeError("JSON rollback export unavailable; local media retained")
+            if not same_local():
+                raise RuntimeError("Recording changed before removal; local media retained")
             local.unlink()
             rec["local_removed_at"] = time.time()
             _save_state_sync()
@@ -4853,6 +4896,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             if not copy or copy.get("md5")!=ref.get("md5") or copy.get("metadata_md5")!=ref.get("metadata_md5") or not (await call_backup("verify",timeout=240,ref=copy))["verified"]:
                 raise RuntimeError("Secondary backup is missing, outdated or unavailable")
             copy["verified_at"]=time.time()
+        if not same_local() or recordings.get(rid) is not rec or rec.get("backup") is not ref:
+            raise RuntimeError("Recording changed during verification")
         ref["verified_at"] = time.time()
         ref["verification_method"] = "checksum"
         ref.pop("remote_mtime_ns", None)
