@@ -139,6 +139,42 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'timed out'):
             self.worker._bounded_output(('fixture',),timeout=.2,limit=64)
 
+    def test_interrupted_frame_never_dispatches_and_drip_feed_expires(self):
+        import socket
+        import threading
+        import time
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'frames.sock'
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch('backup_worker.REQUEST_READ_TIMEOUT',.25),
+              patch.object(self.worker,'execute',return_value={'fixture':True}) as execute):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            def connect():
+                client=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+                client.settimeout(2);client.connect(str(sock));return client
+            try:
+                with connect() as client:
+                    client.sendall(b'{"op":"restore"}')
+                    client.shutdown(socket.SHUT_WR)
+                    self.assertFalse(json.loads(client.makefile('rb').readline())['ok'])
+                execute.assert_not_called()
+                with connect() as client:
+                    client.sendall(b'{')
+                    started=time.monotonic()
+                    for _ in range(7):
+                        time.sleep(.05)
+                        try:client.sendall(b' ')
+                        except BrokenPipeError:break
+                    self.assertFalse(json.loads(client.makefile('rb').readline())['ok'])
+                    self.assertLess(time.monotonic()-started,1)
+                execute.assert_not_called()
+                with connect() as client:
+                    client.sendall(b'{"op":"restore"}\n')
+                    self.assertEqual(json.loads(client.makefile('rb').readline()),{'ok':True,'fixture':True})
+                execute.assert_called_once_with({'op':'restore'})
+            finally:server.shutdown();thread.join(4)
+
     def test_slow_catalog_scan_does_not_block_backup_transfers(self):
         import socket
         import threading
@@ -439,6 +475,45 @@ class FastMountedPlaybackTests(unittest.TestCase):
         with patch.object(self.worker,'checked_destination',side_effect=AssertionError('unexpected destination access')):
             with self.assertRaisesRegex(ValueError,'configured remote'):
                 self.worker.remote_read(self.ref,0,1)
+
+    def test_restore_rejects_replacement_after_checksum(self):
+        stage=self.control/'staging';token='c'*32
+        def copy(*args,**kwargs):Path(args[-1]).write_bytes(self.payload)
+        original=self.worker.identity
+        calls=0
+        def changed(path):
+            nonlocal calls
+            calls+=1
+            if calls==4:
+                private=next(stage.glob('.restore-*/download.media'))
+                private.rename(private.with_name('verified.media'))
+                private.write_bytes(b'!'*len(self.payload))
+            return original(path)
+        with (patch.object(self.worker,'run',side_effect=copy),
+              patch.object(self.worker,'_verify_target',return_value=True),
+              patch.object(self.worker,'identity',side_effect=changed)):
+            with self.assertRaisesRegex(RuntimeError,'Restored file changed before publication'):
+                self.worker.restore(self.ref,token)
+        self.assertEqual(list(stage.iterdir()),[])
+
+    @unittest.skipUnless(__import__('sys').platform.startswith('linux'),'Linux descriptor publication')
+    def test_restore_link_uses_verified_inode_not_replaced_path(self):
+        stage=self.control/'staging';token='d'*32
+        def copy(*args,**kwargs):Path(args[-1]).write_bytes(self.payload)
+        real_link=os.link
+        def replaced(source,destination,**kwargs):
+            private=next(stage.glob('.restore-*/download.media'))
+            private.rename(private.with_name('verified.media'))
+            private.write_bytes(b'!'*len(self.payload))
+            return real_link(source,destination,**kwargs)
+        with (patch.object(self.worker,'run',side_effect=copy),
+              patch.object(self.worker,'_verify_target',return_value=True),
+              patch('backup_worker.os.link',side_effect=replaced)):
+            self.assertEqual(self.worker.restore(self.ref,token),{'restored':True})
+        path=stage/(token+'.media')
+        self.assertEqual(path.read_bytes(),self.payload)
+        self.assertEqual(path.stat().st_nlink,1)
+        self.assertEqual(list(stage.iterdir()),[path])
 
     def test_replication_rejects_mount_change_during_source_verification(self):
         other=self.base/'secondary';other.mkdir()

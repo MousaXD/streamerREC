@@ -14,6 +14,7 @@ import socketserver
 import stat
 import subprocess
 import shutil
+import sys
 import tempfile
 import time
 import threading
@@ -22,6 +23,7 @@ from recording_library import MEDIA_SUFFIXES
 from offline_transcription import configured_engine, transcribe_file
 
 MAX_REQUEST = 16 * 1024 * 1024
+REQUEST_READ_TIMEOUT = 30
 MAX_STAT_OUTPUT = 64 * 1024
 MAX_CATALOG_OUTPUT = 32 * 1024 * 1024
 MAX_REMOTE_RANGE = 4 * 1024 * 1024
@@ -878,28 +880,63 @@ class BackupWorker:
             self.run('copyto','--immutable','--checksum','--max-transfer',str(ref['bytes']+1)+'B',
                      '--cutoff-mode','HARD','--',self.target_file(target,ref['media']),str(private),
                      timeout=min(7200,deadline-time.monotonic()),file_limit=ref['bytes'])
-            with pinned_file(private,ref['bytes']) as (stream,before):
-                if before.st_nlink!=1 or bounded_digest(stream,ref['bytes'],deadline)!=ref['md5']:
-                    raise RuntimeError('Restored file did not match backup checksum')
-                os.fsync(stream.fileno())
-            if self.identity(target)!=identity:
-                raise RuntimeError('Destination filesystem changed')
-            current_stage=self.stage_directory()
-            if current_stage is None:
-                raise RuntimeError('Restore staging directory changed')
-            current_info=current_stage.lstat()
-            if (current_info.st_dev,current_info.st_ino)!=(stage_info.st_dev,stage_info.st_ino):
-                raise RuntimeError('Restore staging directory changed')
-            private.chmod(0o644)
-            with private.open('rb') as stream:
-                os.fsync(stream.fileno())
-            # link is atomic and refuses existing files, including symlinks.
-            # Do not unlink a public name on failure: it may belong to someone else.
-            os.link(private,path,follow_symlinks=False)
-            if os.name!='nt':
-                fd=os.open(stage,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-                try:os.fsync(fd)
-                finally:os.close(fd)
+            media_fd=stage_fd=None
+            try:
+                with pinned_file(private,ref['bytes']) as (stream,before):
+                    if before.st_nlink!=1 or bounded_digest(stream,ref['bytes'],deadline)!=ref['md5']:
+                        raise RuntimeError('Restored file did not match backup checksum')
+                    # Keep the verified inode open across the context's final
+                    # identity check and all subsequent publication steps.
+                    media_fd=os.dup(stream.fileno())
+                stage_fd=os.open(stage,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                stage_identity=(stage_info.st_dev,stage_info.st_ino)
+
+                def check_stage():
+                    current=self.stage_directory()
+                    if current is None:
+                        raise RuntimeError('Restore staging directory changed')
+                    info=current.lstat(); opened=os.fstat(stage_fd)
+                    if ((info.st_dev,info.st_ino)!=stage_identity
+                            or (opened.st_dev,opened.st_ino)!=stage_identity):
+                        raise RuntimeError('Restore staging directory changed')
+
+                def check_private(expected):
+                    info=os.fstat(media_fd)
+                    if (info.st_nlink!=1 or file_identity(info)!=expected
+                            or file_identity(private.lstat())!=expected):
+                        raise RuntimeError('Restored file changed before publication')
+
+                if self.identity(target)!=identity:
+                    raise RuntimeError('Destination filesystem changed')
+                check_stage()
+                check_private(file_identity(before))
+                # chmod intentionally changes ctime; apply it to the pinned
+                # file, then establish a fresh identity for the link check.
+                os.fchmod(media_fd,0o644)
+                after=os.fstat(media_fd)
+                if file_identity(after)[:4]!=file_identity(before)[:4]:
+                    raise RuntimeError('Restored file changed before publication')
+                os.fsync(media_fd)
+                check_stage()
+                check_private(file_identity(after))
+                # Link the verified descriptor rather than reopening an
+                # untrusted name. linkat refuses an existing public token.
+                if sys.platform.startswith('linux'):
+                    os.link(f'/proc/self/fd/{media_fd}',path.name,dst_dir_fd=stage_fd,follow_symlinks=True)
+                else:
+                    os.link(private,path.name,dst_dir_fd=stage_fd,follow_symlinks=False)
+                published=os.stat(path.name,dir_fd=stage_fd,follow_symlinks=False)
+                if (published.st_nlink!=2 or file_identity(published)[:4]!=file_identity(before)[:4]
+                        or file_identity(published)!=file_identity(os.fstat(media_fd))):
+                    raise RuntimeError('Restored file changed during publication')
+                os.fsync(stage_fd)
+                check_stage()
+                if file_identity(os.stat(path.name,dir_fd=stage_fd,follow_symlinks=False))!=file_identity(published):
+                    raise RuntimeError('Restored file changed during publication')
+                # Do not unlink a public name on failure: it may belong to someone else.
+            finally:
+                if stage_fd is not None:os.close(stage_fd)
+                if media_fd is not None:os.close(media_fd)
         return {'restored':True}
 
     def execute(self, req):
@@ -1111,12 +1148,35 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
 
 
 class Handler(socketserver.StreamRequestHandler):
+    def read_request(self):
+        # A socket timeout is per recv, not per request. A drip-fed frame
+        # must not occupy one of the limited worker slots indefinitely.
+        deadline=time.monotonic()+REQUEST_READ_TIMEOUT
+        data=bytearray()
+        while len(data)<=MAX_REQUEST:
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise RuntimeError('Backup request timed out')
+            self.connection.settimeout(remaining)
+            block=self.connection.recv(min(65536,MAX_REQUEST+1-len(data)))
+            if time.monotonic()>=deadline:
+                raise RuntimeError('Backup request timed out')
+            if not block:
+                # EOF is not a frame delimiter. A timed-out or cancelled
+                # client may have sent valid JSON but not committed its LF.
+                raise ValueError('Incomplete backup request')
+            end=block.find(b'\n')
+            if end>=0:
+                data.extend(block[:end+1])
+                if len(data)>MAX_REQUEST: raise ValueError('Backup request too large')
+                return json.loads(data)
+            data.extend(block)
+        raise ValueError('Backup request too large')
+
     def handle(self):
-        self.connection.settimeout(30)
+        self.connection.settimeout(REQUEST_READ_TIMEOUT)
         try:
-            data=self.rfile.readline(MAX_REQUEST+1)
-            if len(data)>MAX_REQUEST: raise ValueError('Backup request too large')
-            req=json.loads(data)
+            req=self.read_request()
             if not isinstance(req,dict): raise ValueError('Invalid backup request')
             if req.get('op')=='ping':
                 # Legacy ping bypasses execute too. Advertise capability here
@@ -1151,9 +1211,11 @@ class Handler(socketserver.StreamRequestHandler):
                 try: result=self.server.worker.execute(req)
                 finally: self.server.transfer_lock.release()
             response={'ok':True,**result}
-        except (ValueError,KeyError,TypeError,RuntimeError,OSError,subprocess.TimeoutExpired) as exc:
+        except (ValueError,KeyError,TypeError,RuntimeError,OSError,subprocess.TimeoutExpired,RecursionError) as exc:
             response={'ok':False,'error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else 'Backup operation failed'}
-        try:self.wfile.write(json.dumps(response).encode()+b'\n')
+        try:
+            self.connection.settimeout(30)
+            self.wfile.write(json.dumps(response).encode()+b'\n')
         except OSError:pass
 
 

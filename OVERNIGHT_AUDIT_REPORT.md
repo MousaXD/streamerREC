@@ -243,6 +243,16 @@ FastAPI model routes previously read an unbounded JSON body before validation; c
 
 Validation: 46 targeted tests passed across upload admission, API security, chat replay, engagement and live features. New tests cover declared and chunked JSON oversize before parser admission, empty stop with a saturated intake pool, slot release before handler work, invalid capability before intake, and stalled raw-stream deadline. No production API requests.
 
+## Third pass — backup frame integrity and pinned restore publication
+
+Commit identifier: `Require complete backup frames and pin restored media before publication`.
+
+An EOF-terminated but syntactically valid JSON request could reach the host worker mutation dispatcher without its LF delimiter. A per-recv timeout also permitted indefinitely drip-fed frames, while the bridge's final wait_closed could block trying to flush cancelled output beyond the deadline. The worker now requires a bounded complete frame within an absolute 30-second read deadline and rejects recursive input; the bridge bounds request/response size, validates LF and a strict boolean success field and aborts the one-shot transport on exit. An already admitted complete request may still finish after its client disconnects; no unsafe cancellation of a committed remote operation is implied.
+
+Restore previously closed its verified media descriptor and reopened a pathname before publishing a stage token. It now keeps the verified inode pinned, uses descriptor-based chmod/fsync and Linux procfd/linkat publication with a pinned stage directory, and checks identity/size/timestamp and link count before/after publication. Existing tokens are never overwritten; ambiguous failure leaves any public token for review, not automatic deletion. Non-Linux has a guarded pathname fallback; no claim against arbitrary same-UID external mutations or transient mount swaps.
+
+Validation: 61 host backup worker tests and four new socket-bridge tests passed using local synthetic aliases, private empty rclone config, two CPUs and bounded process memory/time. New cases cover incomplete and drip-fed frames, blocked-socket timeout and cancellation, invalid response, pre-publication path replacement and replacement exactly at link. No production cloud/mount requests, transfers or receipt changes; no protocol-version or schema migration.
+
 ## Prioritized remaining work
 
 1. **Deployment provenance and safe admission (blocker).** The running recorder image's source revision does not resolve locally and the exact remote fetch was rejected. Preserve its actual image and loaded worker version; recover and verify their source from an independent archive before choosing a source-layer upgrade. The running Compose service uses configuration beyond the repository-default file. Review all original Compose files, environment and overrides privately. Never replace them with guessed defaults. If exact source cannot be recovered, an independently built canonical candidate requires a separately reviewed compatibility/rollback plan using the preserved actual production image and worker, not a guessed historical revision. Source-overlay rehearsal passed between the first and second audit commits; it does not unblock the unknown running-image provenance.
