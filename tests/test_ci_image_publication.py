@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -54,6 +55,9 @@ case "$1" in
 esac
 ''')
         docker.chmod(0o700)
+        # The restricted fixture PATH must include the running interpreter;
+        # in the canonical Python image it lives outside os.defpath.
+        (root / 'python3').symlink_to(Path(sys.executable).resolve())
         self.env = {
             'PATH': str(root) + os.pathsep + os.defpath,
             'GITHUB_ACTIONS': 'true', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
