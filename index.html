@@ -784,7 +784,7 @@ header nav{gap:4px;min-width:0;margin:0}
   <div class="modal player-modal" role="dialog" aria-modal="true" aria-labelledby="playerTitle">
     <div class="player-head"><h2 id="playerTitle">Recording insights</h2><button class="btn btn-ghost" id="playerClose" onclick="closePlayer()">Close</button></div>
     <div id="playerMedia" class="player-media" hidden><video id="playerVideo" controls preload="metadata" playsinline></video></div>
-    <p class="error-note" id="playerError" hidden></p><p class="error-note" id="viewerFetchError" hidden></p><div id="playerBackup" class="backup-row" hidden></div>
+    <p class="error-note" id="playerError" hidden></p><p class="error-note" id="viewerFetchError" hidden></p><p class="chart-note" id="playerPlaybackNotice" role="status" hidden></p><div id="playerBackup" class="backup-row" hidden></div>
     <section class="player-section" id="playerMetadata" hidden><h3>Media details</h3><dl class="media-detail-grid" id="mediaDetailRows"></dl><p class="chart-note" id="mediaDetailNotice" role="status"></p></section>
     <div class="stats-grid"><div class="stat-box"><b id="statPeak">—</b><span>Highest observed viewers</span></div><div class="stat-box"><b id="statAvg">—</b><span>Average of samples</span></div><div class="stat-box"><b id="statSamples">0</b><span>Viewer samples</span></div></div>
     <div class="chart-wrap"><div class="chart-title">Viewer timeline <span id="chartSample">Loading…</span></div><p id="viewerRefusal" class="chart-note" role="status" hidden></p><div id="viewerChartBox" class="viewer-empty">Loading viewer counts…</div><div id="viewerCoverage" class="chart-note" aria-live="polite"></div><div id="viewerSelected" class="chart-note" aria-live="polite"></div></div>
@@ -1329,7 +1329,7 @@ async function delRec(id){
 let highlightRequest=0,highlightController=null,clipRequest=null,playerOpener=null,playerInert=[];
 function lockPlayerFocus(){for(const el of document.body.children){if(el===$('playerOv')||el===$('toast')||el.tagName==='SCRIPT'||el.inert)continue;el.inert=true;playerInert.push(el)}$('playerClose').focus({preventScroll:true})}
 function unlockPlayerFocus(restore){for(const el of playerInert)el.inert=false;playerInert=[];const opener=playerOpener;playerOpener=null;if(restore&&opener){if(opener.isConnected&&opener.getClientRects().length&&!opener.disabled)opener.focus({preventScroll:true});else document.querySelector('.nav-btn.active')?.focus({preventScroll:true})}}
-function closePlayer(restoreFocus=true){resetChatReplay();resetPlayerTranscript();highlightRequest++;highlightController?.abort();highlightController=null;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest?.controller.abort();playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open');unlockPlayerFocus(restoreFocus)}
+function closePlayer(restoreFocus=true){resetChatReplay();resetPlayerTranscript();highlightRequest++;highlightController?.abort();highlightController=null;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;playerPlaybackBlocked=false;playbackNotice('');$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest?.controller.abort();playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open');unlockPlayerFocus(restoreFocus)}
 async function openPlayer(id){
   const opener=playerOpener||document.activeElement;closePlayer(false);playerOpener=opener;playerId=id;const generation=playerGeneration;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('engagementPanel').hidden=true;$('engagementMetric').value='likes';$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';renderMediaDetails(null,'Loading media details…');$('playerOv').classList.add('open');lockPlayerFocus();await refreshPlayer();return playerGeneration===generation&&playerId===id;
 }
@@ -1337,9 +1337,9 @@ async function refreshPlayer(force=false){
   const id=playerId,generation=playerGeneration;if(!id||playerRequest&&!force)return;
   playerRequest?.controller.abort();
   const controller=new AbortController(),token={id,generation,controller};playerRequest=token;
-  const localPosition=pendingPlaybackPosition(id);
+  const localWrite=playbackWrites.get(id);
   const current=()=>playerId===id&&playerGeneration===generation&&playerRequest===token;
-  try{const data=await api(`/api/recordings/${id}/viewers`,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(!current())return;const pendingPosition=pendingPlaybackPosition(id)??localPosition;if(!playerPlayed&&pendingPosition!==undefined)data.playback_position=pendingPosition;playerData=data;playerFetchFailed=false;$('viewerFetchError').hidden=true;
+  try{const data=await api(`/api/recordings/${id}/viewers`,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(!current())return;mergePlaybackRead(id,data,localWrite);playerData=data;playerFetchFailed=false;$('viewerFetchError').hidden=true;
     $('playerTitle').textContent=data.filename||'Live recording insights';
     const v=$('playerVideo'),download=$('playerDownload');
     if(data.playable){if(!v.getAttribute('src')&&!playerMediaError)v.src='/api/preview/'+id;$('playerMedia').hidden=playerMediaError;}
@@ -1656,25 +1656,56 @@ function jumpToPeak(){const s=playerData?.summary;if(s?.peak_seconds!=null)showM
 $('playerVideo').addEventListener('loadedmetadata',()=>{if(!playerId)return;renderViewerData();if(pendingSeek!=null)seekObservation(pendingSeek)});
 function resumePlayback(){if(!playerData?.playable)return;seekObservation(playerData.playback_position);$('resumePlayback').hidden=true}
 // Keep writes ordered even when the same recording is closed and reopened.
-// One active PUT and one latest pending position per recording; never abort a
-// submitted write, since cancellation cannot undo a server-side mutation.
+// One active PUT and one latest pending position per recording. A timeout
+// cannot undo a mutation; only revision-aware writes may time out safely.
 const playbackWrites=new Map();
+let playerPlaybackBlocked=false;
+const validPlaybackRevision=value=>Number.isSafeInteger(value)&&value>=0;
+function playbackNotice(message){const el=$('playerPlaybackNotice');el.textContent=message;el.hidden=!message}
+function blockPlaybackWrites(){playerPlaybackBlocked=true;playbackNotice('Playback saving paused because the saved position may have changed. Close and reopen this player before saving again.')}
+function mergePlaybackRead(id,data,localWrite){
+  const currentWrite=playbackWrites.get(id);
+  // A read may span more than one completed write queue. A captured queue
+  // must never supersede a newer acknowledgment already in the open player.
+  const state=currentWrite||(!validPlaybackRevision(playerData?.playback_revision)||
+    validPlaybackRevision(localWrite?.revision)&&localWrite.revision>=playerData.playback_revision?localWrite:null);
+  if(state?.generation===authGeneration){
+    if(state.conflict)blockPlaybackWrites();
+    if(validPlaybackRevision(state.revision))data.playback_revision=state.revision;
+    data.playback_position=(!playerPlayed?(state.pending||state.active)?.seconds:undefined)??state.position??data.playback_position;
+  }else if(validPlaybackRevision(playerData?.playback_revision)){
+    // A read begun before our acknowledged write must not regress its CAS
+    // token; nor may a background poll silently rebase an active player's intent.
+    data.playback_revision=playerData.playback_revision;
+    data.playback_position=playerData.playback_position;
+  }
+  if('playback_revision' in data&&!validPlaybackRevision(data.playback_revision))blockPlaybackWrites();
+}
 function pendingPlaybackPosition(id){const state=playbackWrites.get(id);return state?.generation===authGeneration?(state.pending||state.active)?.seconds:undefined}
 async function flushPlaybackPosition(id,state){
-  if(state.active||state.generation!==authGeneration||playbackWrites.get(id)!==state)return;
+  if(state.active||!state.pending||state.conflict||state.generation!==authGeneration||playbackWrites.get(id)!==state)return;
   const write=state.pending;state.pending=null;state.active=write;
-  try{await api('/api/recordings/'+encodeURIComponent(id)+'/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds:write.seconds}),keepalive:true})}
-  catch{if(!state.pending&&playerId===id&&state.generation===authGeneration&&write.session===playerGeneration&&playerLastSeconds===write.seconds)playerLastSeconds=null}
+  const current=()=>state.generation===authGeneration&&playerId===id&&playbackWrites.get(id)===state;
+  const conflict=()=>{state.conflict=true;state.pending=null;if(current())blockPlaybackWrites()};
+  const conditional=validPlaybackRevision(state.revision);
+  try{
+    const result=await api('/api/recordings/'+encodeURIComponent(id)+'/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds:write.seconds,...(conditional?{expected_revision:state.revision}:{})}),keepalive:true,...(conditional?{signal:AbortSignal.timeout(15000)}:{})});
+    if(conditional&&result?.playback_revision!==state.revision+1){conflict();return}
+    if(validPlaybackRevision(result?.playback_revision))state.revision=result.playback_revision;
+    state.position=Number.isFinite(result?.seconds)?result.seconds:write.seconds;
+    if(current()&&playerData){if(validPlaybackRevision(state.revision))playerData.playback_revision=state.revision;playerData.playback_position=state.position;if(!playerPlayed){$('resumePlayback').hidden=!(playerData.playable&&state.position>2);$('resumePlayback').textContent='Resume '+fmtClock(state.position)}if(!playerPlaybackBlocked)playbackNotice('')}
+  }
+  catch(e){if(e.status===409){conflict()}else if(current()&&!state.pending&&write.session===playerGeneration&&playerLastSeconds===write.seconds){playerLastSeconds=null;playbackNotice('Playback position could not be saved. It will be retried during playback.')}}
   finally{state.active=null;if(playbackWrites.get(id)===state){if(state.generation===authGeneration&&state.pending)flushPlaybackPosition(id,state);else playbackWrites.delete(id)}}
 }
 function savePlaybackPosition(force=false){
   const v=$('playerVideo'),id=playerId,seconds=v.currentTime;
-  if(!id||!playerPlayed||playerAuthGeneration!==authGeneration||!playerData?.playable||playerMediaError||!Number.isFinite(seconds)||seconds<0)return;
+  if(!id||!playerPlayed||playerPlaybackBlocked||playerAuthGeneration!==authGeneration||!playerData?.playable||playerMediaError||!Number.isFinite(seconds)||seconds<0)return;
   const now=Date.now();if(!force&&now-playerLastSave<15000)return;
   if(playerLastSeconds!==null&&Math.abs(playerLastSeconds-seconds)<1)return;
   playerLastSave=now;playerLastSeconds=seconds;
   let state=playbackWrites.get(id);
-  if(!state||state.generation!==authGeneration){state={generation:authGeneration,active:null,pending:null};playbackWrites.set(id,state)}
+  if(!state||state.generation!==authGeneration){state={generation:authGeneration,revision:playerData.playback_revision,position:playerData.playback_position,active:null,pending:null,conflict:false};playbackWrites.set(id,state)}
   state.pending={seconds,session:playerGeneration};flushPlaybackPosition(id,state);
 }
 $('playerVideo').addEventListener('playing',()=>{if(playerId&&playerData?.playable){playerPlayed=true;$('resumePlayback').hidden=true}});

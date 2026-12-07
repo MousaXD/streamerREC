@@ -6447,6 +6447,7 @@ async def recording_viewers(rec_id: str):
             "raw_flv": raw_flv, "capture_interruption": "storage" if rec.get("storage_stop") else rec.get("capture_interruption"),
             "backup": rec.get("backup"), "local_available": bool(available_path),
             "playback_position": rec.get("playback_position", 0), "last_played_at": rec.get("last_played_at"),
+            "playback_revision": rec.get("playback_revision", 0),
             "tags": rec.get("tags", []), "collections": rec.get("collections", []),
             "highlights": suggest_highlights(rec) if not finalizing and rec.get("status") in FINISHED else [],
             "can_clip": playable and duration is not None and rec_id not in _backup_busy,
@@ -6629,6 +6630,7 @@ class RecordingLabelsRequest(BaseModel):
 
 class PlaybackPositionRequest(BaseModel):
     seconds: float
+    expected_revision: int | None = Field(default=None, strict=True, ge=0, le=2**53-1)
 
 
 @app.put("/api/recordings/{rec_id}/labels")
@@ -6661,11 +6663,24 @@ async def recording_playback(rec_id: str, req: PlaybackPositionRequest):
     duration=media_duration(rec.get("duration_seconds"))
     if not math.isfinite(seconds) or not 0<=seconds<=100*365*86400 or (duration is not None and seconds>duration+1):
         raise HTTPException(400, "Invalid playback position")
-    # Playback history is local application metadata, not a cloud-sidecar field.
-    rec["playback_position"]=round(min(seconds,duration) if duration is not None else seconds,2)
-    rec["last_played_at"]=time.time()
-    _save_state()
-    return {"seconds":rec["playback_position"],"last_played_at":rec["last_played_at"]}
+    # The async handler has no suspension point between the comparison and
+    # durable commit. Legacy callers may omit the revision, but their writes
+    # also invalidate outstanding conditional writes.
+    revision=rec.get("playback_revision",0)
+    if type(revision) is not int or not 0<=revision<2**53-1:
+        raise HTTPException(507, "Invalid or exhausted playback revision")
+    if req.expected_revision is not None and req.expected_revision!=revision:
+        raise HTTPException(409, "Playback position changed; reopen the player before saving again")
+    keys=("playback_position","last_played_at","playback_revision")
+    old={k:rec[k] for k in keys if k in rec}
+    rec.update(playback_position=round(min(seconds,duration) if duration is not None else seconds,2),
+               last_played_at=time.time(),playback_revision=revision+1)
+    if not _save_state_sync(durable=True):
+        for k in keys:
+            if k in old: rec[k]=old[k]
+            else: rec.pop(k,None)
+        raise HTTPException(507, "Could not save playback position")
+    return {"seconds":rec["playback_position"],"last_played_at":rec["last_played_at"],"playback_revision":rec["playback_revision"]}
 
 
 _thumbnail_slots = asyncio.Semaphore(1)
