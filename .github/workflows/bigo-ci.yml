@@ -24,6 +24,7 @@ jobs:
         run: |
           python3 scripts/check_signer_release_tree.py HEAD
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_signer_release_tree.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_docker_context.py -v
 
   test:
     needs: source-review

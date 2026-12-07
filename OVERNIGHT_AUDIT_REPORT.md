@@ -154,6 +154,12 @@ The dashboard polled each eligible recording's local path up to eight times and 
 
 Validation: all 36 backup API tests passed, including new call-count, working-row, changed-metadata and concurrent-policy regressions. In the same CPU-limited isolated runtime, a synthetic 251-row library (250 rows with 400 viewer samples each), no worker/network, five measured calls per version: median status computation 484.67 ms before versus 131.42 ms after (72.9% lower in this fixture); local path evaluations 2,008 to 251 and metadata evaluations 753 to 251. This is not a production latency or bandwidth measurement. Full payload serialization and full library traversal remain; no receipt/schema change.
 
+## Second pass — enforce the restricted build context before hosted builds
+
+Commit identifier: `Gate hosted builds on the Docker context regression`.
+
+The context regression added in the earlier phase must run before the Docker build, rather than only inside an image after successful compilation. The existing GitHub-hosted, read-only `source-review` job now runs it before the dependent build jobs. No new trigger, privilege, runner, publication, deployment or production connection was added. The release workflow remains manual with reviewed-SHA and successful-CI gates. The static test passed, and a network-disabled scratch Docker context export using only an archived source tree matched all 24 explicit recorder/ingress/egress COPY inputs byte-for-byte. This validates actual build-context handling, not a canonical runtime build.
+
 ## First-pass integration review (historical)
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.
