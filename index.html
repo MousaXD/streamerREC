@@ -1326,15 +1326,16 @@ async function delRec(id){
 }
 
 /* Player and audience timeline */
-let highlightRequest=0,clipRequest=null,playerOpener=null,playerInert=[];
+let highlightRequest=0,highlightController=null,clipRequest=null,playerOpener=null,playerInert=[];
 function lockPlayerFocus(){for(const el of document.body.children){if(el===$('playerOv')||el===$('toast')||el.tagName==='SCRIPT'||el.inert)continue;el.inert=true;playerInert.push(el)}$('playerClose').focus({preventScroll:true})}
 function unlockPlayerFocus(restore){for(const el of playerInert)el.inert=false;playerInert=[];const opener=playerOpener;playerOpener=null;if(restore&&opener){if(opener.isConnected&&opener.getClientRects().length&&!opener.disabled)opener.focus({preventScroll:true});else document.querySelector('.nav-btn.active')?.focus({preventScroll:true})}}
-function closePlayer(restoreFocus=true){resetChatReplay();resetPlayerTranscript();highlightRequest++;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest?.controller.abort();playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open');unlockPlayerFocus(restoreFocus)}
+function closePlayer(restoreFocus=true){resetChatReplay();resetPlayerTranscript();highlightRequest++;highlightController?.abort();highlightController=null;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest?.controller.abort();playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;const v=$('playerVideo');v.pause();v.removeAttribute('src');v.load();$('playerOv').classList.remove('open');unlockPlayerFocus(restoreFocus)}
 async function openPlayer(id){
   const opener=playerOpener||document.activeElement;closePlayer(false);playerOpener=opener;playerId=id;const generation=playerGeneration;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('engagementPanel').hidden=true;$('engagementMetric').value='likes';$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';renderMediaDetails(null,'Loading media details…');$('playerOv').classList.add('open');lockPlayerFocus();await refreshPlayer();return playerGeneration===generation&&playerId===id;
 }
-async function refreshPlayer(){
-  const id=playerId,generation=playerGeneration;if(!id||playerRequest)return;
+async function refreshPlayer(force=false){
+  const id=playerId,generation=playerGeneration;if(!id||playerRequest&&!force)return;
+  playerRequest?.controller.abort();
   const controller=new AbortController(),token={id,generation,controller};playerRequest=token;
   const current=()=>playerId===id&&playerGeneration===generation&&playerRequest===token;
   try{const data=await api(`/api/recordings/${id}/viewers`,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(!current())return;playerData=data;playerFetchFailed=false;$('viewerFetchError').hidden=true;
@@ -1353,7 +1354,7 @@ async function refreshPlayer(){
 }
 let chatRows=[],chatRevision=null,chatLoaded=false,chatLoadToken=null,chatMutation=null,chatOffset=0,chatFollow=true,chatRenderKey='';
 function resetChatReplay(){
-  chatRows=[];chatRevision=null;chatLoaded=false;chatLoadToken=null;chatMutation=null;chatOffset=0;chatFollow=true;chatRenderKey='';
+  chatLoadToken?.controller.abort();chatRows=[];chatRevision=null;chatLoaded=false;chatLoadToken=null;chatMutation=null;chatOffset=0;chatFollow=true;chatRenderKey='';
   $('chatReplayPanel').hidden=true;$('chatReplayRows').replaceChildren();$('chatReplayNotice').textContent='';$('chatReplayFile').value='';$('chatReplayCount').textContent='—';updateChatReplayControls();
 }
 function updateChatReplayControls(){
@@ -1369,11 +1370,11 @@ function updateChatReplayPanel(d){
 }
 async function loadChatReplay(){
   if(!playerId||chatLoadToken||chatMutation||$('chatReplayPanel').hidden)return;
-  const id=playerId,generation=playerGeneration,token={};chatLoadToken=token;chatLoaded=false;updateChatReplayControls();
+  const id=playerId,generation=playerGeneration,controller=new AbortController(),token={controller};chatLoadToken=token;chatLoaded=false;updateChatReplayControls();
   const current=()=>playerId===id&&playerGeneration===generation&&chatLoadToken===token;
   $('chatReplayNotice').textContent='Loading local chat replay…';
   try{
-    const d=await api('/api/recordings/'+encodeURIComponent(id)+'/chat-replay',{signal:AbortSignal.timeout(10000)});if(!current())return;
+    const d=await api('/api/recordings/'+encodeURIComponent(id)+'/chat-replay',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(!current())return;
     if(!Array.isArray(d.comments)||d.comments.length>10000||d.comments.some((r,i)=>!r||typeof r.text!=='string'||!Number.isFinite(r.seconds)||r.seconds<0||(i&&r.seconds<d.comments[i-1].seconds))||(d.revision!==null&&!/^[0-9a-f]{32}$/.test(d.revision)))throw Error('Invalid chat replay');
     chatRows=d.comments;chatRevision=d.revision;chatLoaded=true;chatOffset=0;chatFollow=true;chatRenderKey='';
     if(playerData){playerData.chat_replay_count=chatRows.length;playerData.chat_replay_revision=chatRevision}
@@ -1422,15 +1423,15 @@ async function removeChatReplay(){
   catch(e){if(current())toast('Removal failed. Reload and try again.',true)}
   finally{if(current()){chatMutation=null;await loadChatReplay()}}
 }
-let transcriptRequest=0,transcriptGlobalRequest=0,transcriptNextOffset=null,transcriptOffset=0,transcriptEngine=null,transcriptRendered=null,transcriptEngineRequest=null,transcriptMutation=null;
+let transcriptRequest=0,transcriptController=null,transcriptGlobalRequest=0,transcriptNextOffset=null,transcriptOffset=0,transcriptEngine=null,transcriptRendered=null,transcriptEngineRequest=null,transcriptMutation=null;
 function resetPlayerTranscript(){
-  transcriptRequest++;transcriptNextOffset=null;transcriptOffset=0;transcriptEngine=null;transcriptRendered=null;transcriptEngineRequest=null;transcriptMutation=null;
+  transcriptRequest++;transcriptController?.abort();transcriptController=null;transcriptEngineRequest?.controller.abort();transcriptNextOffset=null;transcriptOffset=0;transcriptEngine=null;transcriptRendered=null;transcriptEngineRequest=null;transcriptMutation=null;
   $('transcriptPanel').hidden=true;$('transcriptRows').replaceChildren();$('transcriptNotice').textContent='';$('transcriptEligibility').textContent='';$('transcriptPageNotice').textContent='';$('transcriptQuery').value='';$('transcriptFile').value='';$('transcriptLanguage').value='auto';$('transcriptExport').hidden=true;$('transcribeButton').disabled=true;$('transcriptImport').disabled=true;$('transcriptNext').disabled=true;$('transcriptPrev').disabled=true;
 }
 async function refreshTranscriptEngine(){
   if(!playerId||transcriptEngineRequest)return;
-  const id=playerId,generation=playerGeneration,token={};transcriptEngineRequest=token;updateTranscriptControls();
-  try{const status=await api('/api/transcription/status',{signal:AbortSignal.timeout(6000)});if(playerId===id&&playerGeneration===generation&&transcriptEngineRequest===token)transcriptEngine=status}
+  const id=playerId,generation=playerGeneration,controller=new AbortController(),token={controller};transcriptEngineRequest=token;updateTranscriptControls();
+  try{const status=await api('/api/transcription/status',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(6000)])});if(playerId===id&&playerGeneration===generation&&transcriptEngineRequest===token)transcriptEngine=status}
   catch{if(playerId===id&&playerGeneration===generation&&transcriptEngineRequest===token)transcriptEngine=null}
   finally{if(transcriptEngineRequest===token){transcriptEngineRequest=null;updateTranscriptControls()}}
 }
@@ -1467,30 +1468,32 @@ function updateTranscriptControls(){
   const importBlocked=!d||playerFetchFailed||!!transcriptMutation||d.transcript_status==='running'||!['completed','archived','error'].includes(d.status);
   $('transcriptImport').disabled=importBlocked;$('transcriptFile').disabled=importBlocked;$('transcriptLanguage').disabled=!!transcriptMutation||d?.transcript_status==='running';$('transcriptRefresh').disabled=!!transcriptEngineRequest;
 }
-function transcriptQueryChanged(){transcriptRequest++;transcriptNextOffset=null;$('transcriptPrev').disabled=true;$('transcriptNext').disabled=true;$('transcriptRows').replaceChildren();$('transcriptPageNotice').textContent='Search changed. Select Find to load matching cues.'}
+function transcriptQueryChanged(){transcriptRequest++;transcriptController?.abort();transcriptController=null;transcriptNextOffset=null;$('transcriptPrev').disabled=true;$('transcriptNext').disabled=true;$('transcriptRows').replaceChildren();$('transcriptPageNotice').textContent='Search changed. Select Find to load matching cues.'}
 async function loadPlayerTranscript(offset=0){
   if(offset==null||!playerId)return;
+  transcriptController?.abort();const controller=new AbortController();transcriptController=controller;
   const id=playerId,generation=playerGeneration,request=++transcriptRequest,query=$('transcriptQuery').value;
   $('transcriptNext').disabled=true;$('transcriptPrev').disabled=true;$('transcriptRows').replaceChildren();$('transcriptPageNotice').textContent='Loading transcript cues…';
-  try{const d=await api('/api/recordings/'+encodeURIComponent(id)+'/transcript?offset='+offset+'&q='+encodeURIComponent(query),{signal:AbortSignal.timeout(10000)});if(request!==transcriptRequest||generation!==playerGeneration||id!==playerId||query!==$('transcriptQuery').value)return;
+  try{const d=await api('/api/recordings/'+encodeURIComponent(id)+'/transcript?offset='+offset+'&q='+encodeURIComponent(query),{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(request!==transcriptRequest||generation!==playerGeneration||id!==playerId||query!==$('transcriptQuery').value)return;
     if(!Array.isArray(d.cues)||!Number.isSafeInteger(d.total)||d.total<0)throw Error('Invalid transcript response');
     transcriptOffset=offset;transcriptNextOffset=Number.isSafeInteger(d.next_offset)&&d.next_offset>offset?d.next_offset:null;$('transcriptNext').disabled=transcriptNextOffset==null;$('transcriptPrev').disabled=offset===0;
     const box=$('transcriptRows');box.replaceChildren();$('transcriptPageNotice').textContent=d.cues.length?(offset+1)+'–'+(offset+d.cues.length)+' of '+d.total+' matching cues':query?'No cues match this search.':'No saved cues.';
     for(const cue of d.cues){if(!cue||typeof cue.text!=='string'||!Number.isFinite(cue.start)||cue.start<0)continue;const playable=playerData?.playable&&!playerMediaError;const row=document.createElement(playable?'button':'div');row.className=playable?'peak-row':'backup-row';const text=document.createElement('span');text.textContent=cue.text;const time=document.createElement('b');time.textContent=fmtClock(cue.start);row.append(text,time);if(playable)row.onclick=()=>seekObservation(cue.start,'transcriptPageNotice');box.append(row)}
   }catch{if(request===transcriptRequest&&generation===playerGeneration){transcriptNextOffset=null;$('transcriptPageNotice').textContent='Transcript unavailable. Select Find to retry.'}}
+  finally{if(transcriptController===controller)transcriptController=null}
 }
 async function importPlayerTranscript(){
   const file=$('transcriptFile').files[0],id=playerId,generation=playerGeneration;$('transcriptFile').value='';if(!file||!id||$('transcriptImport').disabled)return;
   if(file.size>1024*1024)return toast('Subtitle file exceeds 1 MiB',true);
   if(!confirm('Import or replace subtitles for this recording? Transcript text will be included in the next metadata backup.'))return;
   const token={};transcriptMutation=token;updateTranscriptControls();
-  try{const text=await file.text();if(id!==playerId||generation!==playerGeneration)return;await api('/api/recordings/'+encodeURIComponent(id)+'/transcript',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});if(id===playerId&&generation===playerGeneration){transcriptRendered=null;await refreshPlayer();toast('Subtitles imported');fetchRecordings()}}catch(e){if(id===playerId&&generation===playerGeneration)toast(e.message,true)}finally{if(transcriptMutation===token){transcriptMutation=null;updateTranscriptControls()}}
+  try{const text=await file.text();if(id!==playerId||generation!==playerGeneration)return;await api('/api/recordings/'+encodeURIComponent(id)+'/transcript',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});if(id===playerId&&generation===playerGeneration){transcriptRendered=null;await refreshPlayer(true);if(id===playerId&&generation===playerGeneration){toast('Subtitles imported');fetchRecordings()}}}catch(e){if(id===playerId&&generation===playerGeneration)toast(e.message,true)}finally{if(transcriptMutation===token){transcriptMutation=null;updateTranscriptControls()}}
 }
 async function startPlayerTranscription(){
   const id=playerId,generation=playerGeneration;if(!id||$('transcribeButton').disabled)return;
   if(!confirm('Transcribe this recording locally? This uses host CPU and a locally installed model. Transcript text will be included in the next metadata backup.'))return;
   const token={};transcriptMutation=token;updateTranscriptControls();
-  try{await api('/api/recordings/'+encodeURIComponent(id)+'/transcribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({language:$('transcriptLanguage').value})});if(id===playerId&&generation===playerGeneration){playerData.transcript_status='running';updateTranscriptPanel(playerData,id);await refreshPlayer()}}catch(e){if(id===playerId&&generation===playerGeneration){toast(e.message,true);refreshTranscriptEngine()}}finally{if(transcriptMutation===token){transcriptMutation=null;updateTranscriptControls()}}
+  try{await api('/api/recordings/'+encodeURIComponent(id)+'/transcribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({language:$('transcriptLanguage').value})});if(id===playerId&&generation===playerGeneration){playerData.transcript_status='running';updateTranscriptPanel(playerData,id);await refreshPlayer(true)}}catch(e){if(id===playerId&&generation===playerGeneration){toast(e.message,true);refreshTranscriptEngine()}}finally{if(transcriptMutation===token){transcriptMutation=null;updateTranscriptControls()}}
 }
 function closeTranscriptSearch(){transcriptGlobalRequest++;$('transcriptGlobalQuery').value='';$('transcriptGlobalRows').replaceChildren();$('transcriptSearchOv').classList.remove('open')}
 function openTranscriptSearch(){closeTranscriptSearch();$('transcriptSearchOv').classList.add('open');$('transcriptGlobalQuery').focus()}
@@ -1516,7 +1519,9 @@ function renderHighlights(rows){
 }
 async function loadHighlights(){
   const id=playerId,request=++highlightRequest,generation=playerGeneration;if(!id)return;
-  try{const d=await api('/api/recordings/'+encodeURIComponent(id)+'/highlights?length='+encodeURIComponent($('highlightLength').value));if(request===highlightRequest&&generation===playerGeneration&&id===playerId)renderHighlights(d.highlights||[])}catch(e){if(request===highlightRequest&&generation===playerGeneration)toast(e.message,true)}
+  highlightController?.abort();const controller=new AbortController();highlightController=controller;
+  try{const d=await api('/api/recordings/'+encodeURIComponent(id)+'/highlights?length='+encodeURIComponent($('highlightLength').value),{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(request===highlightRequest&&generation===playerGeneration&&id===playerId)renderHighlights(d.highlights||[])}catch(e){if(request===highlightRequest&&generation===playerGeneration)toast(e.message,true)}
+  finally{if(highlightController===controller)highlightController=null}
 }
 function setClipBoundary(field){const v=$('playerVideo');if(playerData?.playable&&v.readyState>=1&&Number.isFinite(v.currentTime))$(field).value=v.currentTime.toFixed(1)}
 async function createSelectedClip(){
@@ -1655,8 +1660,8 @@ function savePlaybackPosition(force=false){
   const now=Date.now();if(!force&&now-playerLastSave<15000)return;
   if(playerLastSeconds!==null&&Math.abs(playerLastSeconds-seconds)<1)return;
   playerLastSave=now;playerLastSeconds=seconds;
-  const generation=authGeneration;
-  api('/api/recordings/'+encodeURIComponent(id)+'/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds}),keepalive:true}).catch(()=>{if(playerId===id&&generation===authGeneration)playerLastSeconds=null});
+  const generation=authGeneration,session=playerGeneration;
+  api('/api/recordings/'+encodeURIComponent(id)+'/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds}),keepalive:true}).catch(()=>{if(playerId===id&&generation===authGeneration&&session===playerGeneration&&playerLastSeconds===seconds)playerLastSeconds=null});
 }
 $('playerVideo').addEventListener('playing',()=>{if(playerId&&playerData?.playable){playerPlayed=true;$('resumePlayback').hidden=true}});
 $('playerVideo').addEventListener('pause',()=>savePlaybackPosition(true));

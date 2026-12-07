@@ -8,9 +8,10 @@ const dir = mkdtempSync(join(tmpdir(), 'streamrec-viewer-browser-'));
 try {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const mock = `<script>
-    const heldViewerRequests=[];
+    const heldViewerRequests=[],heldSecondary=[];let holdSecondary=false;
     window.fetch=(path,opt)=>{
       if(path.endsWith('/viewers'))return new Promise(resolve=>heldViewerRequests.push({signal:opt.signal,resolve:filename=>resolve(new Response(JSON.stringify({filename,status:'recording',playable:false,samples:[],summary:{}}),{status:200}))}));
+      if(holdSecondary&&(['/chat-replay','/transcript?','/highlights?','/transcription/status','/playback'].some(part=>path.includes(part))))return new Promise(resolve=>heldSecondary.push({path,signal:opt?.signal,release:(data,status=200)=>resolve(new Response(JSON.stringify(data),{status}))}));
       const data=path==='/api/channels'?[]:path==='/api/account'?{exists:false}:{};
       return Promise.resolve(new Response(JSON.stringify(data),{status:200}));
     };
@@ -116,6 +117,30 @@ try {
       checks.closeAbort=last.signal.aborted&&!playerId&&!$('playerOv').classList.contains('open');
       checks.focusRestored=document.activeElement===opener&&!document.querySelector('.shell').inert;
       last.resolve('Closed player');await closing;checks.closedResponse=!playerData&&!playerId&&!$('playerOv').classList.contains('open');
+      holdSecondary=true;const secondaryOpen=openPlayer('secondary-fixture');heldViewerRequests.at(-1).resolve('Secondary player');await secondaryOpen;
+      playerData.status='completed';$('chatReplayPanel').hidden=false;$('transcriptPanel').hidden=false;$('highlightPanel').hidden=false;
+      const chat=loadChatReplay(),chatReq=heldSecondary.at(-1);const engine=refreshTranscriptEngine(),engineReq=heldSecondary.at(-1);
+      const firstTranscript=loadPlayerTranscript(0),firstTranscriptReq=heldSecondary.at(-1);
+      $('transcriptQuery').value='next';transcriptQueryChanged();checks.queryAbort=firstTranscriptReq.signal.aborted;
+      const nextTranscript=loadPlayerTranscript(0),nextTranscriptReq=heldSecondary.at(-1);
+      const firstHighlight=loadHighlights(),firstHighlightReq=heldSecondary.at(-1);$('highlightLength').value='120';const nextHighlight=loadHighlights(),nextHighlightReq=heldSecondary.at(-1);
+      checks.highlightAbort=firstHighlightReq.signal.aborted&&!nextHighlightReq.signal.aborted;
+      nextTranscriptReq.release({cues:[{start:1,text:'new cue'}],total:1});await nextTranscript;
+      firstTranscriptReq.release({cues:[{start:1,text:'old cue'}],total:1});await firstTranscript;
+      checks.latestTranscript=$('transcriptRows').textContent.includes('new cue')&&!$('transcriptRows').textContent.includes('old cue');
+      const staleViewer=refreshPlayer(),staleViewerReq=heldViewerRequests.at(-1),freshViewer=refreshPlayer(true),freshViewerReq=heldViewerRequests.at(-1);
+      checks.forcedRefreshAbort=staleViewerReq.signal.aborted&&!freshViewerReq.signal.aborted;
+      freshViewerReq.resolve('Fresh viewer');await freshViewer;staleViewerReq.resolve('Old viewer');await staleViewer;checks.forcedRefreshCurrent=playerData.filename==='Fresh viewer';
+      closePlayer();checks.secondaryCloseAbort=chatReq.signal.aborted&&engineReq.signal.aborted&&nextHighlightReq.signal.aborted;
+      chatReq.release({comments:[{seconds:1,text:'old chat'}],revision:null});engineReq.release({configured:true,busy:false});firstHighlightReq.release({highlights:[]});nextHighlightReq.release({highlights:[]});await Promise.all([chat,engine,firstHighlight,nextHighlight]);
+      checks.closedSecondary=!chatLoaded&&!chatRows.length&&!transcriptEngine&&$('highlightPanel').hidden;
+      const playbackOpen=openPlayer('playback-fixture');heldViewerRequests.at(-1).resolve('Playback fixture');await playbackOpen;
+      playerData.playable=true;playerPlayed=true;Object.defineProperty($('playerVideo'),'currentTime',{configurable:true,value:12});savePlaybackPosition(true);const oldPlayback=heldSecondary.at(-1);
+      const reopen=openPlayer('playback-fixture');heldViewerRequests.at(-1).resolve('Reopened playback');await reopen;
+      playerData.playable=true;playerPlayed=true;Object.defineProperty($('playerVideo'),'currentTime',{configurable:true,value:35});savePlaybackPosition(true);const newPlayback=heldSecondary.at(-1);
+      newPlayback.release({});oldPlayback.release({detail:'Old request failed'},503);await new Promise(r=>setTimeout(r,0));
+      checks.stalePlaybackFailure=playerLastSeconds===35&&playerPlayed;
+      delete $('playerVideo').currentTime;playerPlayed=false;closePlayer();
       document.body.setAttribute('data-viewer-smoke',Object.values(checks).every(Boolean)?'PASS':'FAIL');
       document.body.setAttribute('data-viewer-checks',JSON.stringify(checks));
     }catch(e){document.body.setAttribute('data-viewer-smoke','FAIL');document.body.setAttribute('data-viewer-checks',String(e));}})();
