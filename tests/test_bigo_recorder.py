@@ -143,6 +143,26 @@ class BigoRecorderTests(unittest.TestCase):
             self.assertEqual(main(),0)
         self.assertEqual(err.getvalue().splitlines(),['[BIGO] HTTP Error 403','[BIGO] HLS request or stream warning (details omitted)'])
 
+    def test_streamlink_warning_flood_is_bounded_and_distinct_refusals_survive(self):
+        import logging
+        from bigo_recorder import _SafeStreamlinkDiagnostics
+        handler=_SafeStreamlinkDiagnostics(logging.WARNING)
+        def emit(message):
+            handler.handle(logging.LogRecord('streamlink.stream.hls',logging.WARNING,'fixture',1,message,(),None))
+        with redirect_stderr(io.StringIO()) as err,patch('bigo_recorder.time.monotonic',return_value=100) as clock:
+            for _ in range(2000):
+                emit('signed URL fixture-secret')
+                emit('HTTP Error 403 fixture-secret')
+            for status in (401,407,429,451):emit(f'HTTP Error {status} fixture-secret')
+            clock.return_value=104.99;emit('HTTP Error 429 fixture-secret');emit('other warning fixture-secret')
+            clock.return_value=105;emit('HTTP Error 429 fixture-secret');emit('other warning fixture-secret')
+        lines=err.getvalue().splitlines()
+        self.assertEqual(len(lines),8)
+        self.assertEqual(lines.count('[BIGO] HTTP Error 429'),2)
+        self.assertEqual(lines.count('[BIGO] HLS request or stream warning (details omitted)'),2)
+        for status in (401,403,407,451):self.assertIn(f'[BIGO] HTTP Error {status}',lines)
+        self.assertNotIn('fixture-secret',err.getvalue())
+
     def test_refusal_cli_diagnostic_contains_status_not_url(self):
         with patch('sys.argv',['bigo_recorder','--url','https://example.invalid/live','--output','fixture.ts']),patch('bigo_recorder.record',side_effect=OSError('HTTP Error 429 https://example.invalid/?token=fixture')),redirect_stderr(io.StringIO()) as err:
             self.assertEqual(main(),1)

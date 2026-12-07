@@ -1854,7 +1854,8 @@ async def _capture_output_lines(stdout):
         else:
             # Synthetic capture-process adapters may expose an async iterable.
             async for data in stdout:
-                yield data
+                for offset in range(0, len(data), 8192):
+                    yield data[offset:offset + 8192]
 
     pending = bytearray()
     dropping = False
@@ -1879,6 +1880,10 @@ async def _capture_output_lines(stdout):
                 yield "[StreamRec] Oversized recorder diagnostic omitted"
             else:
                 pending.extend(data[start:])
+        # A buffered read (and an async-generator yield) need not suspend.
+        # Give the storage, startup and stop watchdogs a turn even if the
+        # child continuously supplies diagnostics faster than we drain them.
+        await asyncio.sleep(0)
     if pending and not dropping:
         yield pending.decode("utf-8", errors="replace")
 

@@ -411,9 +411,23 @@ def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", qual
 
 class _SafeStreamlinkDiagnostics(logging.Handler):
     """Never forward raw HLS errors, which can contain signed media URLs."""
+    def __init__(self, level=logging.NOTSET):
+        super().__init__(level)
+        self._last_report = {}
+
     def emit(self, record):
         try:
             refusal = extractor_viewer_refusal(record.getMessage()[:8192])
+            # There are only five recognized refusal codes and one generic
+            # category. Report the first of each immediately, then limit
+            # repeat messages so a noisy HLS reader cannot flood the parent
+            # pipe or displace useful diagnostics from its bounded log.
+            key = refusal['status'] if refusal else None
+            now = time.monotonic()
+            previous = self._last_report.get(key)
+            if previous is not None and now - previous < 5:
+                return
+            self._last_report[key] = now
             message = f"HTTP Error {refusal['status']}" if refusal else "HLS request or stream warning (details omitted)"
             print(f"[BIGO] {message}", file=sys.stderr, flush=True)
         except Exception:

@@ -133,6 +133,38 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.channels['before-spawn']['recording_id'])
         self.assertFalse(list(self.media_root.rglob('.capture-*')))
 
+    async def test_diagnostic_flood_does_not_starve_storage_watchdog(self):
+        rec=self.record('flood-lowdisk');available=True;chunks=0
+        proc=FixtureProcess();proc.returncode=None
+        # A finite, continuously ready adapter models a backed-up diagnostic
+        # pipe without depending on wall-clock timing or a real child.
+        async def stdout():
+            nonlocal chunks
+            for _ in range(256):
+                if proc.returncode is not None:break
+                chunks+=1
+                yield b'frame=123 bitrate=1000kbits/s size=1KiB\r'*256
+            if proc.returncode is None:proc.returncode=0
+        proc.stdout=stdout()
+        async def spawn(*cmd,**kwargs):
+            nonlocal available
+            self.output(cmd).write_bytes(b'owned partial media')
+            available=False
+            return proc
+        def kill(pid,force=False):
+            self.assertEqual(pid,proc.pid);proc.returncode=-15
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn), \
+             patch.object(main,'_kill_proc',side_effect=kill) as signal, \
+             patch.object(main,'_space_available',side_effect=lambda extra=0:available), \
+             patch.object(main,'get_size_poll_interval',return_value=0),patch.object(main,'_monitor_runtime',{}):
+            await asyncio.wait_for(main._run_recording(rec['id']),2)
+            self.assertTrue(main._monitor_state(rec['id'],self.channels[rec['id']])['storage_blocked'])
+        signal.assert_called_once_with(proc.pid,force=False)
+        self.assertLess(chunks,256)
+        self.assertTrue(rec['storage_stop'])
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned partial media')
+        self.assertIsNone(self.channels[rec['id']]['recording_id'])
+
     async def test_yt_dlp_same_second_stems_are_distinct_and_public(self):
         paths=[]
         async def spawn(*cmd, **kwargs):
@@ -247,6 +279,21 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
             lines=[x async for x in main._capture_output_lines(reader)]
         await task
         self.assertEqual(lines,[expected,'[StreamRec] Oversized recorder diagnostic omitted','OK'])
+
+    async def test_buffered_diagnostics_yield_to_other_tasks_without_dropping_lines(self):
+        reader=asyncio.StreamReader(limit=65536)
+        reader.feed_data(b'fixture diagnostic\r'*20000+b'HTTP Error 429\n')
+        reader.feed_eof()
+        seen=0;at_heartbeat=[];last=None
+        async def heartbeat():at_heartbeat.append(seen)
+        task=asyncio.create_task(heartbeat())
+        async for line in main._capture_output_lines(reader):
+            seen+=1;last=line
+        await task
+        self.assertGreater(at_heartbeat[0],0)
+        self.assertLess(at_heartbeat[0],seen)
+        self.assertEqual(seen,20001)
+        self.assertEqual(last,'HTTP Error 429')
 
     async def test_bigo_partial_capture_refusal_survives_log_ring_and_blocks_retry(self):
         rec=self.record('refusal-partial','Bigo')
