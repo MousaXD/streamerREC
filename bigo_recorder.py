@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from http.cookiejar import MozillaCookieJar
 import json
+import logging
 import re
 import ssl
 import subprocess
@@ -408,6 +409,19 @@ def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", qual
     return 0 if total > 0 else 1
 
 
+class _SafeStreamlinkDiagnostics(logging.Handler):
+    """Never forward raw HLS errors, which can contain signed media URLs."""
+    def emit(self, record):
+        try:
+            refusal = extractor_viewer_refusal(record.getMessage()[:8192])
+            message = f"HTTP Error {refusal['status']}" if refusal else "HLS request or stream warning (details omitted)"
+            print(f"[BIGO] {message}", file=sys.stderr, flush=True)
+        except Exception:
+            # Logging must not interrupt the recorder or print an unredacted
+            # logging traceback containing the original message.
+            pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
@@ -419,6 +433,14 @@ def main() -> int:
     parser.add_argument("--ownership-nonce", default="")
     args = parser.parse_args()
 
+    # The child owns Streamlink's log configuration. Its HLS reader may
+    # swallow a request failure and log it instead of raising to record().
+    # Preserve only sanitized diagnostics, including refusal evidence.
+    log = logging.getLogger("streamlink")
+    previous = (log.level, log.propagate, list(log.handlers))
+    log.handlers[:] = [_SafeStreamlinkDiagnostics(logging.WARNING)]
+    log.setLevel(logging.WARNING)
+    log.propagate = False
     try:
         return record(args.url, Path(args.output), args.proxy, args.cookies_file, args.quality, tuple(args.alternate_url), args.ownership_nonce)
     except Exception as exc:
@@ -437,6 +459,10 @@ def main() -> int:
             reason = type(exc).__name__
         print(f"[BIGO] recorder error: {reason}", file=sys.stderr, flush=True)
         return 1
+    finally:
+        log.handlers[:] = previous[2]
+        log.setLevel(previous[0])
+        log.propagate = previous[1]
 
 
 if __name__ == "__main__":

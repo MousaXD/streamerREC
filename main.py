@@ -1834,6 +1834,50 @@ async def _wait_media_process(proc, timeout):
 _CAPTURE_STOP_GRACE = 10.0
 _CAPTURE_START_TIMEOUT = 300
 _CAPTURE_STORAGE_RECHECK = 30
+_CAPTURE_DIAGNOSTIC_LIMIT = 8192
+
+
+async def _capture_output_lines(stdout):
+    """Consume CR and LF diagnostics without StreamReader.readline limits.
+
+    FFmpeg emits CR-only progress for long periods. A single malformed or
+    oversized diagnostic must not terminate a healthy capture or retain
+    unbounded log memory. Discard it until the next delimiter.
+    """
+    async def chunks():
+        if isinstance(stdout, asyncio.StreamReader):
+            while data := await stdout.read(8192):
+                yield data
+        else:
+            # Synthetic capture-process adapters may expose an async iterable.
+            async for data in stdout:
+                yield data
+
+    pending = bytearray()
+    dropping = False
+    async for data in chunks():
+        start = 0
+        for marker in re.finditer(rb"[\r\n]", data):
+            end = marker.start()
+            if not dropping:
+                if len(pending) + end - start > _CAPTURE_DIAGNOSTIC_LIMIT:
+                    yield "[StreamRec] Oversized recorder diagnostic omitted"
+                else:
+                    pending.extend(data[start:end])
+                    if pending:
+                        yield pending.decode("utf-8", errors="replace")
+            pending.clear()
+            dropping = False
+            start = marker.end()
+        if not dropping:
+            if len(pending) + len(data) - start > _CAPTURE_DIAGNOSTIC_LIMIT:
+                pending.clear()
+                dropping = True
+                yield "[StreamRec] Oversized recorder diagnostic omitted"
+            else:
+                pending.extend(data[start:])
+    if pending and not dropping:
+        yield pending.decode("utf-8", errors="replace")
 
 
 def _capture_watchdog_action(idle, seen_media, auto_stop, pi_mode):
@@ -2829,53 +2873,51 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     _stop_rec(rec, force=False)
             duration_task = asyncio.create_task(_enforce_duration())
 
-        async for raw_line in proc.stdout:
-            # ffmpeg uses \r to overwrite progress; split on both \r and \n
-            for line in raw_line.decode("utf-8", errors="replace").replace("\r", "\n").split("\n"):
-                line = line.strip()
-                if not line:
-                    continue
-                if platform == "bigo" and line == "[BIGO] capture-opened":
-                    # The marker is a notification, not ownership proof.
-                    # Durable child evidence also works before stdout arrives.
-                    if journal["opened_identity"] is None and _capture_workspace(journal, rec_id) == workspace:
-                        from capture_evidence import read_open_evidence
-                        opened = read_open_evidence(bigo_output, journal["evidence_nonce"], journal["workspace_identity"])
-                        if opened is not None:
-                            journal["opened_identity"] = opened
-                            _save_state_sync(durable=True)
-                    continue
-                # Keep fixed-status evidence separately from the bounded
-                # log ring, including after partial media has been written.
-                if platform == "bigo" or platform_key(url) == "tiktok":
-                    refusal = extractor_viewer_refusal(line)
-                    if refusal:
-                        capture_refusal = refusal
-                rec["log"].append(line)
-                log_max, log_trim = get_log_limits()
-                if len(rec["log"]) > log_max:
-                    rec["log"] = rec["log"][-log_trim:]
-                # ffmpeg progress line (HLS via ffmpeg downloader):
-                # "frame= 49 fps=0.0 size=  256KiB time=00:00:01 bitrate=1279.8kbits/s speed= 3.2x"
-                if "frame=" in line and "bitrate=" in line:
-                    m_size = re.search(r"size=\s*(\d+\.?\d*)\s*(GiB|MiB|KiB|B)\b", line)
-                    if m_size:
-                        v = float(m_size.group(1))
-                        u = {"GiB": 1024**3, "MiB": 1024**2, "KiB": 1024, "B": 1}[m_size.group(2)]
-                        rec["bytes"] = int(v * u)
-                    m_br = re.search(r"bitrate=\s*(\d+\.?\d*\s*\w+bits/s)", line)
-                    if m_br:
-                        rec["speed"] = m_br.group(1)
-                # yt-dlp download progress line (HTTP downloads)
-                elif "[download]" in line or "[hlsnative]" in line:
-                    m = re.search(r"(\d+\.?\d*)\s*(GiB|MiB|KiB|B)\b", line)
-                    if m:
-                        v = float(m.group(1))
-                        u = {"GiB": 1024**3, "MiB": 1024**2, "KiB": 1024, "B": 1}[m.group(2)]
-                        rec["bytes"] = int(v * u)
-                    m2 = re.search(r"(\d+\.?\d*\s*(?:GiB|MiB|KiB|B)/s)", line)
-                    if m2:
-                        rec["speed"] = m2.group(1)
+        async for line in _capture_output_lines(proc.stdout):
+            line = line.strip()
+            if not line:
+                continue
+            if platform == "bigo" and line == "[BIGO] capture-opened":
+                # The marker is a notification, not ownership proof.
+                # Durable child evidence also works before stdout arrives.
+                if journal["opened_identity"] is None and _capture_workspace(journal, rec_id) == workspace:
+                    from capture_evidence import read_open_evidence
+                    opened = read_open_evidence(bigo_output, journal["evidence_nonce"], journal["workspace_identity"])
+                    if opened is not None:
+                        journal["opened_identity"] = opened
+                        _save_state_sync(durable=True)
+                continue
+            # Keep fixed-status evidence separately from the bounded
+            # log ring, including after partial media has been written.
+            if platform == "bigo" or platform_key(url) == "tiktok":
+                refusal = extractor_viewer_refusal(line)
+                if refusal:
+                    capture_refusal = refusal
+            rec["log"].append(line)
+            log_max, log_trim = get_log_limits()
+            if len(rec["log"]) > log_max:
+                rec["log"] = rec["log"][-log_trim:]
+            # ffmpeg progress line (HLS via ffmpeg downloader):
+            # "frame= 49 fps=0.0 size=  256KiB time=00:00:01 bitrate=1279.8kbits/s speed= 3.2x"
+            if "frame=" in line and "bitrate=" in line:
+                m_size = re.search(r"size=\s*(\d+\.?\d*)\s*(GiB|MiB|KiB|B)\b", line)
+                if m_size:
+                    v = float(m_size.group(1))
+                    u = {"GiB": 1024**3, "MiB": 1024**2, "KiB": 1024, "B": 1}[m_size.group(2)]
+                    rec["bytes"] = int(v * u)
+                m_br = re.search(r"bitrate=\s*(\d+\.?\d*\s*\w+bits/s)", line)
+                if m_br:
+                    rec["speed"] = m_br.group(1)
+            # yt-dlp download progress line (HTTP downloads)
+            elif "[download]" in line or "[hlsnative]" in line:
+                m = re.search(r"(\d+\.?\d*)\s*(GiB|MiB|KiB|B)\b", line)
+                if m:
+                    v = float(m.group(1))
+                    u = {"GiB": 1024**3, "MiB": 1024**2, "KiB": 1024, "B": 1}[m.group(2)]
+                    rec["bytes"] = int(v * u)
+                m2 = re.search(r"(\d+\.?\d*\s*(?:GiB|MiB|KiB|B)/s)", line)
+                if m2:
+                    rec["speed"] = m2.group(1)
         await proc.wait()
         rc = proc.returncode
         file_captured = owned_capture() is not None

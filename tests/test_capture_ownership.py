@@ -215,6 +215,39 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec['status'],'error');self.assertFalse(rec.get('filepath'))
         self.assertEqual(unrelated.read_bytes(),b'foreign');self.assertEqual(rec['bytes'],0)
 
+    async def test_cr_only_progress_and_oversized_diagnostics_do_not_abort_capture(self):
+        rec=self.record('long-progress')
+        payload=(b'frame=123 bitrate=1000kbits/s size=1KiB\r'*5000+
+                 b'x'*100000+b'\r\nlast diagnostic')
+        async def spawn(*cmd,**kwargs):
+            self.output(cmd).write_bytes(b'owned capture')
+            proc=FixtureProcess()
+            proc.stdout=asyncio.StreamReader(limit=65536)
+            proc.stdout.feed_data(payload)
+            proc.stdout.feed_eof()
+            return proc
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn):
+            await main._run_recording(rec['id'])
+        self.assertEqual(rec['status'],'completed')
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned capture')
+        self.assertIn('[StreamRec] Oversized recorder diagnostic omitted',rec['log'])
+        self.assertIn('last diagnostic',rec['log'])
+        self.assertLessEqual(len(rec['log']),main.get_log_limits()[0])
+
+    async def test_diagnostic_parser_handles_split_utf8_delimiters_and_bounded_lines(self):
+        reader=asyncio.StreamReader(limit=32)
+        expected='fixture \u00e9'
+        async def feed():
+            for part in (expected.encode()[:-1],expected.encode()[-1:]+b'\r',b'\n',b'z'*30,b'Z'*30,b'\rOK'):
+                reader.feed_data(part)
+                await asyncio.sleep(0)
+            reader.feed_eof()
+        task=asyncio.create_task(feed())
+        with patch.object(main,'_CAPTURE_DIAGNOSTIC_LIMIT',32):
+            lines=[x async for x in main._capture_output_lines(reader)]
+        await task
+        self.assertEqual(lines,[expected,'[StreamRec] Oversized recorder diagnostic omitted','OK'])
+
     async def test_bigo_partial_capture_refusal_survives_log_ring_and_blocks_retry(self):
         rec=self.record('refusal-partial','Bigo')
         ch=self.channels['refusal-partial'];ch['monitoring']=True

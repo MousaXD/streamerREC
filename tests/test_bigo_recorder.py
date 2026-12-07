@@ -133,6 +133,16 @@ class BigoRecorderTests(unittest.TestCase):
             with self.assertRaises(BigoAccessRefused):_open_stream(Mock(),"https://example.invalid/a","best")
             second.open.assert_not_called()
 
+    def test_streamlink_logged_failures_are_sanitized_even_when_reader_swallows_error(self):
+        import logging
+        def capture(*args):
+            logging.getLogger('streamlink.stream.hls').error('HTTP Error 403 https://example.invalid/?token=fixture')
+            logging.getLogger('streamlink.stream.hls').warning('signed URL fixture-secret')
+            return 0
+        with patch('sys.argv',['bigo_recorder','--url','https://example.invalid/live','--output','fixture.ts']),patch('bigo_recorder.record',side_effect=capture),redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(),0)
+        self.assertEqual(err.getvalue().splitlines(),['[BIGO] HTTP Error 403','[BIGO] HLS request or stream warning (details omitted)'])
+
     def test_refusal_cli_diagnostic_contains_status_not_url(self):
         with patch('sys.argv',['bigo_recorder','--url','https://example.invalid/live','--output','fixture.ts']),patch('bigo_recorder.record',side_effect=OSError('HTTP Error 429 https://example.invalid/?token=fixture')),redirect_stderr(io.StringIO()) as err:
             self.assertEqual(main(),1)
