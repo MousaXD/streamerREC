@@ -1222,6 +1222,68 @@ class FastMountedPlaybackTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
                         self.worker.replicate(self.ref,str(other),target_identity)
 
+    def test_replication_rejects_changed_secondary_media_during_metadata_copy(self):
+        import hashlib
+        other=self.base/'secondary';other.mkdir();media=other/self.ref['media'];copies=[];hashes=[]
+        def run(*args,**kwargs):
+            path=Path(args[-1])
+            if args[0]=='lsjson':
+                hashes.append(path);data=path.read_bytes()
+                return json.dumps({'IsDir':False,'Size':len(data),'Hashes':{'MD5':hashlib.md5(data,usedforsecurity=False).hexdigest()}})
+            self.assertEqual(args[0],'copyto');copies.append(path)
+            path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(Path(args[-2]).read_bytes())
+            if path.suffix=='.json':
+                before=media.stat();media.write_bytes(b'!'*before.st_size)
+                os.utime(media,ns=(before.st_atime_ns,before.st_mtime_ns))
+            return ''
+        with patch.object(self.worker,'run',side_effect=run):
+            with self.assertRaisesRegex(RuntimeError,'Secondary backup changed'):
+                self.worker.replicate(self.ref,str(other))
+        self.assertEqual(copies,[media,other/self.ref['metadata']])
+        self.assertEqual(hashes,[self.media,self.meta,media,other/self.ref['metadata']])
+        self.assertEqual(self.media.read_bytes(),self.payload)
+        self.assertEqual(media.read_bytes(),b'!'*len(self.payload))
+
+    def test_replication_rejects_changed_source_before_metadata_copy(self):
+        import hashlib
+        other=self.base/'secondary';other.mkdir();copies=[]
+        def run(*args,**kwargs):
+            path=Path(args[-1])
+            if args[0]=='lsjson':
+                data=path.read_bytes()
+                return json.dumps({'IsDir':False,'Size':len(data),'Hashes':{'MD5':hashlib.md5(data,usedforsecurity=False).hexdigest()}})
+            self.assertEqual(args[0],'copyto');copies.append(path)
+            path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(Path(args[-2]).read_bytes())
+            before=self.meta.stat();self.meta.write_bytes(b'!'*before.st_size)
+            os.utime(self.meta,ns=(before.st_atime_ns,before.st_mtime_ns))
+            return ''
+        with patch.object(self.worker,'run',side_effect=run):
+            with self.assertRaisesRegex(RuntimeError,'Source backup changed'):
+                self.worker.replicate(self.ref,str(other))
+        self.assertEqual(copies,[other/self.ref['media']])
+        self.assertFalse((other/self.ref['metadata']).exists())
+
+    def test_replication_never_retries_over_unverified_immutable_secondary(self):
+        import hashlib
+        other=self.base/'secondary';other.mkdir();media=other/self.ref['media'];media.parent.mkdir(parents=True)
+        for data in (b'partial',b'!'*len(self.payload)):
+            with self.subTest(size=len(data)):
+                media.write_bytes(data)
+                def run(*args,**kwargs):
+                    self.assertEqual(args[0],'lsjson','must not attempt a copy over existing object')
+                    payload=Path(args[-1]).read_bytes()
+                    return json.dumps({'IsDir':False,'Size':len(payload),'Hashes':{'MD5':hashlib.md5(payload,usedforsecurity=False).hexdigest()}})
+                with patch.object(self.worker,'run',side_effect=run):
+                    with self.assertRaises(RuntimeError):self.worker.replicate(self.ref,str(other))
+                self.assertEqual(media.read_bytes(),data)
+                self.assertFalse((other/self.ref['metadata']).exists())
+        # A valid existing pair is rechecked, not copied or hashed twice.
+        media.write_bytes(self.payload);(other/self.ref['metadata']).write_bytes(self.meta.read_bytes())
+        with patch.object(self.worker,'run',side_effect=run) as commands:
+            receipt=self.worker.replicate(self.ref,str(other))['ref']
+        self.assertEqual(receipt['destination'],str(other))
+        self.assertEqual(commands.call_count,4)
+
     def test_catalog_fast_socket_capability_and_transfer_lock(self):
         import socket
         import threading

@@ -549,18 +549,52 @@ class BackupWorker:
         self.validate_receipt(ref)
         source,source_identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
         target,target_identity=self.checked_destination_snapshot(destination,identity)
+        objects=((ref['media'],ref['md5'],ref['bytes']),(ref['metadata'],ref['metadata_md5'],ref['metadata_bytes']))
+        source_objects=tuple(self.mounted_object_identity(source,path,size) for path,_,size in objects)
+        verified_objects=[]
         def check_destinations():
             if self.identity(source)!=source_identity or self.identity(target)!=target_identity:
                 raise RuntimeError('Destination filesystem changed')
-        if not self._verify_target(ref,source): raise RuntimeError('Source backup failed verification')
-        check_destinations()
-        for path, md5, size in ((ref['media'],ref['md5'],ref['bytes']),(ref['metadata'],ref['metadata_md5'],ref['metadata_bytes'])):
-            if not self.stat_matches(target,path,md5,size):
-                check_destinations()
-                self.run('copyto','--immutable','--checksum','--',self.target_file(source,path),self.target_file(target,path),timeout=7200)
-            if not self.stat_matches(target,path,md5,size):
-                raise RuntimeError('Secondary copy verification failed')
+        def check_objects():
             check_destinations()
+            if tuple(self.mounted_object_identity(source,path,size) for path,_,size in objects)!=source_objects:
+                raise RuntimeError('Source backup changed during replication')
+            for path,size,observed in verified_objects:
+                if self.mounted_object_identity(target,path,size)!=observed:
+                    raise RuntimeError('Secondary backup changed during replication')
+            check_destinations()
+        if not self._verify_target(ref,source): raise RuntimeError('Source backup failed verification')
+        check_objects()
+        for path, md5, size in objects:
+            # A mounted object may have changed after an earlier checksum
+            # observation. Bind each proof to an identity, then retain that
+            # identity across the other object's copy and verification.
+            try: observed=self.mounted_object_identity(target,path,size)
+            except FileNotFoundError: observed=None
+            if target.startswith('/') and observed is not None:
+                if not self.stat_matches(target,path,md5,size):
+                    raise RuntimeError('Existing immutable secondary backup could not verify')
+            elif not self.stat_matches(target,path,md5,size):
+                check_objects()
+                if target.startswith('/'):
+                    # A failed check is not proof of absence. In particular,
+                    # never retry over a partial object left by an interruption.
+                    try: Path(self.target_file(target,path)).lstat()
+                    except FileNotFoundError: pass
+                    else: raise RuntimeError('Existing immutable secondary backup could not verify')
+                self.run('copyto','--immutable','--checksum','--',self.target_file(source,path),self.target_file(target,path),timeout=7200)
+                observed=self.mounted_object_identity(target,path,size)
+                if not self.stat_matches(target,path,md5,size):
+                    raise RuntimeError('Secondary copy verification failed')
+            elif target.startswith('/'):
+                # The object appeared between the absence observation and
+                # stat_matches; do not adopt an identity after verification.
+                raise RuntimeError('Secondary backup changed during replication')
+            else:
+                if not self.stat_matches(target,path,md5,size):
+                    raise RuntimeError('Secondary copy verification failed')
+            verified_objects.append((path,size,observed))
+            check_objects()
         return {'ref':{**ref,'destination':target,'destination_identity':target_identity,'verified_at':time.time(),'verification_method':'checksum','remote_mtime_ns':None}}
 
     @staticmethod
