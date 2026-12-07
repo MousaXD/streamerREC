@@ -30,7 +30,7 @@ jobs:
     needs: source-review
     if: ${{ github.event.repository.private == false }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,8 +73,17 @@ jobs:
       - name: Canonical recorder identity and package advisory inventory
         timeout-minutes: 4
         run: |
+          set -euo pipefail
           python3 scripts/audit_runtime_inventory.py --kind recorder --revision "$GITHUB_SHA" \
-            --image "$(docker image inspect --format '{{.Id}}' streamerrec-bigo-audit)" --osv
+            --image "$(docker image inspect --format '{{.Id}}' streamerrec-bigo-audit)" --osv \
+            | tee "$RUNNER_TEMP/recorder-inventory.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recorder-inventory-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recorder-inventory.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Offline full regression suite
         run: |
@@ -101,6 +110,32 @@ jobs:
           node tests/smoke_viewer_browser.mjs
           node tests/smoke_backup_browser.mjs
           node tests/smoke_frontend_design.mjs
+
+      - name: Build and inspect proxy images (no service startup)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          docker build -f Dockerfile.ingress -t streamrec-ingress:ci .
+          docker build -f Dockerfile.egress -t streamrec-egress:ci .
+
+      - name: Canonical proxy identity and package advisory inventories
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          for kind in ingress egress; do
+            python3 scripts/audit_runtime_inventory.py --kind "$kind" --revision "$GITHUB_SHA" \
+              --image "$(docker image inspect --format '{{.Id}}' "streamrec-$kind:ci")" --osv \
+              | tee "$RUNNER_TEMP/$kind-inventory.json"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proxy-inventories-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ingress-inventory.json
+            ${{ runner.temp }}/egress-inventory.json
+          if-no-files-found: error
+          retention-days: 7
 
 
   signer:
@@ -177,9 +212,18 @@ jobs:
       - name: Canonical signer identity and package advisory inventory
         timeout-minutes: 4
         run: |
+          set -euo pipefail
           python3 scripts/audit_runtime_inventory.py --kind signer --revision "$GITHUB_SHA" \
             --image "$(docker image inspect --format '{{.Id}}' streamrec-signer:ci)" \
-            --builder-image "$(docker image inspect --format '{{.Id}}' streamrec-signer-builder:ci)" --osv
+            --builder-image "$(docker image inspect --format '{{.Id}}' streamrec-signer-builder:ci)" --osv \
+            | tee "$RUNNER_TEMP/signer-inventory.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signer-inventory-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signer-inventory.json
+          if-no-files-found: error
+          retention-days: 7
 
   test-windows:
     needs: source-review

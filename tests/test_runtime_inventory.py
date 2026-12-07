@@ -1,5 +1,6 @@
 """Offline acceptance tests for exact-image and package advisory evidence."""
 import json
+import hashlib
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,55 @@ class RuntimeInventoryTests(unittest.TestCase):
         for lock in ('fast-api==2.0', 'missing==1.0', ''):
             with self.subTest(lock=lock), self.assertRaises(ValueError):
                 audit.python_inventory(installed, lock)
+        self.assertEqual(audit.python_inventory(installed),
+                         {('PyPI', 'fast-api', '1.0'), ('PyPI', 'pip', '2.0')})
+        with self.assertRaises(ValueError):
+            audit.python_inventory(json.dumps([['pip', '1'], ['PIP', '2']]))
+        extra = json.dumps([['uvicorn', '0.54.0'], ['pip', '26.3']])
+        self.assertEqual(audit.python_inventory(extra, 'uvicorn[standard]==0.54.0 \\\n'),
+                         {('PyPI', 'uvicorn', '0.54.0'), ('PyPI', 'pip', '26.3')})
+        with self.assertRaises(ValueError):
+            audit.python_inventory(installed, 'fast-api==1.0\nuvicorn[standard]==0.54.0')
+        with self.assertRaises(ValueError):
+            audit.python_inventory(extra, 'uvicorn[standard]==0.54.0\nuvicorn==0.53.0')
+
+    def test_proxy_inventory_verifies_exact_source_and_observes_unlocked_python_extras(self):
+        revision = 'a' * 40
+        identity = 'sha256:' + '1' * 64
+        content = b'synthetic committed proxy source'
+        for kind, source, destination in (
+            ('ingress', 'ingress.py', '/app/ingress.py'),
+            ('egress', 'squid.conf', '/etc/squid/squid.conf'),
+        ):
+            expected = {destination: hashlib.sha256(content).hexdigest()}
+            with self.subTest(kind=kind), \
+                    patch.object(audit.images, 'revision', return_value=revision), \
+                    patch.object(audit.images, 'git', return_value=revision.encode()), \
+                    patch.object(audit.images, 'source', return_value=content) as read, \
+                    patch.object(audit, 'immutable_id', return_value=identity), \
+                    patch.object(audit, 'in_image', side_effect=[
+                        'ID=debian\nVERSION_ID="13"\n',
+                        'ii \tlibzstd1:amd64\t1\tlibzstd\t1\n',
+                        json.dumps([['pip', '26.3']]),
+                    ]), patch.object(audit, 'digest_files', return_value=expected) as digest:
+                report = audit.inspect(kind, identity, revision)
+                read.assert_called_once_with(revision, source)
+                digest.assert_called_once_with(identity, [destination])
+                self.assertEqual(report['verified_file_sha256'], expected)
+                self.assertEqual(report['public_package_versions'],
+                                 [('Debian:13', 'libzstd', '1'), ('PyPI', 'pip', '26.3')])
+                self.assertFalse(report['osv']['complete'])
+            with self.subTest(kind=kind, wrong_hash=True), \
+                    patch.object(audit.images, 'revision', return_value=revision), \
+                    patch.object(audit.images, 'git', return_value=revision.encode()), \
+                    patch.object(audit.images, 'source', return_value=content), \
+                    patch.object(audit, 'immutable_id', return_value=identity), \
+                    patch.object(audit, 'in_image', side_effect=[
+                        'ID=debian\nVERSION_ID="13"\n',
+                        'ii \tlibzstd1:amd64\t1\tlibzstd\t1\n',
+                    ]), patch.object(audit, 'digest_files', return_value={destination: 'b' * 64}):
+                with self.assertRaisesRegex(ValueError, 'Proxy image source differs'):
+                    audit.inspect(kind, identity, revision)
 
     def test_partial_advisory_response_is_not_reported_as_complete(self):
         queries = [('PyPI', f'fixture-{i:02}', '1') for i in range(51)]

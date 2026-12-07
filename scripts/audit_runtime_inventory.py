@@ -93,7 +93,7 @@ def digest_files(image, paths):
     return result
 
 
-def python_inventory(raw, lock):
+def python_inventory(raw, lock=None):
     normalize = lambda value: re.sub(r'[-_.]+', '-', value).lower()
     installed = {}
     rows = json.loads(raw)
@@ -105,9 +105,18 @@ def python_inventory(raw, lock):
         if name in installed and installed[name] != version:
             raise ValueError('Conflicting installed Python versions')
         installed[name] = version
-    expected = {normalize(n): v for n, v in re.findall(r'^([\w.-]+)==([^\s]+)', lock, re.M)}
-    if not expected or any(installed.get(n) != v for n, v in expected.items()):
-        raise ValueError('Installed Python packages do not match lock')
+    if lock is not None:
+        # Extras are requested features of the same installed distribution;
+        # uvicorn[standard], for example, must still verify uvicorn's version.
+        expected = {}
+        for n, v in re.findall(r'^([\w.-]+)(?:\[[\w.,-]+\])?==([^\s]+)', lock, re.M):
+            name = normalize(n)
+            package('PyPI', name, v)
+            if name in expected and expected[name] != v:
+                raise ValueError('Conflicting locked Python versions')
+            expected[name] = v
+        if not expected or any(installed.get(n) != v for n, v in expected.items()):
+            raise ValueError('Installed Python packages do not match lock')
     return {package('PyPI', n, v) for n, v in installed.items()}
 
 
@@ -194,6 +203,15 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
             raise ValueError('Signer runtime binary differs from verified builder output')
         report.update(builder_image_id=builder, verified_file_sha256=installed, builder_file_sha256=built)
         queries |= rust_inventory(lock.decode())
+    elif kind in ('ingress', 'egress'):
+        source, destination = (('ingress.py', '/app/ingress.py') if kind == 'ingress'
+                               else ('squid.conf', '/etc/squid/squid.conf'))
+        expected = {destination: hashlib.sha256(images.source(revision, source)).hexdigest()}
+        if digest_files(image, list(expected)) != expected:
+            raise ValueError('Proxy image source differs from committed input')
+        report['verified_file_sha256'] = expected
+        raw = in_image(image, 'python', '-c', 'import importlib.metadata as m,json; print(json.dumps([(d.metadata["Name"],d.version) for d in m.distributions()]))')
+        queries |= python_inventory(raw)
     else:
         raise ValueError('Unknown image kind')
     report['public_package_versions'] = sorted(queries)
@@ -204,7 +222,7 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--kind', choices=('recorder', 'signer'), required=True)
+    p.add_argument('--kind', choices=('recorder', 'signer', 'ingress', 'egress'), required=True)
     p.add_argument('--image', required=True)
     p.add_argument('--revision', required=True)
     p.add_argument('--builder-image')
