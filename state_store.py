@@ -61,7 +61,19 @@ def _save_snapshot(db, data):
             ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload
             WHERE entities.payload != excluded.payload''',
                        ((kind, str(key), _encode(value)) for key,value in entities.items()))
+    # This legacy REAL timestamp is also the compatibility-export snapshot
+    # identity. Clock rollback or two saves within the same representable
+    # tick must not let an old export accept a different committed snapshot.
     saved = time.time()
+    previous = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
+    if previous is not None:
+        prior = previous[0]
+        if type(prior) not in (int, float) or not math.isfinite(prior):
+            raise ValueError('Invalid persisted snapshot revision')
+        if saved <= prior:
+            saved = math.nextafter(prior, math.inf)
+    if not math.isfinite(saved):
+        raise ValueError('Snapshot revision exhausted')
     db.execute('INSERT OR REPLACE INTO revisions VALUES(1,?)', (saved,))
     return saved
 

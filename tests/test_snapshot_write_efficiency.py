@@ -4,13 +4,94 @@ import io
 import json
 import tempfile
 import tracemalloc
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import state_store
 
 
 class SnapshotWriteEfficiencyTests(unittest.TestCase):
+    def test_snapshot_identity_changes_even_if_wall_clock_stalls_or_reverses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            snapshot = {'channels': {}, 'settings': {}, 'recordings': {'r': {'position': 1}}}
+            with patch('state_store.time.time', return_value=1000):
+                first = state_store.save(path, snapshot)
+                snapshot['recordings']['r']['position'] = 2
+                second = state_store.save(path, snapshot)
+            with patch('state_store.time.time', return_value=900):
+                snapshot['recordings']['r']['position'] = 3
+                third = state_store.save(path, snapshot)
+            self.assertLess(first, second)
+            self.assertLess(second, third)
+            for stale in (first, second):
+                out = io.StringIO()
+                with self.assertRaisesRegex(ValueError, 'revision changed'):
+                    state_store.write_snapshot_json(path, out, saved=stale)
+                self.assertEqual(out.getvalue(), '')
+            out = io.StringIO()
+            state_store.write_snapshot_json(path, out, saved=third)
+            self.assertEqual(json.loads(out.getvalue()), snapshot)
+
+    def test_slow_export_keeps_consistent_read_snapshot_during_competing_writer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            before = {'channels': {}, 'settings': {'generation': 1},
+                      'recordings': {str(i): {'position': 1} for i in range(64)}}
+            after = {'channels': {}, 'settings': {'generation': 2},
+                     'recordings': {str(i): {'position': 2} for i in range(64)}}
+            saved = state_store.save(path, before)
+            reading, resume, writer_started, writer_finished = (threading.Event() for _ in range(4))
+            errors = []
+
+            class SlowOutput(io.StringIO):
+                def write(self, value):
+                    if not reading.is_set():
+                        reading.set()
+                        if not resume.wait(3):
+                            raise TimeoutError('fixture read gate')
+                    return super().write(value)
+
+            output = SlowOutput()
+            def export():
+                try:
+                    state_store.write_snapshot_json(path, output, saved=saved)
+                except BaseException as exc:
+                    errors.append(exc)
+            def write():
+                try:
+                    # Hold a real competing SQLite transaction; signal once
+                    # changes are staged but before commit, which must wait
+                    # for the compatibility export's consistent read lock.
+                    with state_store.connect(path) as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        state_store._save_snapshot(db, after)
+                        writer_started.set()
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    writer_finished.set()
+            reader = threading.Thread(target=export)
+            writer = threading.Thread(target=write)
+            reader.start()
+            try:
+                self.assertTrue(reading.wait(2))
+                writer.start()
+                self.assertTrue(writer_started.wait(2))
+                self.assertFalse(writer_finished.wait(.05))
+            finally:
+                resume.set()
+                reader.join(5)
+                if writer.ident is not None:
+                    writer.join(5)
+            self.assertFalse(reader.is_alive())
+            self.assertFalse(writer.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(json.loads(output.getvalue()), before)
+            self.assertEqual(state_store.load(path), after)
+
     def test_committed_export_reuses_payloads_and_preserves_legacy_ascii(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.json'

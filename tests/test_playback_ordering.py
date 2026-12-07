@@ -3,6 +3,7 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -60,6 +61,30 @@ class PlaybackOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x.status_code for x in conflicts],[409])
         self.assertEqual(self.rec['playback_position'],successes[0]['seconds'])
         self.assertEqual(self.rec['playback_revision'],1)
+
+    async def test_concurrent_cas_with_slow_durable_export(self):
+        # Inject a small deterministic storage stall without changing actual
+        # durability or relying on slow physical storage in hosted CI.
+        self.assertTrue(main._save_state_sync(durable=True))
+        main.settings['fixture_setting']='pending'
+        calls=[]
+        fsync=main.os.fsync
+        def slow_sync(fd):
+            calls.append(fd)
+            time.sleep(.025)
+            return fsync(fd)
+        with patch.object(main.os,'fsync',side_effect=slow_sync):
+            results=await asyncio.gather(*(self.write(i,expected_revision=0) for i in range(8)),return_exceptions=True)
+        wins=[r for r in results if isinstance(r,dict)]
+        errors=[r for r in results if isinstance(r,main.HTTPException)]
+        self.assertEqual(len(wins),1)
+        self.assertEqual([e.status_code for e in errors],[409]*7)
+        self.assertEqual(len(calls),1 if main.IS_WINDOWS else 2)
+        committed=state_store.load(main.STATE_FILE)
+        self.assertEqual(committed['recordings']['fixture']['playback_revision'],1)
+        self.assertEqual(committed['recordings']['fixture']['playback_position'],wins[0]['seconds'])
+        self.assertEqual(committed['settings']['fixture_setting'],'pending')
+        self.assertEqual(json.loads(main.STATE_FILE.read_text()),committed)
 
     async def test_failed_persistence_restores_absent_and_existing_fields(self):
         for initial in ({},{'playback_position':30,'last_played_at':100,'playback_revision':2}):
