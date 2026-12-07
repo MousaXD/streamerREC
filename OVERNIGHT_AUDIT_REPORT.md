@@ -138,6 +138,14 @@ Staged publication previously re-opened a pathname after ownership validation, a
 
 Validation: 29 ownership, 12 evidence, 22 recovery validation, 5 private TikTok and 18 BIGO integration tests (86 total) passed in isolated runtime containers. Synthetic cases cover file swaps at link, changed reviewed bytes, missing public link, unlink failure, exact two-link proof, short writes, failed index commit and historical completed journal authorization. Initial new fixture had a stale channel recording pointer and rejected before reaching its intended race; corrected fixture and asserted publication call. No live provider or production recording used.
 
+## Second pass — discard superseded backup status polls
+
+Commit identifier: `Prevent stale backup polls from replacing saved settings`.
+
+An earlier GET of backup status could complete after a successful settings PUT and replace the newly saved destination/policy in the browser. Cold-start polling also bypassed the busy guard, and an explicit post-job refresh could be silently dropped. `index.html` now uses abort/generation invalidation, a single-flight poll guard even before initial data, explicit refresh supersession, save-time admission, stale state on failed save, and logout cancellation. Unsaved draft values survive ordinary polling. The server's existing authoritative mutation checks remain necessary; aborting a browser request does not prove server-side work stopped.
+
+Validation: real headless Chrome synthetic fixture `node tests/smoke_backup_browser.mjs` passed, including held responses before/after save, cold poll overlap, refresh precedence, draft preservation and logout. Node syntax check and scoped diff check passed. No production browser. Full status payload is still fetched on the visible pane's normal interval; reducing that workload without weakening action eligibility remains a separate task.
+
 ## Final integration review
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.
