@@ -116,6 +116,12 @@ Conditional UPSERT reduced disk writes in the first pass, but `_save_snapshot` s
 
 Validation: four snapshot tests passed, including bounded peak allocation and late encoding failure rollback. Old/new/old source compatibility on synthetic SQLite and job journal passed with integrity check. On 512 synthetic recordings with 400 observations each (10.6 MB encoded payload), median of three one-row saves changed from 128.66 to 112.49 ms (~12.6% lower). Separate tracemalloc peak incremental Python allocation fell from 10,777,700 to 116,883 bytes (~98.9% lower). These figures exclude the already-resident library and SQLite native memory. Full JSON export and serialization CPU still scale with total history; production latency was not measured.
 
+## Second pass — close the recorder Docker context gap
+
+Commit identifier: `Include chat replay in the restricted Docker build context`.
+
+Hosted integration run `47898484186` at `763fb98` succeeded in source review, signer and Windows jobs but failed at the recorder Docker build: `/chat_replay.py` was missing from the context. `chat_replay.py` is tracked and explicitly copied by Dockerfile, but `.dockerignore` omitted it. Added the exact filename to the closed allowlist and a regression checking every explicit COPY input for recorder, ingress and egress recipes; broad inclusion rules remain forbidden. The new test passed. No runtime directory, credentials or recordings were added to the context. A later run `47899926957` reported startup failure with no jobs, so hosted validation of this correction is still required. Canonical build was not rerun on the production host.
+
 ## Final integration review
 
 - Tested committed engineering source at `4ba0640` using `git archive` in a disposable container with the existing runtime dependencies. No network, no production volumes, read-only root, dropped capabilities, CPU/memory/process limits and private temporary files. Python discovery: **611 tests, 573 passed, 38 skipped, zero failures**. Skips include host-tool-dependent tests, optional signer fixtures and legacy-specific cases. This was not a newly built candidate image or a production test.
