@@ -170,6 +170,58 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                     server.shutdown();thread.join(5)
             self.assertEqual(results,[{'ok':True,'data':'fixture'}])
 
+    def test_status_capacity_survives_blocked_work_and_inventory(self):
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'reserve.sock'
+        release=threading.Event()
+        entered=[threading.Event() for _ in range(6)]
+        def blocked(index,result):
+            entered[index].set()
+            if not release.wait(8):raise RuntimeError('fixture deadline')
+            return result
+        def send(req):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(3);client.connect(str(sock));client.sendall(json.dumps(req).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        def execute(req):return blocked(0 if req['op']=='sync' else 1,{'fixture':True})
+        def read(ref,offset,count):return blocked(3+offset,{'data':'fixture'})
+        results=[];errors=[];clients=[]
+        def launch(req,index):
+            def run():
+                try:results.append(send(req))
+                except Exception as exc:errors.append(exc)
+            thread=threading.Thread(target=run,daemon=True);clients.append(thread);thread.start()
+            self.assertTrue(entered[index].wait(2))
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch.object(self.worker,'execute',side_effect=execute),
+              patch.object(self.worker,'browse',side_effect=lambda *args,**kwargs:blocked(2,{'folders':[]})),
+              patch.object(self.worker,'read_range',side_effect=read),
+              patch.object(self.worker,'staging_inventory',side_effect=lambda:blocked(5,{'state':'missing'})) as inventory):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                launch({'op':'sync'},0);launch({'op':'catalog'},1);launch({'op':'browse'},2)
+                # Discovery cannot consume another work slot while browse is blocked.
+                self.assertIn('discovery is already running',send({'op':'destinations'})['error'])
+                launch({'op':'read_range','ref':{},'offset':0,'count':1},3)
+                launch({'op':'read_range','ref':{},'offset':1,'count':1},4)
+                launch({'op':'worker_status'},5)
+                self.assertFalse(send({'op':'browse'})['ok'])
+                for _ in range(3):
+                    self.assertTrue(send({'op':'ping'})['ok'])
+                    status=send({'op':'worker_status'})
+                    self.assertTrue(status['ok']);self.assertTrue(status['busy']['transfer']);self.assertTrue(status['busy']['playback'])
+                    self.assertEqual(status['staging']['state'],'unavailable');self.assertTrue(status['staging']['truncated'])
+                inventory.assert_called_once()
+            finally:
+                release.set()
+                for client in clients:client.join(3)
+                server.shutdown();thread.join(3)
+            self.assertFalse(errors);self.assertEqual(len(results),6)
+            self.assertTrue(all(result['ok'] for result in results))
+
     def test_rclone_stdout_limit_and_deadline(self):
         import sys
         tool=self.base/'rclone-fixture'
@@ -680,6 +732,45 @@ class FastMountedPlaybackTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Restored file changed before publication'):
                 self.worker.restore(self.ref,token)
         self.assertEqual(list(stage.iterdir()),[])
+
+    def test_restore_rejects_token_replacement_during_workspace_cleanup(self):
+        stage=self.control/'staging';token='e'*32;path=stage/(token+'.media')
+        def copy(*args,**kwargs):Path(args[-1]).write_bytes(self.payload)
+        real_cleanup=tempfile.TemporaryDirectory.cleanup
+        replaced=False
+        def cleanup(workspace):
+            nonlocal replaced
+            real_cleanup(workspace)
+            if path.exists() and not replaced:
+                replaced=True
+                path.unlink();path.write_bytes(b'foreign')
+        with (patch.object(self.worker,'run',side_effect=copy),
+              patch.object(self.worker,'_verify_target',return_value=True),
+              patch.object(tempfile.TemporaryDirectory,'cleanup',cleanup)):
+            with self.assertRaisesRegex(RuntimeError,'workspace cleanup'):
+                self.worker.restore(self.ref,token)
+        self.assertTrue(replaced)
+        self.assertEqual(path.read_bytes(),b'foreign')
+
+    def test_restore_fsyncs_final_single_link_token_after_workspace_cleanup(self):
+        import stat
+        stage=self.control/'staging';token='f'*32;path=stage/(token+'.media')
+        def copy(*args,**kwargs):Path(args[-1]).write_bytes(self.payload)
+        real_fsync=os.fsync;observed=[]
+        def fsync(fd):
+            info=os.fstat(fd)
+            if path.exists():
+                observed.append((stat.S_ISDIR(info.st_mode),path.stat().st_nlink,
+                                 any(stage.glob('.restore-*')),info.st_ino))
+            real_fsync(fd)
+        with (patch.object(self.worker,'run',side_effect=copy),
+              patch.object(self.worker,'_verify_target',return_value=True),
+              patch('backup_worker.os.fsync',side_effect=fsync)):
+            self.assertEqual(self.worker.restore(self.ref,token),{'restored':True})
+        self.assertIn((False,1,False,path.stat().st_ino),observed)
+        self.assertEqual(observed[-2:],[(True,1,False,stage.stat().st_ino),
+                                        (True,1,False,self.control.stat().st_ino)])
+        self.assertEqual(path.read_bytes(),self.payload)
 
     @unittest.skipUnless(__import__('sys').platform.startswith('linux'),'Linux descriptor publication')
     def test_restore_link_uses_verified_inode_not_replaced_path(self):

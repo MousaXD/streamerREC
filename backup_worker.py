@@ -960,12 +960,14 @@ class BackupWorker:
             raise RuntimeError('Not enough temporary space for restore')
         # Never send rclone directly to the published token. On failure,
         # cleanup is confined to this fresh private workspace.
-        with tempfile.TemporaryDirectory(prefix='.restore-',dir=stage) as folder:
-            private=Path(folder)/'download.media'
+        workspace=tempfile.TemporaryDirectory(prefix='.restore-',dir=stage)
+        cleaned=False
+        try:
+            private=Path(workspace.name)/'download.media'
             self.run('copyto','--immutable','--checksum','--max-transfer',str(ref['bytes']+1)+'B',
                      '--cutoff-mode','HARD','--',self.target_file(target,ref['media']),str(private),
                      timeout=min(7200,deadline-time.monotonic()),file_limit=ref['bytes'])
-            media_fd=stage_fd=None
+            media_fd=stage_fd=control_fd=None
             try:
                 with pinned_file(private,ref['bytes']) as (stream,before):
                     if before.st_nlink!=1 or bounded_digest(stream,ref['bytes'],deadline)!=ref['md5']:
@@ -974,15 +976,22 @@ class BackupWorker:
                     # identity check and all subsequent publication steps.
                     media_fd=os.dup(stream.fileno())
                 stage_fd=os.open(stage,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                control_fd=os.open(self.control,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
                 stage_identity=(stage_info.st_dev,stage_info.st_ino)
+                control_info=os.fstat(control_fd)
+                control_identity=(control_info.st_dev,control_info.st_ino)
 
                 def check_stage():
                     current=self.stage_directory()
                     if current is None:
                         raise RuntimeError('Restore staging directory changed')
                     info=current.lstat(); opened=os.fstat(stage_fd)
+                    parent=self.control.lstat()
+                    child=os.stat('staging',dir_fd=control_fd,follow_symlinks=False)
                     if ((info.st_dev,info.st_ino)!=stage_identity
-                            or (opened.st_dev,opened.st_ino)!=stage_identity):
+                            or (opened.st_dev,opened.st_ino)!=stage_identity
+                            or (child.st_dev,child.st_ino)!=stage_identity
+                            or (parent.st_dev,parent.st_ino)!=control_identity):
                         raise RuntimeError('Restore staging directory changed')
 
                 def check_private(expected):
@@ -1018,10 +1027,33 @@ class BackupWorker:
                 check_stage()
                 if file_identity(os.stat(path.name,dir_fd=stage_fd,follow_symlinks=False))!=file_identity(published):
                     raise RuntimeError('Restored file changed during publication')
+                # Keep both descriptors pinned through cleanup. The earlier
+                # fsync covered a two-link intermediate state, not the final
+                # single-link token that the caller can actually consume.
+                workspace.cleanup()
+                cleaned=True
+                check_stage()
+                final=os.stat(path.name,dir_fd=stage_fd,follow_symlinks=False)
+                if (not stat.S_ISREG(final.st_mode) or final.st_nlink!=1
+                        or file_identity(final)[:4]!=file_identity(published)[:4]
+                        or file_identity(final)!=file_identity(os.fstat(media_fd))):
+                    raise RuntimeError('Restored file changed during workspace cleanup')
+                os.fsync(media_fd)
+                os.fsync(stage_fd)
+                # The staging directory itself may have been newly created.
+                # Persist its entry in the existing control directory too.
+                os.fsync(control_fd)
+                check_stage()
+                if (file_identity(os.stat(path.name,dir_fd=stage_fd,follow_symlinks=False))!=file_identity(final)
+                        or file_identity(os.fstat(media_fd))!=file_identity(final)):
+                    raise RuntimeError('Restored file changed during workspace cleanup')
                 # Do not unlink a public name on failure: it may belong to someone else.
             finally:
+                if control_fd is not None:os.close(control_fd)
                 if stage_fd is not None:os.close(stage_fd)
                 if media_fd is not None:os.close(media_fd)
+        finally:
+            if not cleaned:workspace.cleanup()
         return {'restored':True}
 
     def execute(self, req):
@@ -1209,6 +1241,11 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
     # a long rclone transfer; writes and staging cleanup stay serialized.
     def __init__(self, *args, **kwargs):
         self.slots = threading.BoundedSemaphore(8)
+        # Reserve three connections for short diagnostic requests. A stalled
+        # kernel filesystem call cannot be cancelled by a socket deadline.
+        self.work_slots = threading.BoundedSemaphore(5)
+        self.inventory_lock = threading.Lock()
+        self.discovery_lock = threading.Lock()
         self.transfer_lock = threading.Lock()
         self.catalog_lock = threading.Lock()
         self.playback_activity_lock = threading.Lock()
@@ -1216,7 +1253,15 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
         super().__init__(*args, **kwargs)
 
     def worker_status(self):
-        inventory = self.worker.staging_inventory()
+        # At most one status request may enter a potentially blocked staging
+        # scan. Other callers still get current in-memory activity state.
+        if self.inventory_lock.acquire(blocking=False):
+            try: inventory = self.worker.staging_inventory()
+            finally: self.inventory_lock.release()
+        else:
+            inventory={'state':'unavailable','scanned':0,'truncated':True,
+                       'token_files':0,'token_bytes':0,'workspaces':0,
+                       'workspace_files':0,'workspace_bytes':0,'unrecognized':0}
         with self.playback_activity_lock:
             playback = self.playback_active > 0
         return {'protocol_version':WORKER_PROTOCOL_VERSION,
@@ -1284,10 +1329,22 @@ class Handler(socketserver.StreamRequestHandler):
         raise ValueError('Backup request too large')
 
     def handle(self):
+        self.work_admitted=False
+        try:
+            self.handle_request()
+        finally:
+            if self.work_admitted:
+                self.server.work_slots.release()
+
+    def handle_request(self):
         self.connection.settimeout(REQUEST_READ_TIMEOUT)
         try:
             req=self.read_request()
             if not isinstance(req,dict): raise ValueError('Invalid backup request')
+            if req.get('op') not in ('ping','worker_status'):
+                if not self.server.work_slots.acquire(blocking=False):
+                    raise RuntimeError('Backup worker busy; retry after current operation')
+                self.work_admitted=True
             if req.get('op')=='ping':
                 # Legacy ping bypasses execute too. Advertise capability here
                 # so callers never probe unsupported operations on an older
@@ -1298,10 +1355,15 @@ class Handler(socketserver.StreamRequestHandler):
                         'catalog_record_fast_protocol':CATALOG_RECORD_FAST_PROTOCOL}
             elif req.get('op')=='worker_status':
                 result=self.server.worker_status()
-            elif req.get('op')=='browse':
-                result=self.server.worker.browse(req.get('path'),show_hidden=req.get('show_hidden') is True)
-            elif req.get('op')=='destinations':
-                result={'remotes':self.server.worker.remotes()}
+            elif req.get('op') in ('browse','destinations'):
+                if not self.server.discovery_lock.acquire(blocking=False):
+                    raise RuntimeError('Backup destination discovery is already running')
+                try:
+                    if req.get('op')=='browse':
+                        result=self.server.worker.browse(req.get('path'),show_hidden=req.get('show_hidden') is True)
+                    else:
+                        result={'remotes':self.server.worker.remotes()}
+                finally: self.server.discovery_lock.release()
             elif req.get('op')=='catalog':
                 # A remote or FUSE directory scan can outlast its client.
                 # The listing does not write any objects or restore staging.
