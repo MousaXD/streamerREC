@@ -120,6 +120,39 @@ def python_inventory(raw, lock=None):
     return {package('PyPI', n, v) for n, v in installed.items()}
 
 
+def native_python_inventory(image, *, recorder=False):
+    """Observe selected loaded native library versions, not a complete SBOM.
+
+    PyPI versions do not describe all code shipped in binary wheels or the
+    interpreter. Keep these public observations separate from OSV queries:
+    native library names/versions are not necessarily Debian source packages.
+    """
+    probe = '''import json, platform, ssl, sqlite3, zlib
+data = {'python': platform.python_version(), 'python_ssl': ssl.OPENSSL_VERSION,
+        'python_sqlite': sqlite3.sqlite_version, 'python_zlib': zlib.ZLIB_RUNTIME_VERSION}
+'''
+    keys = {'python', 'python_ssl', 'python_sqlite', 'python_zlib'}
+    if recorder:
+        probe += '''from curl_cffi import Curl
+from lxml import etree
+c = Curl()
+try:
+    data['curl_cffi'] = c.version().decode('ascii')
+finally:
+    c.close()
+data['lxml_libxml'] = '.'.join(map(str, etree.LIBXML_VERSION))
+data['lxml_libxslt'] = '.'.join(map(str, etree.LIBXSLT_VERSION))
+'''
+        keys.update(('curl_cffi', 'lxml_libxml', 'lxml_libxslt'))
+    raw = in_image(image, 'python', '-B', '-c', probe + 'print(json.dumps(data))\n')
+    result = json.loads(raw)
+    if (not isinstance(result, dict) or set(result) != keys or
+            any(not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._+:/()-]{0,511}', value)
+                for value in result.values())):
+        raise ValueError('Invalid native runtime version observation')
+    return result
+
+
 def rust_inventory(lock):
     entries = tomllib.loads(lock)['package']
     if not entries or len(entries) > MAX_PACKAGES:
@@ -191,6 +224,7 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         raw = in_image(image, 'python', '-c', 'import importlib.metadata as m,json; print(json.dumps([(d.metadata["Name"],d.version) for d in m.distributions()]))')
         queries |= python_inventory(raw, images.source(revision, 'requirements.lock').decode())
         queries.add(package('PyPI', 'yt-dlp', version[1].decode()))
+        report['native_runtime_versions'] = native_python_inventory(image, recorder=True)
     elif kind == 'signer':
         builder = immutable_id(builder or '')
         lock = images.source(revision, 'signer/Cargo.lock')
@@ -212,6 +246,7 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         report['verified_file_sha256'] = expected
         raw = in_image(image, 'python', '-c', 'import importlib.metadata as m,json; print(json.dumps([(d.metadata["Name"],d.version) for d in m.distributions()]))')
         queries |= python_inventory(raw)
+        report['native_runtime_versions'] = native_python_inventory(image)
     else:
         raise ValueError('Unknown image kind')
     report['public_package_versions'] = sorted(queries)

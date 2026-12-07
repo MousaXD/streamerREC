@@ -55,7 +55,8 @@ class RuntimeInventoryTests(unittest.TestCase):
                         'ID=debian\nVERSION_ID="13"\n',
                         'ii \tlibzstd1:amd64\t1\tlibzstd\t1\n',
                         json.dumps([['pip', '26.3']]),
-                    ]), patch.object(audit, 'digest_files', return_value=expected) as digest:
+                    ]), patch.object(audit, 'native_python_inventory', return_value={'python': '3.12.16'}) as native, \
+                    patch.object(audit, 'digest_files', return_value=expected) as digest:
                 report = audit.inspect(kind, identity, revision)
                 read.assert_called_once_with(revision, source)
                 digest.assert_called_once_with(identity, [destination])
@@ -63,6 +64,8 @@ class RuntimeInventoryTests(unittest.TestCase):
                 self.assertEqual(report['public_package_versions'],
                                  [('Debian:13', 'libzstd', '1'), ('PyPI', 'pip', '26.3')])
                 self.assertFalse(report['osv']['complete'])
+                native.assert_called_once_with(identity)
+                self.assertEqual(report['native_runtime_versions'], {'python': '3.12.16'})
             with self.subTest(kind=kind, wrong_hash=True), \
                     patch.object(audit.images, 'revision', return_value=revision), \
                     patch.object(audit.images, 'git', return_value=revision.encode()), \
@@ -109,3 +112,19 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 '''
         self.assertEqual(audit.rust_inventory(lock), {('crates.io', 'serde_json', '1.0.157')})
+
+    def test_native_observations_are_bounded_and_separate_from_package_queries(self):
+        identity = 'sha256:' + '1' * 64
+        base = {'python': '3.12.16', 'python_ssl': 'OpenSSL 3.5.10 29 Sep 2026',
+                'python_sqlite': '3.46.1', 'python_zlib': '1.3.1'}
+        recorder = {**base, 'curl_cffi': 'libcurl/8.23.0-IMPERSONATE BoringSSL zlib/1.3.1',
+                    'lxml_libxml': '2.14.6', 'lxml_libxslt': '1.1.43'}
+        for extended, expected in ((False, base), (True, recorder)):
+            with patch.object(audit, 'in_image', return_value=json.dumps(expected)) as probe:
+                self.assertEqual(audit.native_python_inventory(identity, recorder=extended), expected)
+                self.assertEqual(probe.call_args.args[:4], (identity, 'python', '-B', '-c'))
+                self.assertEqual('from curl_cffi import Curl' in probe.call_args.args[4], extended)
+        for invalid in ({}, {**base, 'python_ssl': 'bad\nvalue'}, {**base, 'python': '1' * 513},
+                        {**base, 'unknown': '1'}):
+            with patch.object(audit, 'in_image', return_value=json.dumps(invalid)), self.assertRaises(ValueError):
+                audit.native_python_inventory(identity)
