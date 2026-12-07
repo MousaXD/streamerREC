@@ -202,3 +202,6 @@ jobs:
 
       - name: BIGO unit tests
         run: python -m unittest discover -s tests -p "test_bigo*.py" -v
+
+      - name: Capture ownership evidence on Windows
+        run: python -m unittest discover -s tests -p "test_capture_evidence.py" -v

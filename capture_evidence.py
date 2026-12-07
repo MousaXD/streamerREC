@@ -9,6 +9,7 @@ import stat
 
 EVIDENCE_NAME = '.capture-opened.json'
 MAX_EVIDENCE_BYTES = 4096
+_WINDOWS_STAT = os.name == 'nt'
 
 
 def _identity(info):
@@ -24,8 +25,14 @@ def _regular(info):
 
 
 def _signature(info):
+    # CPython 3.12 Windows lstat exposes creation time as legacy ctime,
+    # whereas fstat exposes the actual change time. Compare the explicitly
+    # named birth time across both APIs; descriptor-local ctime is checked
+    # separately across the read. POSIX keeps its change-time comparison.
+    timestamp = (getattr(info, 'st_birthtime_ns', info.st_ctime_ns)
+                 if _WINDOWS_STAT else info.st_ctime_ns)
     return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
-            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            info.st_size, info.st_mtime_ns, timestamp)
 
 
 def _workspace(output):
@@ -100,7 +107,8 @@ def _read_verified(output, nonce, workspace_identity, *, allow_links=False):
             return None
         data = stream.read(MAX_EVIDENCE_BYTES+1)
         after = os.fstat(stream.fileno())
-    if len(data) > MAX_EVIDENCE_BYTES or _signature(opened) != _signature(after):
+    if (len(data) > MAX_EVIDENCE_BYTES or _signature(opened) != _signature(after)
+            or opened.st_ctime_ns != after.st_ctime_ns):
         return None
     evidence = json.loads(data, object_pairs_hook=_no_duplicate_keys)
     media = output.lstat()

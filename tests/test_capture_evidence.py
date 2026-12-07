@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from capture_evidence import EVIDENCE_NAME, write_open_evidence, read_open_evidence, remove_open_evidence, retire_published_capture
@@ -33,6 +34,21 @@ class CaptureEvidenceTests(unittest.TestCase):
         if os.name != 'nt': self.assertEqual(self.sidecar.stat().st_mode & 0o777,0o600)
         self.assertIsNone(read_open_evidence(self.output,'b'*32,self.workspace))
         self.assertIsNone(read_open_evidence(self.output,self.nonce,[0,0]))
+
+    def test_windows_stat_creation_and_change_time_are_not_interchangeable(self):
+        from capture_evidence import _signature
+        common = dict(st_dev=3, st_ino=10, st_mode=0o100666, st_uid=0,
+                      st_nlink=1, st_size=128, st_mtime_ns=300, st_birthtime_ns=100)
+        path_info = SimpleNamespace(**common, st_ctime_ns=100)
+        descriptor_info = SimpleNamespace(**common, st_ctime_ns=200)
+        with patch('capture_evidence._WINDOWS_STAT', True):
+            self.assertEqual(_signature(path_info), _signature(descriptor_info))
+            for field in ('st_ino', 'st_size', 'st_mtime_ns', 'st_birthtime_ns', 'st_nlink'):
+                changed = SimpleNamespace(**vars(descriptor_info))
+                setattr(changed, field, getattr(changed, field) + 1)
+                self.assertNotEqual(_signature(path_info), _signature(changed))
+        with patch('capture_evidence._WINDOWS_STAT', False):
+            self.assertNotEqual(_signature(path_info), _signature(descriptor_info))
 
     def test_existing_evidence_never_overwritten(self):
         self.sidecar.write_bytes(b'unrelated evidence')
