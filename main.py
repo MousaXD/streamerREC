@@ -144,14 +144,9 @@ async def lifespan(app: FastAPI):
     # Drain any active recordings so we don't leave zombie yt-dlp children behind
     for rec in list(recordings.values()):
         if rec.get("status") in ("recording", "starting"):
-            if rec.get("pid"):
-                _stop_rec(rec, force=False)
-            else:
-                # Recording was starting but subprocess hadn't spawned yet
-                rec["status"] = "completed"
-                rec["ended_at"] = time.time()
-                if (ch_id := rec.get("channel_id")) and ch_id in channels:
-                    channels[ch_id]["recording_id"] = None
+            # The startup task may be awaiting a provider or process spawn.
+            # Mark intent, but only that task may retire its ownership pointer.
+            _stop_rec(rec, force=False)
     # Capture status changes before remux and publication finish.
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline and (_finalizing_ids or any(
@@ -693,11 +688,11 @@ def _subprocess_kwargs() -> dict:
     Extra kwargs for asyncio.create_subprocess_exec so we can kill the whole
     process tree later.
     - Windows: CREATE_NEW_PROCESS_GROUP lets us send CTRL_BREAK_EVENT to the group.
-    - Unix:    setsid creates a new session; killpg kills the whole group.
+    - Unix:    start_new_session creates a new session without preexec_fn.
     """
     if IS_WINDOWS:
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-    return {"preexec_fn": os.setsid}
+    return {"start_new_session": True}
 
 
 def _kill_proc(pid: int, force: bool = False) -> None:
@@ -1774,6 +1769,28 @@ async def _wait_media_process(proc, timeout):
         raise
 
 
+_CAPTURE_STOP_GRACE = 10.0
+
+
+async def _watch_capture_stop(proc, rec):
+    """Escalate a requested stop even if the recorder's stdout is silent.
+
+    Do not release capture ownership here: only the recording task can reap
+    its child and publish verified media. No signal after observed exit.
+    """
+    stop_seen = None
+    while proc.returncode is None:
+        if rec.get("stopping"):
+            if stop_seen is None:
+                stop_seen = time.monotonic()
+            elif time.monotonic() - stop_seen >= _CAPTURE_STOP_GRACE:
+                if proc.returncode is None:
+                    rec.setdefault("log", []).append("[StreamRec] Recorder did not stop within grace period; terminating capture process tree")
+                    _kill_proc(proc.pid, force=True)
+                return
+        await asyncio.sleep(0.25)
+
+
 _finalizing_ids = set()
 _clip_busy = set()
 _transcription_busy = set()
@@ -1835,6 +1852,19 @@ async def run_recording(rec_id: str, *, bigo_resolution: _BigoResolution | None 
         ch = channels.get(rec["channel_id"], {})
         with _cookie_snapshot(rec["url"], ch.get("cookies_file", "")) as cookie_path:
             await _run_recording(rec_id, cookie_path, bigo_resolution=bigo_resolution, streamlink_resolution=streamlink_resolution)
+    except asyncio.CancelledError:
+        # Cancellation during provider resolution precedes _run_recording's
+        # child/finalizer try block. Retire only a not-yet-spawned attempt.
+        rec = recordings.get(rec_id)
+        if rec is not None and rec.get("status") in ("starting", "recording") and not rec.get("pid") and not rec.get("capture_journal"):
+            rec.update(status="completed" if rec.get("stopping") else "error", ended_at=time.time())
+            if not rec.get("stopping"):
+                rec["error"] = "Recording startup cancelled"
+            ch = channels.get(rec.get("channel_id"), {})
+            if ch.get("recording_id") == rec_id:
+                ch["recording_id"] = None
+            _save_state()
+        raise
     except Exception as exc:
         rec = recordings.get(rec_id)
         if rec is None:
@@ -2164,7 +2194,16 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         _save_state()
         return True
 
-    if defer_start():
+    def start_released():
+        if not rec.get("stopping") and channels.get(rec["channel_id"]) is ch and ch.get("recording_id") == rec_id:
+            return False
+        rec.update(status="completed", ended_at=time.time())
+        if ch.get("recording_id") == rec_id:
+            ch["recording_id"] = None
+        _save_state()
+        return True
+
+    if start_released() or defer_start():
         return
     quality      = rec.get("quality") or settings["default_quality"]
     fmt          = rec.get("format")  or settings["default_format"]
@@ -2221,6 +2260,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         # Streamlink video path, while keeping yt-dlp for viewer sampling.
         if capture_engine == "yt-dlp":
             alternate = await _probe_tiktok_streamlink(url, proxy, cookie_path, handoff=True)
+            if start_released():
+                return
             if alternate and alternate.get("live_check_refused"):
                 # A refusal is not a reason to try another engine.
                 _monitor_note_refusal(rec["channel_id"], ch)
@@ -2301,7 +2342,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
 
     # Provider resolution can await. Recheck just before synchronous capture
     # preparation and spawn; once spawn is invoked, let that attempt finish.
-    if defer_start():
+    if start_released() or defer_start():
         return
     if not _space_available():
         rec.update(status="error", ended_at=time.time(), error="Free disk space below recording reserve")
@@ -2475,6 +2516,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     rec["log"]        = ["[StreamRec] Using Streamlink TikTok fallback; selecting a browser-compatible video rendition when available."] if capture_engine == "streamlink" else []
     used_resolved_video = resolved_video is not None
     size_task         = None
+    stop_task         = None
     proc              = None
     duration_task     = None
     file_captured     = False  # pre-init so `finally` can read it even if we fail early
@@ -2537,6 +2579,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             **_subprocess_kwargs(),
         )
         rec["pid"] = proc.pid
+        stop_task = asyncio.create_task(_watch_capture_stop(proc, rec))
         if resolved_video is not None:
             try:
                 proc.stdin.write(json.dumps(resolved_video).encode())
@@ -2545,7 +2588,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 proc.stdin.close()
                 resolved_video = None
         # Race: stop was requested between starting and pid assignment — kill now.
-        if rec.get("stopping"):
+        if rec.get("stopping") and proc.returncode is None:
             _kill_proc(proc.pid, force=False)
 
         async def _poll_size():
@@ -2713,10 +2756,11 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
 
     finally:
         _finalizing_ids.add(rec_id)
-        if size_task:
-            size_task.cancel()
-        if duration_task:
-            duration_task.cancel()
+        background = [task for task in (size_task, duration_task, stop_task) if task is not None]
+        for task in background:
+            task.cancel()
+        if background:
+            await asyncio.gather(*background, return_exceptions=True)
         # Make sure we never leave an orphaned recorder subprocess running
         if proc is not None and proc.returncode is None:
             try:

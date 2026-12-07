@@ -33,6 +33,67 @@ class TransactionalStoreTests(unittest.TestCase):
             self.assertEqual(path.read_text(),'invalid JSON')
 
 class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_silent_capture_stop_escalates_once(self):
+        from types import SimpleNamespace
+        proc=SimpleNamespace(pid=12345,returncode=None)
+        rec={'stopping':True,'log':[]}
+        with patch.object(main,'_CAPTURE_STOP_GRACE',.01),patch.object(main,'_kill_proc') as kill:
+            await asyncio.wait_for(main._watch_capture_stop(proc,rec),1)
+        kill.assert_called_once_with(12345,force=True)
+        self.assertIn('grace period',rec['log'][0])
+        self.assertTrue(rec['stopping'])
+
+    async def test_watchdog_never_signals_exited_child(self):
+        from types import SimpleNamespace
+        proc=SimpleNamespace(pid=12345,returncode=None)
+        rec={'stopping':True,'log':[]}
+        with patch.object(main,'_CAPTURE_STOP_GRACE',.01),patch.object(main,'_kill_proc') as kill:
+            task=asyncio.create_task(main._watch_capture_stop(proc,rec))
+            await asyncio.sleep(.02);proc.returncode=0
+            await asyncio.wait_for(task,1)
+        kill.assert_not_called()
+
+    @unittest.skipUnless(__import__('sys').platform.startswith('linux'),'POSIX process group fixture')
+    async def test_silent_real_child_ignoring_graceful_stop_is_reaped(self):
+        import sys
+        proc=await asyncio.create_subprocess_exec(sys.executable,'-c',
+            'import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);print("ready",flush=True);time.sleep(20)',
+            stdout=asyncio.subprocess.PIPE,**main._subprocess_kwargs())
+        rec={'id':'fixture','pid':proc.pid,'log':[]}
+        try:
+            self.assertEqual(await asyncio.wait_for(proc.stdout.readline(),2),b'ready\n')
+            main._stop_rec(rec)
+            with patch.object(main,'_CAPTURE_STOP_GRACE',.01):
+                await asyncio.wait_for(main._watch_capture_stop(proc,rec),1)
+            await asyncio.wait_for(proc.wait(),2)
+            self.assertIsNotNone(proc.returncode)
+            self.assertIn('grace period',rec['log'][0])
+        finally:
+            if proc.returncode is None:
+                proc.kill();await proc.wait()
+
+    async def test_cancelled_provider_start_releases_only_owned_pointer(self):
+        rec={'id':'r','channel_id':'c','url':'https://www.bigo.tv/fixture','status':'starting'}
+        channel={'id':'c','recording_id':'r'}
+        async def blocked(*args,**kwargs):
+            await asyncio.Event().wait()
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{'c':channel}), \
+             patch.object(main,'_cookie_snapshot',return_value=__import__('contextlib').nullcontext('')), \
+             patch.object(main,'_run_recording',side_effect=blocked),patch.object(main,'_save_state') as save:
+            task=asyncio.create_task(main.run_recording('r'));await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):await task
+        self.assertEqual(rec['status'],'error')
+        self.assertIsNone(channel['recording_id']);save.assert_called_once()
+
+    async def test_already_stopped_start_never_calls_provider(self):
+        rec={'id':'r','channel_id':'c','url':'https://www.bigo.tv/fixture','status':'starting','stopping':True}
+        channel={'id':'c','recording_id':'r'}
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{'c':channel}), \
+             patch.object(main,'_bigo_info',AsyncMock()) as probe,patch.object(main,'_save_state'):
+            await main._run_recording('r')
+        probe.assert_not_awaited();self.assertIsNone(channel['recording_id']);self.assertEqual(rec['status'],'completed')
+
     async def test_timed_out_media_child_is_reaped(self):
         proc=await asyncio.create_subprocess_exec(__import__('sys').executable,'-c','import time;time.sleep(30)')
         with self.assertRaises(asyncio.TimeoutError):await main._wait_media_process(proc,0.05)
