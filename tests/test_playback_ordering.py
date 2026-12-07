@@ -1,5 +1,7 @@
 """Conditional playback writes are atomic with the authoritative snapshot."""
 import asyncio
+import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,7 +24,8 @@ class PlaybackOrderingTests(unittest.IsolatedAsyncioTestCase):
                   'platform':'Bigo','url':'https://www.bigo.tv/fixture','account_username':'fixture'}
         for name,value in [('RECORDINGS_DIR',self.root),('STATE_FILE',self.root/'state.json'),
                            ('recordings',{'fixture':self.rec}),('channels',{}),('settings',{}),
-                           ('_backup_busy',set()),('_state_load_failed',False)]:
+                           ('_backup_busy',set()),('_state_load_failed',False),
+                           ('_save_state_pending',False),('_save_state_task',None),('_state_export_current',False)]:
             p=patch.object(main,name,value);p.start();self.addCleanup(p.stop)
 
     async def write(self, seconds, **kwargs):
@@ -94,3 +97,69 @@ class PlaybackOrderingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(main.HTTPException) as error:
             await self.write(20,expected_revision=0)
         self.assertEqual(error.exception.status_code,409)
+
+    async def test_cas_flushes_other_pending_metadata_without_losing_later_saves(self):
+        self.assertTrue(main._save_state_sync(durable=True))
+        main.settings['fixture_setting']='pending'
+        self.rec['tags']=['pending annotation']
+        main._save_state()
+        task=main._save_state_task
+        try:
+            self.assertTrue(main._save_state_pending)
+            await self.write(25,expected_revision=0)
+            snapshot=state_store.load(main.STATE_FILE)
+            self.assertEqual(snapshot['settings']['fixture_setting'],'pending')
+            self.assertEqual(snapshot['recordings']['fixture']['tags'],['pending annotation'])
+            self.assertEqual(snapshot['recordings']['fixture']['playback_revision'],1)
+            self.assertEqual(json.loads(main.STATE_FILE.read_text()),snapshot)
+            self.assertTrue(main._save_state_pending)
+            self.assertIs(main._save_state_task,task)
+            main.settings['fixture_setting']='later'
+            main._save_state()
+            with patch('main.asyncio.sleep',return_value=None):
+                await task
+            snapshot=state_store.load(main.STATE_FILE)
+            self.assertEqual(snapshot['settings']['fixture_setting'],'later')
+            self.assertEqual(snapshot['recordings']['fixture']['playback_revision'],1)
+            self.assertEqual(json.loads(main.STATE_FILE.read_text()),snapshot)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+
+    async def test_real_sqlite_transaction_abort_preserves_pending_changes_and_export(self):
+        await self.write(25,expected_revision=0)
+        before=state_store.load(main.STATE_FILE)
+        old_export=main.STATE_FILE.read_bytes()
+        main.settings['fixture_setting']='pending'
+        with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+            db.execute("""CREATE TRIGGER fail_playback BEFORE UPDATE ON entities
+                WHEN NEW.kind='recordings' BEGIN SELECT RAISE(ABORT,'fixture failure'); END""")
+        with self.assertRaises(main.HTTPException) as error:
+            await self.write(65,expected_revision=1)
+        self.assertEqual(error.exception.status_code,507)
+        self.assertEqual(self.rec,before['recordings']['fixture'])
+        self.assertEqual(main.settings['fixture_setting'],'pending')
+        self.assertEqual(state_store.load(main.STATE_FILE),before)
+        self.assertEqual(main.STATE_FILE.read_bytes(),old_export)
+        with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+            db.execute('DROP TRIGGER fail_playback')
+        self.assertEqual((await self.write(65,expected_revision=1))['playback_revision'],2)
+        self.assertEqual(state_store.load(main.STATE_FILE)['settings']['fixture_setting'],'pending')
+
+    async def test_partial_committed_export_failure_keeps_old_export_then_repairs(self):
+        await self.write(25,expected_revision=0)
+        old_export=main.STATE_FILE.read_bytes()
+        def fail_after_partial_write(state_file,out,*,saved):
+            out.write('{"partial":')
+            raise OSError('fixture export failure')
+        with patch.object(state_store,'write_snapshot_json',side_effect=fail_after_partial_write):
+            result=await self.write(65,expected_revision=1)
+        self.assertEqual(result['playback_revision'],2)
+        self.assertEqual(main.STATE_FILE.read_bytes(),old_export)
+        self.assertFalse(main._state_export_current)
+        self.assertEqual(list(self.root.glob('.state-export-*')),[])
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['fixture'],self.rec)
+        self.assertTrue(main._save_state_sync(durable=True))
+        self.assertTrue(main._state_export_current)
+        self.assertEqual(json.loads(main.STATE_FILE.read_text()),state_store.load(main.STATE_FILE))

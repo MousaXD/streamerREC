@@ -1,5 +1,7 @@
 """A full logical snapshot must not rewrite unchanged historical rows."""
 import sqlite3
+import io
+import json
 import tempfile
 import tracemalloc
 import unittest
@@ -9,6 +11,35 @@ import state_store
 
 
 class SnapshotWriteEfficiencyTests(unittest.TestCase):
+    def test_committed_export_reuses_payloads_and_preserves_legacy_ascii(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            snapshot = {'channels': {'قناة': {'name': '日本語\n"quoted"'}},
+                        'settings': {'tag': '\x7f café 😀 \\u1234'},
+                        'recordings': {'r': {'viewer_samples': [{'seconds': 1, 'viewers': 0}],
+                                             'tags': ['é', '😀'], 'nested': {'ключ': None}}}}
+            saved = state_store.save(path, snapshot)
+            out = io.StringIO()
+            state_store.write_snapshot_json(path, out, saved=saved)
+            exported = out.getvalue().encode('ascii')
+            self.assertEqual(json.loads(exported), snapshot)
+            self.assertEqual(state_store.load(path), snapshot)
+            path.write_bytes(exported)
+            legacy = path.with_name('legacy.json')
+            legacy.write_bytes(exported)
+            self.assertEqual(state_store.load(legacy), snapshot)
+
+    def test_export_rejects_changed_snapshot_revision_before_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            saved = state_store.save(path, {'channels': {}, 'settings': {}, 'recordings': {}})
+            with sqlite3.connect(path.with_suffix('.sqlite3')) as db:
+                db.execute('UPDATE revisions SET saved=?', (saved+1,))
+            out = io.StringIO()
+            with self.assertRaisesRegex(ValueError, 'revision changed'):
+                state_store.write_snapshot_json(path, out, saved=saved)
+            self.assertEqual(out.getvalue(), '')
+
     def test_large_snapshot_does_not_duplicate_all_serialized_payloads(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.json'

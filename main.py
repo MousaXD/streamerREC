@@ -804,7 +804,7 @@ def _write_state_json(out, data):
     out.write("\n}\n")
 
 
-def _export_state_json(data, *, durable):
+def _export_state_json(data, *, durable, saved=None):
     # A private, unique temporary file avoids following an existing .tmp
     # symlink and leaves the previous compatibility export intact on failure.
     tmp = None
@@ -812,7 +812,10 @@ def _export_state_json(data, *, durable):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_FILE.parent,
                                          prefix=".state-export-", delete=False) as out:
             tmp = Path(out.name)
-            _write_state_json(out, data)
+            if saved is None:
+                _write_state_json(out, data)
+            else:
+                state_store.write_snapshot_json(STATE_FILE, out, saved=saved)
             if durable:
                 out.flush()
                 os.fsync(out.fileno())
@@ -856,14 +859,14 @@ def _save_state_sync(*, durable=False, signer_append=None):
             saved_settings[_MAINTENANCE_KEY] = dict(_maintenance_state)
         data = {"channels": saved_channels, "settings": saved_settings, "recordings": saved_recordings}
         if signer_append is None:
-            state_store.save(STATE_FILE, data)
+            saved = state_store.save(STATE_FILE, data)
         else:
-            state_store.save(STATE_FILE, data, signer_append=signer_append)
+            saved = state_store.save(STATE_FILE, data, signer_append=signer_append)
     except Exception as e:
         logger.warning("Failed to commit SQLite state: %s", e)
         return False
     try:
-        _export_state_json(data, durable=durable)
+        _export_state_json(data, durable=durable, saved=saved)
         _state_export_current = True
     except Exception as e:
         # SQLite is already committed. Returning False would cause callers to

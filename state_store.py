@@ -61,7 +61,9 @@ def _save_snapshot(db, data):
             ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload
             WHERE entities.payload != excluded.payload''',
                        ((kind, str(key), _encode(value)) for key,value in entities.items()))
-    db.execute('INSERT OR REPLACE INTO revisions VALUES(1,?)', (time.time(),))
+    saved = time.time()
+    db.execute('INSERT OR REPLACE INTO revisions VALUES(1,?)', (saved,))
+    return saved
 
 def _append_signer_events(db, data, append):
     rid, previous_revision, rows = append
@@ -102,7 +104,7 @@ def save(state_file, data, *, signer_append=None):
     with connect(state_file) as db:
         # Acquire the writer lock before reading the previous snapshot IDs.
         db.execute('BEGIN IMMEDIATE')
-        _save_snapshot(db, data)
+        saved = _save_snapshot(db, data)
         if signer_append is not None:
             _append_signer_events(db,data,signer_append)
         # Match the lifecycle of the recording; do not retain orphaned events.
@@ -111,6 +113,44 @@ def save(state_file, data, *, signer_append=None):
             (SELECT 1 FROM entities e WHERE e.kind='recordings' AND e.id=j.recording_id))""")
         db.execute("""DELETE FROM signer_event_journals WHERE NOT EXISTS
             (SELECT 1 FROM entities e WHERE e.kind='recordings' AND e.id=signer_event_journals.recording_id)""")
+    return saved
+
+
+def write_snapshot_json(state_file, out, *, saved):
+    """Stream the committed payloads into an ASCII legacy JSON export.
+
+    Reuse SQLite's JSON encoding rather than serializing the entire library
+    twice. A read transaction keeps the revision and all rows consistent.
+    The caller owns the temporary file, fsync and atomic publication.
+    """
+    path = Path(state_file).with_suffix('.sqlite3')
+    if path.is_symlink():
+        raise OSError('Unsafe database path')
+    db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=5)
+    try:
+        db.execute('BEGIN')
+        if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
+            raise ValueError('Snapshot revision changed before export')
+        out.write('{')
+        for section_index, kind in enumerate(('channels', 'settings', 'recordings')):
+            if section_index:
+                out.write(',')
+            out.write('\n'+json.dumps(kind)+':{')
+            rows = db.execute('SELECT id,payload FROM entities WHERE kind=?', (kind,))
+            for row_index, (key, payload) in enumerate(rows):
+                if row_index:
+                    out.write(',')
+                # Non-ASCII characters can occur only inside JSON strings in
+                # our encoded payloads. Preserve legacy ASCII escaping without
+                # reparsing or reserializing ASCII-only history.
+                if not payload.isascii() or '\x7f' in payload:
+                    payload = re.sub(r'[^\x00-\x7e]+', lambda m: json.dumps(m.group())[1:-1], payload)
+                out.write('\n'+json.dumps(key)+':')
+                out.write(payload)
+            out.write('\n}')
+        out.write('\n}\n')
+    finally:
+        db.close()
 
 
 def signer_event_page(state_file, rid, room, start, revision, count, offset, limit):
