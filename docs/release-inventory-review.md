@@ -14,7 +14,7 @@ All existing license, reachable-source privacy and no-cost review gates remain.
    not a security clearance. Record the exact reviewed bytes:
 
    ```sh
-   python3 scripts/verify_release_evidence.py --reviewed "$INVENTORY_DIR" --revision "$REVIEWED_SHA"
+   python3 scripts/verify_release_evidence.py --require-native --reviewed "$INVENTORY_DIR" --revision "$REVIEWED_SHA"
    ```
 
    This prints the length-framed, domain-separated SHA-256 of the four inventory
@@ -31,7 +31,14 @@ All existing license, reachable-source privacy and no-cost review gates remain.
    signer lock/executable hashes must equal the reviewed evidence. New Python
    image inventories also bind the exact interpreter and selected loaded native
    extension file hashes; backported wheel changes may leave version banners
-   identical. These hashes do not establish the entire dynamic-library closure.
+   identical. New inventory bundles must also bind selected actually mapped
+   libc, libpython, libcrypto, libssl, SQLite and zlib files (and system zstd
+   when mapped); mapped device/inode, regular type and bounded stable bytes
+   are verified inside the isolated Linux image. A system zstd hash does not
+   identify or fix the separately statically bundled curl-cffi zstd. These
+   hashes do not establish the entire dynamic-library closure. Historical
+   schema-1 inventories can still be inspected without `--require-native`,
+   but the current manual publication workflow requires the new evidence.
    The expected
    OCI labels change local image IDs, so the comparison does not equate those
    IDs or prove all image layers reproducible. Any observed drift, even a newly

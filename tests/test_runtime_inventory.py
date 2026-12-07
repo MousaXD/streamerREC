@@ -57,6 +57,7 @@ class RuntimeInventoryTests(unittest.TestCase):
                         json.dumps([['pip', '26.3']]),
                     ]), patch.object(audit, 'native_python_inventory', return_value={'python': '3.12.16'}) as native, \
                     patch.object(audit, 'native_python_file_inventory', return_value={'python': '1' * 64}) as native_files, \
+                    patch.object(audit, 'native_linked_library_inventory', return_value={'libc': '2' * 64}) as linked, \
                     patch.object(audit, 'digest_files', return_value=expected) as digest:
                 report = audit.inspect(kind, identity, revision)
                 read.assert_called_once_with(revision, source)
@@ -69,6 +70,8 @@ class RuntimeInventoryTests(unittest.TestCase):
                 self.assertEqual(report['native_runtime_versions'], {'python': '3.12.16'})
                 native_files.assert_called_once_with(identity)
                 self.assertEqual(report['native_runtime_file_sha256'], {'python': '1' * 64})
+                linked.assert_called_once_with(identity)
+                self.assertEqual(report['native_linked_library_sha256'], {'libc': '2' * 64})
             with self.subTest(kind=kind, wrong_hash=True), \
                     patch.object(audit.images, 'revision', return_value=revision), \
                     patch.object(audit.images, 'git', return_value=revision.encode()), \
@@ -143,3 +146,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         for invalid in ({}, {**base, 'python': '/private/path'}, {**base, 'extra': 'a' * 64}):
             with patch.object(audit, 'in_image', return_value=json.dumps(invalid)), self.assertRaises(ValueError):
                 audit.native_python_file_inventory(identity)
+
+    def test_mapped_library_identities_are_bounded_and_require_expected_components(self):
+        identity='sha256:'+'1'*64
+        base={k:'a'*64 for k in ('libc','libcrypto','libssl','libpython','libsqlite3','libz')}
+        for expected in (base,{**base,'libzstd':'b'*64}):
+            with patch.object(audit,'in_image',return_value=json.dumps(expected)) as probe:
+                self.assertEqual(audit.native_linked_library_inventory(identity),expected)
+                self.assertIn('/proc/self/maps',probe.call_args.args[4])
+        for invalid in ({}, {**base,'libssl':'bad'}, {**base,'private/path':'a'*64},
+                        {k:v for k,v in base.items() if k!='libcrypto'}):
+            with patch.object(audit,'in_image',return_value=json.dumps(invalid)),self.assertRaises(ValueError):
+                audit.native_linked_library_inventory(identity)

@@ -199,6 +199,64 @@ print(json.dumps(result))
     return result
 
 
+def native_linked_library_inventory(image):
+    """Hash selected libraries actually mapped by the canonical Python runtime.
+
+    Extension hashes alone do not bind dynamically linked crypto/SQLite/zlib
+    code. This Linux image-only probe exports public component names, not paths.
+    Static libraries (e.g. curl-cffi's bundled zstd) remain separate evidence.
+    """
+    probe = '''import hashlib, json, os, pathlib, re, ssl, sqlite3, stat, zlib
+patterns = {'libc': r'libc\\.so\\.6', 'libcrypto': r'libcrypto\\.so\\.3',
+            'libssl': r'libssl\\.so\\.3', 'libpython': r'libpython3\\.12\\.so\\.1\\.0',
+            'libsqlite3': r'libsqlite3\\.so\\.0(?:\\.[0-9]+)*',
+            'libz': r'libz\\.so\\.1(?:\\.[0-9]+)*',
+            'libzstd': r'libzstd\\.so\\.1(?:\\.[0-9]+)*'}
+mapped = {}
+with open('/proc/self/maps', encoding='utf-8') as stream:
+    for i, line in enumerate(stream):
+        if i >= 4096: raise ValueError('Too many mappings')
+        fields = line.rstrip('\\n').split(None, 5)
+        if len(fields) != 6 or not fields[5].startswith('/'): continue
+        path = pathlib.Path(fields[5].removesuffix(' (deleted)'))
+        for name, pattern in patterns.items():
+            if not re.fullmatch(pattern,path.name): continue
+            if fields[5].endswith(' (deleted)'): raise ValueError('Deleted native mapping')
+            device = tuple(int(p,16) for p in fields[3].split(':'))
+            entry = (path, device, int(fields[4]))
+            if name in mapped and mapped[name] != entry: raise ValueError('Ambiguous native mapping')
+            mapped[name] = entry
+required = set(patterns)-{'libzstd'}
+if not required <= set(mapped): raise ValueError('Missing expected mapped libraries')
+result = {}
+total = 0
+for name, (path, device, inode) in mapped.items():
+    with path.open('rb') as stream:
+        before = os.fstat(stream.fileno())
+        identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        total += before.st_size
+        if ((os.major(before.st_dev),os.minor(before.st_dev)) != device or before.st_ino != inode
+                or not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 64*1024*1024
+                or total > 128*1024*1024): raise ValueError('Invalid mapped native artifact')
+        digest = hashlib.sha256()
+        remaining = before.st_size
+        while remaining:
+            block = stream.read(min(1024*1024,remaining))
+            if not block: raise ValueError('Incomplete mapped native artifact')
+            digest.update(block); remaining -= len(block)
+        if stream.read(1) or identity(before) != identity(os.fstat(stream.fileno())):
+            raise ValueError('Mapped native artifact changed')
+        result[name] = digest.hexdigest()
+print(json.dumps(result))
+'''
+    result = json.loads(in_image(image, 'python', '-B', '-c', probe))
+    required = {'libc','libcrypto','libssl','libpython','libsqlite3','libz'}
+    if (not isinstance(result,dict) or not required <= set(result) <= required | {'libzstd'}
+            or any(not isinstance(v,str) or not SHA.fullmatch(v) for v in result.values())):
+        raise ValueError('Invalid mapped library identity')
+    return result
+
+
 def rust_inventory(lock):
     entries = tomllib.loads(lock)['package']
     if not entries or len(entries) > MAX_PACKAGES:
@@ -272,6 +330,7 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         queries.add(package('PyPI', 'yt-dlp', version[1].decode()))
         report['native_runtime_versions'] = native_python_inventory(image, recorder=True)
         report['native_runtime_file_sha256'] = native_python_file_inventory(image, recorder=True)
+        report['native_linked_library_sha256'] = native_linked_library_inventory(image)
     elif kind == 'signer':
         builder = immutable_id(builder or '')
         lock = images.source(revision, 'signer/Cargo.lock')
@@ -295,6 +354,7 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         queries |= python_inventory(raw)
         report['native_runtime_versions'] = native_python_inventory(image)
         report['native_runtime_file_sha256'] = native_python_file_inventory(image)
+        report['native_linked_library_sha256'] = native_linked_library_inventory(image)
     else:
         raise ValueError('Unknown image kind')
     report['public_package_versions'] = sorted(queries)

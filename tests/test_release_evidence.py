@@ -116,3 +116,27 @@ class ReleaseEvidenceTests(unittest.TestCase):
         self.write(self.actual, row)
         with self.assertRaisesRegex(ValueError, 'Duplicate public package'):
             self.compare()
+
+    def test_new_publication_requires_native_versions_extensions_and_mapped_libraries(self):
+        with self.assertRaisesRegex(ValueError,'native artifact'):
+            gate.load_bundle(self.reviewed,REVISION,require_native=True)
+        for kind in ('recorder','ingress','egress'):
+            row=report(kind)
+            keys=('python','ssl_extension','sqlite_extension','zlib_extension')
+            versions={'python':'3.12.16','python_ssl':'OpenSSL 3.5.10','python_sqlite':'3.46.1','python_zlib':'1.3.1'}
+            if kind=='recorder':
+                keys+=('curl_cffi_extension','lxml_etree_extension')
+                versions.update(curl_cffi='libcurl/8.23.0 zstd/1.5.7',lxml_libxml='2.14.6',lxml_libxslt='1.1.43')
+            row['native_runtime_versions']=versions
+            row['native_runtime_file_sha256']={k:'a'*64 for k in keys}
+            row['native_linked_library_sha256']={k:'b'*64 for k in ('libc','libcrypto','libssl','libpython','libsqlite3','libz')}
+            self.write(self.reviewed,row);self.write(self.actual,row)
+        digest=gate.load_bundle(self.reviewed,REVISION,require_native=True)[1]
+        gate.compare(self.reviewed,self.actual,REVISION,digest,require_native=True)
+        row=json.loads((self.actual/'recorder-inventory.json').read_text())
+        row['native_linked_library_sha256']['libcrypto']='d'*64;self.write(self.actual,row)
+        with self.assertRaisesRegex(ValueError,'differs'):
+            gate.compare(self.reviewed,self.actual,REVISION,digest,require_native=True)
+        del row['native_linked_library_sha256']['libcrypto'];self.write(self.actual,row)
+        with self.assertRaisesRegex(ValueError,'mapped native library'):
+            gate.compare(self.reviewed,self.actual,REVISION,digest,require_native=True)

@@ -39,7 +39,7 @@ def read_json(path):
     return json.loads(raw, object_pairs_hook=unique), raw
 
 
-def validate(row, kind, revision):
+def validate(row, kind, revision, *, require_native=False):
     if (not isinstance(row, dict) or type(row.get('schema')) is not int
             or row['schema'] != 1 or row.get('kind') != kind
             or row.get('revision') != revision
@@ -72,14 +72,29 @@ def validate(row, kind, revision):
     if (not isinstance(files, dict) or not required <= set(files)
             or any(not HASH.fullmatch(str(v)) for v in files.values())):
         raise ValueError('Missing verified file identity')
-    if 'native_runtime_file_sha256' in row:
-        native = row['native_runtime_file_sha256']
+    if 'native_runtime_file_sha256' in row or (require_native and kind != 'signer'):
+        native = row.get('native_runtime_file_sha256')
         keys = {'python', 'ssl_extension', 'sqlite_extension', 'zlib_extension'}
         if kind == 'recorder':
             keys.update(('curl_cffi_extension', 'lxml_etree_extension'))
         if (kind == 'signer' or not isinstance(native, dict) or set(native) != keys
                 or any(not isinstance(value, str) or not HASH.fullmatch(value) for value in native.values())):
             raise ValueError('Incomplete native artifact identity')
+    if 'native_runtime_versions' in row or (require_native and kind != 'signer'):
+        native = row.get('native_runtime_versions')
+        keys = {'python','python_ssl','python_sqlite','python_zlib'}
+        if kind == 'recorder':
+            keys.update(('curl_cffi','lxml_libxml','lxml_libxslt'))
+        if (kind == 'signer' or not isinstance(native,dict) or set(native) != keys
+                or any(not isinstance(v,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._+:/()-]{0,511}',v)
+                       for v in native.values())):
+            raise ValueError('Incomplete native version identity')
+    if 'native_linked_library_sha256' in row or (require_native and kind != 'signer'):
+        native = row.get('native_linked_library_sha256')
+        required = {'libc','libcrypto','libssl','libpython','libsqlite3','libz'}
+        if (kind == 'signer' or not isinstance(native,dict) or not required <= set(native) <= required | {'libzstd'}
+                or any(not isinstance(v,str) or not HASH.fullmatch(v) for v in native.values())):
+            raise ValueError('Incomplete mapped native library identity')
     if kind == 'signer':
         built = row.get('builder_file_sha256')
         if (not IMAGE.fullmatch(str(row.get('builder_image_id', '')))
@@ -106,24 +121,24 @@ def validate(row, kind, revision):
         matched.add(ident)
 
 
-def load_bundle(directory, revision):
+def load_bundle(directory, revision, *, require_native=False):
     if not REV.fullmatch(revision):
         raise ValueError('Exact reviewed revision required')
     reports, digest = {}, hashlib.sha256()
     for kind in KINDS:
         row, raw = read_json(directory / (kind + '-inventory.json'))
-        validate(row, kind, revision)
+        validate(row, kind, revision, require_native=require_native)
         reports[kind] = row
         # Domain-separated, length-framed exact bytes, including image IDs.
         digest.update(kind.encode('ascii') + b'\0' + len(raw).to_bytes(8, 'big') + raw)
     return reports, digest.hexdigest()
 
 
-def compare(reviewed, actual, revision, approved):
-    prior, digest = load_bundle(reviewed, revision)
+def compare(reviewed, actual, revision, approved, *, require_native=False):
+    prior, digest = load_bundle(reviewed, revision, require_native=require_native)
     if not HASH.fullmatch(approved) or approved != digest:
         raise ValueError('Reviewed inventory bundle digest mismatch')
-    current, current_digest = load_bundle(actual, revision)
+    current, current_digest = load_bundle(actual, revision, require_native=require_native)
     for kind in KINDS:
         # OCI publication labels legitimately change image IDs. Compare all
         # observed evidence except image IDs; no claim of full layer equality.
@@ -142,12 +157,14 @@ def main():
     parser.add_argument('--revision', required=True)
     parser.add_argument('--actual', type=Path)
     parser.add_argument('--approved-digest')
+    parser.add_argument('--require-native', action='store_true', help='Require selected mapped libraries and native identities in new review bundles')
     args = parser.parse_args()
     try:
         if args.actual is None and args.approved_digest is None:
-            print(load_bundle(args.reviewed, args.revision)[1])
+            print(load_bundle(args.reviewed, args.revision, require_native=args.require_native)[1])
         elif args.actual is not None and args.approved_digest is not None:
-            print(json.dumps(compare(args.reviewed, args.actual, args.revision, args.approved_digest), sort_keys=True))
+            print(json.dumps(compare(args.reviewed, args.actual, args.revision, args.approved_digest,
+                                     require_native=args.require_native), sort_keys=True))
         else:
             raise ValueError('Actual bundle and approved digest must be supplied together')
     except (ValueError, OSError, TypeError, RecursionError) as error:
