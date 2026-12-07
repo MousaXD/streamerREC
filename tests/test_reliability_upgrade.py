@@ -393,6 +393,52 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(b''.join([chunk async for chunk in response.body_iterator]),raw[10:20])
             with self.assertRaises(main.HTTPException):await main._backup_preview(rec,SimpleNamespace(headers={'range':'bytes=100-110'}))
 
+    async def test_backup_stream_retries_only_explicit_busy_with_response_wide_budget(self):
+        import base64
+        from types import SimpleNamespace
+        size = 2 * 512 * 1024 + 1
+        rec = {'id':'r','status':'completed','filename':'fixture.mp4','backup':{'destination':'/mnt/fixture','bytes':size}}
+        ref = rec['backup']; calls = []; delays = []; failures = {0:1, 512*1024:1, 1024*1024:1}
+        async def read(op, **kw):
+            self.assertEqual(op, 'read_range')
+            self.assertIs(kw['ref'], ref)
+            offset = kw['offset']; calls.append(offset)
+            if failures[offset]:
+                failures[offset] -= 1
+                raise RuntimeError('Backup playback busy; retry')
+            return {'data':base64.b64encode(b'x'*kw['count']).decode()}
+        async def sleep(delay): delays.append(delay)
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}), \
+             patch.object(main,'call_backup',side_effect=read),patch.object(main.asyncio,'sleep',side_effect=sleep):
+            response = await main._backup_preview(rec,SimpleNamespace(headers={}))
+            self.assertEqual(len(await anext(response.body_iterator)),512*1024)
+            self.assertEqual(len(await anext(response.body_iterator)),512*1024)
+            with self.assertRaisesRegex(RuntimeError,'busy'):
+                await anext(response.body_iterator)
+            self.assertEqual(calls,[0,0,512*1024,512*1024,1024*1024])
+            self.assertEqual(delays,[.5,1.5])
+
+    async def test_backup_retry_rechecks_policy_and_never_retries_ambiguous_failure(self):
+        from types import SimpleNamespace
+        rec = {'id':'r','status':'completed','filename':'fixture.mp4','backup':{'destination':'/mnt/fixture','bytes':4}}
+        ref = rec['backup']; request=SimpleNamespace(headers={})
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}):
+            for error in ('Host backup worker is unavailable or timed out','Backup checksum mismatch'):
+                with patch.object(main,'call_backup',AsyncMock(side_effect=RuntimeError(error))) as call:
+                    with self.assertRaises(main.HTTPException):await main._backup_preview(rec,request)
+                    self.assertEqual(call.await_count,1)
+            async def changed(delay): rec['backup']={**ref}
+            with patch.object(main,'call_backup',AsyncMock(side_effect=RuntimeError('Backup playback busy; retry'))) as call, \
+                 patch.object(main.asyncio,'sleep',side_effect=changed):
+                with self.assertRaises(main.HTTPException):await main._backup_preview(rec,request)
+                self.assertEqual(call.await_count,1)
+            rec['backup']=ref
+            with patch.object(main,'call_backup',AsyncMock(side_effect=RuntimeError('Backup playback busy; retry'))) as call, \
+                 patch.object(main.asyncio,'sleep',AsyncMock()):
+                with self.assertRaises(main.HTTPException) as error:await main._backup_preview(rec,request)
+                self.assertEqual(call.await_count,3)
+                self.assertEqual(error.exception.headers['Retry-After'],'2')
+
     async def test_mounted_quick_playback_never_falls_back_to_full_video_check(self):
         import base64
         from types import SimpleNamespace

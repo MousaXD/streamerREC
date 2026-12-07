@@ -80,6 +80,7 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
             ("_save_state_pending", False),
             ("_save_state_task", None),
             ("_state_export_current", False),
+            ("_state_load_failed", False),
         ):
             patcher = patch.object(main, name, value)
             patcher.start()
@@ -203,3 +204,54 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sleep.await_count, 2)
         self.assertEqual([s["seconds"] for s in self.persisted_samples()], [0, 30, 60, 90])
         self.assertFalse(main._save_state_pending)
+
+    async def test_transient_commit_and_export_failure_retry_latest_dirty_state(self):
+        self.assertTrue(main._save_state_sync())
+        original_save=state_store.save; original_export=main._export_state_json
+        delays=[]; commits=0; exports=0
+        def save(*args,**kw):
+            nonlocal commits
+            commits+=1
+            if commits==1:raise OSError('fixture temporary storage failure')
+            return original_save(*args,**kw)
+        def export(*args,**kw):
+            nonlocal exports
+            exports+=1
+            if exports==1:raise OSError('fixture temporary export failure')
+            return original_export(*args,**kw)
+        async def sleep(delay):
+            delays.append(delay)
+            if len(delays)==2:self.sample(30)
+        with patch.object(state_store,'save',side_effect=save),patch.object(main,'_export_state_json',side_effect=export), \
+             patch.object(main.asyncio,'sleep',side_effect=sleep):
+            self.sample(0)
+            await main._save_state_task
+        self.assertEqual(delays,[2,4,8])
+        self.assertEqual(commits,3)
+        self.assertEqual(exports,2)
+        self.assertEqual([s['seconds'] for s in self.persisted_samples()],[0,30])
+        self.assertEqual(json.loads(self.path.read_text()),state_store.load(self.path))
+        self.assertFalse(main._save_state_pending)
+
+    async def test_persistent_failure_is_bounded_and_dirty_state_retries_on_next_update(self):
+        self.assertTrue(main._save_state_sync())
+        with patch.object(main.asyncio,'sleep') as sleep,patch.object(state_store,'save',side_effect=OSError('fixture full disk')) as save:
+            self.sample(0)
+            await main._save_state_task
+            self.assertEqual(save.call_count,5)
+            self.assertEqual([c.args[0] for c in sleep.await_args_list],[2,4,8,16,32])
+            self.assertTrue(main._save_state_pending)
+            self.assertEqual(self.persisted_samples(),[])
+        with patch.object(main.asyncio,'sleep'):
+            self.sample(30)
+            await main._save_state_task
+        self.assertEqual([s['seconds'] for s in self.persisted_samples()],[0,30])
+        self.assertFalse(main._save_state_pending)
+
+    async def test_unreadable_state_is_not_retried_or_replaced(self):
+        with patch.object(main,'_state_load_failed',True),patch.object(main.asyncio,'sleep'), \
+             patch.object(main,'_save_state_sync') as save:
+            self.sample(0)
+            await main._save_state_task
+            save.assert_not_called()
+        self.assertFalse(self.path.exists())

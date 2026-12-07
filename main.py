@@ -560,10 +560,28 @@ def _schedule_save_state():
 async def _debounced_save():
     """Flush within one coalescing window even during continuous writes."""
     global _save_state_pending
+    delay = 2
+    failures = 0
     while _save_state_pending:
-        await asyncio.sleep(2)  # fixed window; new writes do not extend it
+        await asyncio.sleep(delay)  # new writes do not extend the window
+        if _state_load_failed:
+            # Never attempt to replace unreadable authoritative state.
+            return
         _save_state_pending = False
-        _save_state_sync()
+        committed = _save_state_sync()
+        if not committed or not _state_export_current:
+            # A transient commit or compatibility-export failure must not
+            # silently discard the last pending metadata change. Retry the
+            # latest snapshot, not a stale captured copy. Limit each burst
+            # to five attempts and leave it dirty for a future update.
+            _save_state_pending = True
+            failures += 1
+            if failures >= 5:
+                return
+            delay = min(32, delay * 2)
+        else:
+            failures = 0
+            delay = 2
 
 settings: dict = {
     "pi_mode":          PI_MODE,
@@ -4832,10 +4850,28 @@ async def _backup_preview(rec, request):
                 or _recording_finalizing(rec.get("id"), rec) or _backup_playback_policy(rec)[0] != mode):
             raise RuntimeError("Backup playback policy or receipt changed")
 
+    # One small retry budget for the entire response, not every chunk. Only
+    # explicit admission refusals are safe to retry: a timeout can leave an
+    # operation running in the host worker. Never switch verification modes.
+    busy_errors = {"Backup playback busy; retry", "Backup worker busy",
+                   "Backup worker busy; retry after current operation"}
+    retries = iter((0.5, 1.5))
+
     async def read(offset, count):
-        require_current()
         op = "read_range_fast" if mode == "mounted_quick" else "read_range"
-        data = await call_backup(op, timeout=300, ref=ref, offset=offset, count=count)
+        while True:
+            require_current()
+            try:
+                data = await call_backup(op, timeout=300, ref=ref, offset=offset, count=count)
+                break
+            except RuntimeError as exc:
+                if str(exc) not in busy_errors:
+                    raise
+                delay = next(retries, None)
+                if delay is None:
+                    raise
+                require_current()
+                await asyncio.sleep(delay)
         require_current()
         raw = base64.b64decode(data["data"],validate=True)
         if len(raw) != count:
@@ -4845,7 +4881,8 @@ async def _backup_preview(rec, request):
     try:
         first_data = await read(start,chunk)
     except (RuntimeError,ValueError,KeyError) as exc:
-        raise HTTPException(503, "Backup is unavailable or could not be verified") from exc
+        headers = {"Retry-After": "2", "Cache-Control": "no-store"} if str(exc) in busy_errors else None
+        raise HTTPException(503, "Backup is unavailable or could not be verified", headers=headers) from exc
     async def stream():
         require_current()
         yield first_data
