@@ -1,0 +1,166 @@
+"""Private, offline one-time verifier sessions for signed upload statements.
+
+The operator must independently establish trusted producer key fingerprints and
+use a private, local, non-rollbackable ledger directory. No provider access,
+private signing keys, media reads or deletion authorization. Run as a module.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import stat
+import subprocess
+import time
+
+from scripts import check_encrypted_upload_evidence as evidence
+
+MAX_SESSIONS = 1024
+APPLICATION_ID = 0x53524556  # SREV, a separate offline evidence ledger
+
+
+@contextmanager
+def ledger(path, *, create=False):
+    path = Path(path).absolute()
+    # The directory is an operator-provisioned local trust boundary, not a
+    # mounted backup destination or a path received from an evidence producer.
+    parent = path.parent
+    info = parent.lstat()
+    evidence.require(stat.S_ISDIR(info.st_mode) and not parent.is_symlink())
+    if os.name != 'nt':
+        evidence.require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    created = False
+    if create:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+            created = True
+    info = path.lstat()
+    evidence.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    if os.name != 'nt':
+        evidence.require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    db = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=3)
+    try:
+        # Refuse foreign SQLite files before any writable PRAGMA/schema step.
+        # A failed initial creation leaves a private empty file, not a ledger
+        # that may be silently reinitialized on verification.
+        if not created:
+            evidence.require(db.execute('PRAGMA application_id').fetchone() == (APPLICATION_ID,)
+                             and db.execute('PRAGMA user_version').fetchone() == (1,)
+                             and db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [('sessions',)])
+        db.execute('PRAGMA synchronous=FULL')
+        evidence.require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',))
+        if created:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(f'PRAGMA application_id={APPLICATION_ID}')
+            db.execute('PRAGMA user_version=1')
+            db.execute('''CREATE TABLE sessions (
+                challenge TEXT PRIMARY KEY, receipt TEXT NOT NULL,
+                manifest_pin TEXT NOT NULL, observation_pin TEXT NOT NULL,
+                issued INTEGER NOT NULL, expires INTEGER NOT NULL,
+                consumed INTEGER NOT NULL CHECK(consumed IN (0,1)))''')
+            db.commit()
+        yield db
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, ttl=300, now=None):
+    current = int(time.time()) if now is None else now
+    evidence.require(evidence.timestamp(current) and type(ttl) is int and 1 <= ttl <= 3600
+                     and evidence.timestamp(current + ttl))
+    for pin in (manifest_fingerprint, observation_fingerprint):
+        evidence.require(isinstance(pin, str) and evidence.SHA.fullmatch(pin) is not None)
+    evidence.require(manifest_fingerprint != observation_fingerprint)
+    _, receipt_digest = evidence.read(receipt_path)
+    challenge = secrets.token_hex(32)
+    with ledger(path, create=True) as db:
+        db.execute('BEGIN IMMEDIATE')
+        evidence.require(db.execute('SELECT count(*) FROM sessions').fetchone()[0] < MAX_SESSIONS)
+        db.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?,0)',
+                   (challenge, receipt_digest, manifest_fingerprint, observation_fingerprint, current, current + ttl))
+    # Durable directory entry for a newly created ledger. If sync fails,
+    # issue fails closed; a private ledger entry may remain unused.
+    if os.name != 'nt':
+        fd = os.open(Path(path).absolute().parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return {'challenge': challenge, 'expires_at': current + ttl}
+
+
+def consume(path, challenge, receipt_path, manifest_path, observation_path, *, manifest_key,
+            manifest_signature, observation_key, observation_signature, now=None):
+    current = int(time.time()) if now is None else now
+    evidence.require(evidence.timestamp(current) and isinstance(challenge, str)
+                     and evidence.SHA.fullmatch(challenge) is not None)
+    # Claim the challenge in a committed transaction BEFORE expensive signature
+    # verification. A failed/cancelled attempt burns it; concurrent processes
+    # cannot both succeed. Never reset a used row or silently recreate a ledger.
+    with ledger(path) as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT receipt,manifest_pin,observation_pin,issued,expires,consumed '
+                         'FROM sessions WHERE challenge=?', (challenge,)).fetchone()
+        evidence.require(row is not None and row[5] == 0 and row[3] <= current <= row[4])
+        receipt, manifest_pin, observation_pin, issued, expires, _ = row
+        changed = db.execute('UPDATE sessions SET consumed=1 WHERE challenge=? AND consumed=0', (challenge,))
+        evidence.require(changed.rowcount == 1)
+    result = evidence.compare_authenticated(receipt_path, manifest_path, observation_path,
+        challenge=challenge, manifest_key=manifest_key, manifest_fingerprint=manifest_pin,
+        manifest_signature=manifest_signature, observation_key=observation_key,
+        observation_fingerprint=observation_pin, observation_signature=observation_signature,
+        expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued)
+    # A real verification can cross the session deadline. Do not report a
+    # successful result after it; deterministic fixture clocks are explicit.
+    final = int(time.time()) if now is None else now
+    evidence.require(current <= final <= expires)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='action', required=True)
+    for action in ('issue', 'verify'):
+        p = sub.add_parser(action)
+        p.add_argument('--ledger', type=Path, required=True)
+        p.add_argument('--receipt', type=Path, required=True)
+        if action == 'issue':
+            p.add_argument('--manifest-fingerprint', required=True)
+            p.add_argument('--observation-fingerprint', required=True)
+            p.add_argument('--ttl', type=int, default=300)
+        else:
+            p.add_argument('--challenge', required=True)
+            p.add_argument('--manifest', type=Path, required=True)
+            p.add_argument('--observation', type=Path, required=True)
+            for role in ('manifest', 'observation'):
+                p.add_argument('--'+role+'-key', type=Path, required=True)
+                p.add_argument('--'+role+'-signature', type=Path, required=True)
+    a = parser.parse_args()
+    try:
+        if a.action == 'issue':
+            result = issue(a.ledger, a.receipt, a.manifest_fingerprint, a.observation_fingerprint, ttl=a.ttl)
+        else:
+            result = consume(a.ledger, a.challenge, a.receipt, a.manifest, a.observation,
+                             manifest_key=a.manifest_key, manifest_signature=a.manifest_signature,
+                             observation_key=a.observation_key, observation_signature=a.observation_signature)
+    except (ValueError, OSError, TypeError, RecursionError, sqlite3.Error, subprocess.SubprocessError):
+        print(json.dumps({'comparison':'unknown','cloud_durability':'unknown','deletion_authorized':False}))
+        return 2
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -110,3 +110,47 @@ signatures, wrong key/challenge/role, stale evidence, missing OpenSSL or partial
 signed-mode options fail closed. Even a valid signature pair never authorizes
 deletion; no API, worker or backup eligibility behavior is changed. The existing
 digest-only mode remains available for backwards-compatible offline comparison.
+
+## One-time verifier ledger (optional, separate from StreamRec state)
+
+`python3 -m scripts.upload_evidence_session` adds an offline verifier-owned
+SQLite ledger. The owner provisions a **private local directory** (POSIX mode
+0700, owned by the verifier; on Windows enforce equivalent private ACLs).
+Do not put it on the mounted vault, a rollbackable shared store, or inside the
+production state directory. The ledger rejects foreign database formats, is
+limited to 1024 sessions, and never prunes or resets consumed challenges.
+
+Issue a challenge bound to exact receipt bytes and two independently obtained
+producer fingerprints. Send only the resulting challenge and required evidence
+context to the approved producers via their separately authenticated channels.
+
+```sh
+python3 -m scripts.upload_evidence_session issue \
+  --ledger "$PRIVATE_LEDGER" --receipt receipt.json \
+  --manifest-fingerprint "$PINNED_UPLOADER_SHA256" \
+  --observation-fingerprint "$PINNED_COLLECTOR_SHA256" --ttl 300
+```
+
+After they return signed statements using the framing above, verify once:
+
+```sh
+python3 -m scripts.upload_evidence_session verify \
+  --ledger "$PRIVATE_LEDGER" --receipt receipt.json \
+  --challenge "$VERIFIER_CHALLENGE_HEX" \
+  --manifest manifest.json --observation observation.json \
+  --manifest-key uploader.der --manifest-signature uploader.sig \
+  --observation-key collector.der --observation-signature collector.sig
+```
+
+The transaction consumes the challenge **before** checking signatures. A failed
+attempt, process crash or timeout must not allow replay; issue a new challenge
+for another attempt. The observation must be no earlier than issuance and the
+verification must complete within the expiry window. The verifier reads pins
+from the ledger, not from the submitted statements. No automated cleanup is
+performed; a full ledger requires explicit private operator retirement and a
+new ledger, never rollback or reuse of old challenges. Protect the ledger and
+trusted clock against modification, rollback, copying and unauthorized access;
+the tool cannot provide hardware-backed anti-rollback protection or trust an
+untrusted host. No signing keys, provider credentials, media reads, network
+requests or runtime integration. A successful session still reports unknown
+cloud durability and does not authorize deletion.

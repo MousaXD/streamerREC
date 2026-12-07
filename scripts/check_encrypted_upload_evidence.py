@@ -187,7 +187,7 @@ def verify_signature(key, signature, message):
 def compare_authenticated(receipt_path, manifest_path, observation_path, *, challenge,
                           manifest_key, manifest_fingerprint, manifest_signature,
                           observation_key, observation_fingerprint, observation_signature,
-                          now=None, max_age=300):
+                          now=None, max_age=300, expected_receipt_digest=None, not_before=None):
     """Verify two independently pinned producer keys and verifier challenge.
 
     A successful comparison authenticates the supplied statements under those
@@ -196,6 +196,9 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
     """
     require(type(max_age) is int and 1 <= max_age <= 3600)
     receipt, receipt_digest = read(receipt_path)
+    if expected_receipt_digest is not None:
+        require(isinstance(expected_receipt_digest, str) and SHA.fullmatch(expected_receipt_digest) is not None
+                and hmac.compare_digest(receipt_digest, expected_receipt_digest))
     manifest, manifest_digest = read(manifest_path)
     observation, observation_digest = read(observation_path)
     first = verified_key(manifest_key, manifest_fingerprint)
@@ -207,6 +210,8 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
                      signature_message('observation', challenge, observation_digest))
     result = compare_values(receipt, receipt_digest, manifest, manifest_digest, observation,
                             now=now, max_age=max_age)
+    if not_before is not None:
+        require(timestamp(not_before) and observation['observed_at'] >= not_before)
     result['comparison'] = 'matched_authenticated_statements'
     return result
 

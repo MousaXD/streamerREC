@@ -6,9 +6,14 @@ from pathlib import Path
 import tempfile
 import shutil
 import subprocess
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
+from unittest.mock import patch
 
 from scripts import check_encrypted_upload_evidence as evidence
+from scripts import upload_evidence_session as session
 
 
 class EncryptedUploadEvidenceTests(unittest.TestCase):
@@ -116,6 +121,35 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             return evidence.compare_authenticated(self.receipt, self.manifest, self.observation, **{**args, **overrides})
         self.assertEqual(verify(), {'comparison': 'matched_authenticated_statements', 'objects': 5,
                                    'cloud_durability': 'unknown', 'deletion_authorized': False})
+        # The real detached signatures above also drive a persisted, one-time
+        # session. Two concurrent verifiers must not both report success.
+        ledger = root / 'review.sqlite3'
+        pins = (args['manifest_fingerprint'], args['observation_fingerprint'])
+        with patch.object(session.secrets,'token_hex',return_value=challenge):
+            issued = session.issue(ledger,self.receipt,*pins,now=1000,ttl=60)
+        self.assertEqual(issued,{'challenge':challenge,'expires_at':1060})
+        session_args={k:v for k,v in args.items() if k.endswith(('_key','_signature'))}
+        def consume():
+            return session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,now=1020,**session_args)
+        barrier=threading.Barrier(2)
+        def competitor():
+            barrier.wait(3)
+            try:return consume()
+            except ValueError:return 'rejected'
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures=[pool.submit(competitor) for _ in range(2)]
+            results=[future.result(10) for future in futures]
+        self.assertEqual(results.count('rejected'),1)
+        self.assertIn(verify(),results)
+        with self.assertRaises(ValueError):consume()
+        # A signed observation from before issuance fails, and the failed
+        # attempt is consumed rather than available for another try.
+        late_ledger=root/'late.sqlite3'
+        with patch.object(session.secrets,'token_hex',return_value=challenge):
+            session.issue(late_ledger,self.receipt,*pins,now=1011,ttl=60)
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                session.consume(late_ledger,challenge,self.receipt,self.manifest,self.observation,now=1020,**session_args)
         for overrides in ({'challenge': '8' * 64}, {'manifest_fingerprint': '0' * 64},
                           {'manifest_signature': args['observation_signature']},
                           {'observation_key': args['manifest_key'], 'observation_fingerprint': args['manifest_fingerprint']},
@@ -145,3 +179,33 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
                 return
             with self.assertRaises(ValueError):
                 evidence.read_bytes(link, 128)
+
+    def test_session_ledger_bounds_expiry_and_foreign_database(self):
+        root=self.receipt.parent; path=root/'sessions.sqlite3'; pins=('a'*64,'b'*64)
+        with patch.object(session,'MAX_SESSIONS',2):
+            first=session.issue(path,self.receipt,*pins,now=1000,ttl=10)
+            second=session.issue(path,self.receipt,*pins,now=1001,ttl=10)
+            self.assertNotEqual(first['challenge'],second['challenge'])
+            with self.assertRaises(ValueError):session.issue(path,self.receipt,*pins,now=1002)
+        dummy=dict(manifest_key=self.manifest,manifest_signature=self.manifest,
+                   observation_key=self.observation,observation_signature=self.observation)
+        for now in (999,1011):
+            with self.assertRaises(ValueError):
+                session.consume(path,first['challenge'],self.receipt,self.manifest,self.observation,now=now,**dummy)
+        # No signature verification on expired/backward clock, nor mutation of
+        # a different private database supplied accidentally.
+        foreign=root/'foreign.sqlite3'
+        with sqlite3.connect(foreign) as db:db.execute('CREATE TABLE fixture (id INTEGER)')
+        foreign.chmod(0o600); before=foreign.read_bytes()
+        with self.assertRaises(ValueError):session.issue(foreign,self.receipt,*pins,now=1000)
+        self.assertEqual(foreign.read_bytes(),before)
+        with self.assertRaises(ValueError):session.issue(path,self.receipt,pins[0],pins[0],now=1000)
+        # Claim failures must consume a challenge even if verification never
+        # finishes or the input files change.
+        with patch.object(evidence,'compare_authenticated',side_effect=OSError('fixture')) as compare:
+            with self.assertRaises(OSError):
+                session.consume(path,second['challenge'],self.receipt,self.manifest,self.observation,now=1002,**dummy)
+            with self.assertRaises(ValueError):
+                session.consume(path,second['challenge'],self.receipt,self.manifest,self.observation,now=1002,**dummy)
+            compare.assert_called_once()
+            self.assertEqual(compare.call_args.kwargs['expected_receipt_digest'],hashlib.sha256(self.receipt.read_bytes()).hexdigest())
