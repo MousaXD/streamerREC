@@ -6,7 +6,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import main
 from capture_evidence import write_open_evidence, EVIDENCE_NAME
@@ -119,6 +119,62 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec['capture_interruption'],'startup_timeout')
         self.assertIsNone(self.channels['silent']['recording_id'])
         self.assertFalse(rec.get('capture_journal'))
+
+    async def test_private_tiktok_handoff_timeout_reaps_and_releases(self):
+        rec=self.record('handoff','TikTok');ch=self.channels['handoff']
+        rec['url']=ch['url']='https://www.tiktok.com/@fixture/live'
+        proc=FixtureProcess();proc.returncode=None;proc.stdin=MagicMock()
+        async def blocked():await asyncio.Event().wait()
+        proc.stdin.drain=AsyncMock(side_effect=blocked)
+        def kill(pid,force=False):
+            self.assertEqual(pid,proc.pid);proc.returncode=-15
+        stream={'type':'http','url':'https://media.invalid/fixture','headers':{},'method':'GET'}
+        with patch.object(main,'_resolved_streamlink_video',return_value=stream), \
+             patch.object(main,'_CAPTURE_HANDOFF_TIMEOUT',.02), \
+             patch.object(main,'_monitor_runtime',{}), \
+             patch.object(main.asyncio,'create_subprocess_exec',AsyncMock(return_value=proc)), \
+             patch.object(main,'_kill_proc',side_effect=kill) as signal:
+            await asyncio.wait_for(main._run_recording('handoff'),2)
+            self.assertGreater(main._monitor_state('handoff',ch)['handoff_block_until'],time.monotonic())
+        proc.stdin.close.assert_called_once();signal.assert_called_once_with(proc.pid,force=False)
+        self.assertEqual(rec['capture_interruption'],'startup_timeout')
+        self.assertEqual(rec['status'],'error');self.assertIsNone(ch['recording_id'])
+
+    async def test_missing_size_samples_do_not_refresh_media_growth(self):
+        rec=self.record('missing-size','Bigo');ch=self.channels[rec['id']]
+        resolution=main._bigo_resolution(rec['url'],'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
+        proc=FixtureProcess();proc.returncode=None;finished=asyncio.Event();path=None;polls=0;first_media=[]
+        async def stdout():
+            await finished.wait()
+            if False:yield b''
+        async def wait():await finished.wait();return proc.returncode
+        proc.stdout=stdout();proc.wait=wait
+        async def spawn(*cmd,**kwargs):
+            nonlocal path
+            path=self.output(cmd)
+            with path.open('xb') as fd:
+                write_open_evidence(path,fd.fileno(),cmd[cmd.index('--ownership-nonce')+1]);fd.write(b'owned fixture')
+            return proc
+        def interval():
+            nonlocal polls
+            polls+=1
+            if polls==2:first_media.append(rec['last_media_at'])
+            return .005
+        real_info=main._capture_file_info
+        def info(p,**kwargs):
+            if p==path and polls in (2,4,6):return None
+            return real_info(p,**kwargs)
+        def action(idle,seen,auto,pi):
+            return 'stalled' if polls>=7 and seen else None
+        def kill(pid,force=False):proc.returncode=-15;finished.set()
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn), \
+             patch.object(main,'_capture_file_info',side_effect=info), \
+             patch.object(main,'get_size_poll_interval',side_effect=interval), \
+             patch.object(main,'_capture_watchdog_action',side_effect=action), \
+             patch.object(main,'_kill_proc',side_effect=kill):
+            await asyncio.wait_for(main._run_recording(rec['id'],bigo_resolution=resolution),2)
+        self.assertEqual(rec['last_media_at'],first_media[0]);self.assertEqual(rec['capture_interruption'],'stalled')
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned fixture');self.assertIsNone(ch['recording_id'])
 
     async def test_disk_pressure_during_capture_preserves_partial_owned_media(self):
         rec=self.record('lowdisk');finished=asyncio.Event();available=True

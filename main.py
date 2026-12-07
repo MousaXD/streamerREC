@@ -1938,6 +1938,7 @@ async def _wait_media_process(proc, timeout):
 
 _CAPTURE_STOP_GRACE = 10.0
 _CAPTURE_START_TIMEOUT = 300
+_CAPTURE_HANDOFF_TIMEOUT = 15
 _CAPTURE_STORAGE_RECHECK = 30
 _CAPTURE_DIAGNOSTIC_LIMIT = 8192
 
@@ -2890,7 +2891,13 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         if resolved_video is not None:
             try:
                 proc.stdin.write(json.dumps(resolved_video).encode())
-                await proc.stdin.drain()
+                try:
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=_CAPTURE_HANDOFF_TIMEOUT)
+                except asyncio.TimeoutError:
+                    rec["capture_interruption"] = "startup_timeout"
+                    if channels.get(rec["channel_id"]) is ch:
+                        _monitor_state(rec["channel_id"], ch)["handoff_block_until"] = time.monotonic() + 300
+                    raise OSError("Recording startup timed out delivering private stream handoff") from None
             finally:
                 proc.stdin.close()
                 resolved_video = None
@@ -2944,9 +2951,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                                 _save_state_sync(durable=True)
                     except Exception:
                         pass
-                if sz == 0:
-                    last_bytes = 0
-                    last_time = time.time()
+                # A missing/unreadable sample is not a new zero-byte stream.
+                # Retain the last positive observation so the same bytes
+                # reappearing cannot falsely extend the media-growth deadline.
                 if not _space_available() and not rec.get("stopping"):
                     rec["log"].append("[StreamRec] Low disk space reserve reached — stopping gracefully")
                     rec["storage_stop"] = True
