@@ -295,3 +295,22 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(main._state_export_proof)
             self.assertTrue(main._save_state_sync())
             self.assertEqual(export.call_count,6)
+
+    @unittest.skipIf(main.IS_WINDOWS, 'local POSIX export identity optimization')
+    async def test_reuse_keeps_revision_fence_after_commit(self):
+        self.assertTrue(main._save_state_sync(durable=True))
+        old=self.path.read_bytes(); original=state_store.save
+        competing=state_store.load(self.path)
+        competing['settings']['fixture']='competing revision'
+        def save(*args,**kw):
+            saved=original(*args,**kw)
+            original(self.path,competing)
+            return saved
+        with patch.object(state_store,'save',side_effect=save), \
+             patch.object(main,'_export_state_json',wraps=main._export_state_json) as export:
+            self.assertTrue(main._save_state_sync())
+            export.assert_not_called()
+        self.assertFalse(main._state_export_current)
+        self.assertIsNone(main._state_export_proof)
+        self.assertEqual(self.path.read_bytes(),old)
+        self.assertEqual(state_store.load(self.path),competing)

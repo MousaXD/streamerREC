@@ -947,6 +947,10 @@ def _save_state_sync(*, durable=False, signer_append=None):
         if proof is None or saved != proof[0] or _state_export_identity() != proof[1]:
             identity = _export_state_json(data, durable=durable, saved=saved)
         else:
+            # Preserve the export-time revision fence even on a no-op save.
+            # As with a new export, another process is not authorized to
+            # concurrently own the application's live state.
+            state_store.require_snapshot_revision(STATE_FILE, saved=saved)
             identity = proof[1]
         if identity is not None:
             _state_export_proof = (saved, identity)

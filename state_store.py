@@ -134,6 +134,27 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None):
     return saved
 
 
+@contextmanager
+def _committed_snapshot(state_file, saved):
+    path = Path(state_file).with_suffix('.sqlite3')
+    if path.is_symlink():
+        raise OSError('Unsafe database path')
+    db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=5)
+    try:
+        db.execute('BEGIN')
+        if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
+            raise ValueError('Snapshot revision changed before export')
+        yield db
+    finally:
+        db.close()
+
+
+def require_snapshot_revision(state_file, *, saved):
+    """Same revision guard for reuse of an existing compatibility export."""
+    with _committed_snapshot(state_file,saved):
+        pass
+
+
 def write_snapshot_json(state_file, out, *, saved):
     """Stream the committed payloads into an ASCII legacy JSON export.
 
@@ -141,10 +162,6 @@ def write_snapshot_json(state_file, out, *, saved):
     twice. A read transaction keeps the revision and all rows consistent.
     The caller owns the temporary file, fsync and atomic publication.
     """
-    path = Path(state_file).with_suffix('.sqlite3')
-    if path.is_symlink():
-        raise OSError('Unsafe database path')
-    db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=5)
     # Per-export cache, bounded in both entry count and key length. Repeated
     # Unicode account labels and event strings otherwise invoke json.dumps
     # once per non-ASCII run, even for identical text. No cross-export state.
@@ -155,10 +172,7 @@ def write_snapshot_json(state_file, out, *, saved):
     def escape_match(match):
         value = match.group()
         return escape_run(value) if len(value) <= 128 else json.dumps(value)[1:-1]
-    try:
-        db.execute('BEGIN')
-        if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
-            raise ValueError('Snapshot revision changed before export')
+    with _committed_snapshot(state_file,saved) as db:
         out.write('{')
         for section_index, kind in enumerate(('channels', 'settings', 'recordings')):
             if section_index:
@@ -177,8 +191,6 @@ def write_snapshot_json(state_file, out, *, saved):
                 out.write(payload)
             out.write('\n}')
         out.write('\n}\n')
-    finally:
-        db.close()
 
 
 def signer_event_page(state_file, rid, room, start, revision, count, offset, limit):
