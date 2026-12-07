@@ -252,3 +252,26 @@ The synthetic exchange exercises the cryptographic boundary only. The
 resulting observation still needs the independent final collector signature
 and single-use ledger consumption. There is no unsigned fallback in this
 entry point and no claim of cloud completion or deletion authorization.
+
+### Local collector IPC and repeated observations
+
+The authenticated entry point now performs two complete parent-first metadata
+sweeps, with identity checks before, between and after them. A 404, incomplete
+set, changed revision/checksum or changed identity aborts the whole collection;
+delayed visibility requires a fresh successful collection, never a partial
+receipt. Fresh nonces authenticate each response in both sweeps. The final
+schema-2 observation retains the last sweep's timestamps and metadata, not a
+persisted transcript of both sweeps. Neither sweep is an atomic snapshot.
+
+For a separately managed Linux collector, `UnixCollectorExchange` is an
+explicit absolute Unix socket path and expected UID; no default socket or
+service is installed. It checks the socket owner and kernel peer UID, then
+sends a network-byte-order four-byte length followed by the request bytes.
+The response uses a four-byte length followed by the existing signed frame.
+It bounds frame allocation, connection/send/read duration and rejects
+truncation; the independent pinned signature remains mandatory. The peer
+must independently authorize the challenge/scope and authenticate its actual
+provider context. The local synthetic process fixture demonstrates IPC and
+key-based statement verification, not isolation of real key custody or real
+provider authentication. No provider endpoint, OAuth client or credentials
+are shipped; durability and deletion authorization remain unknown/false.

@@ -2,6 +2,10 @@
 import copy
 import hashlib
 import json
+import os
+import socket
+import sys
+import time
 from pathlib import Path
 import tempfile
 import shutil
@@ -368,14 +372,76 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
                       collector_key=keys['observation_key'],collector_fingerprint=pins[1],exchange=transport)
             return collector.collect_authenticated(self.receipt,self.manifest,scope_path,**{**args,**overrides})
         observation=authenticated()
-        self.assertEqual(len(signed_calls),7)
-        self.assertEqual(len({r['nonce'] for r in signed_calls}),7)
+        self.assertEqual(len(signed_calls),13)
+        self.assertEqual(len({r['nonce'] for r in signed_calls}),13)
         self.assertEqual([r['object_id'] for r in signed_calls if r['method']=='metadata'][:2],['vault','nested'])
         for transport in (lambda req,timeout:previous[0],lambda req,timeout:exchange(req,timeout=timeout)[:-1]+b'!',
                           lambda req,timeout:b'x'*(collector.MAX_SIGNED_REPLY+65)):
             with self.assertRaises(ValueError):authenticated(transport)
         with self.assertRaises(ValueError):authenticated(collector_fingerprint=pins[0])
         with self.assertRaises(ValueError):authenticated(collector_fingerprint='0'*64)
+        # A signed 404 is still incomplete, even if visibility later recovers.
+        # A mutation to an object read early is detected by the second sweep.
+        for fault in ('missing','changed','late_identity'):
+            calls=[]
+            def faulty_exchange(request,*,timeout):
+                decoded=json.loads(request);calls.append(decoded)
+                reply=exchange(request,timeout=timeout)
+                raw=json.loads(reply[64:]);changed=False
+                if fault=='missing' and decoded.get('object_id')=='video':
+                    raw['http_status']=404;changed=True
+                if fault=='changed' and decoded.get('object_id')=='sidecar' and sum(r.get('object_id')=='sidecar' for r in calls)==2:
+                    raw['file']['headRevisionId']='rev2';changed=True
+                if fault=='late_identity' and decoded['method']=='identity' and len(calls)==13:
+                    raw['collector_principal']='foreign';changed=True
+                if not changed:return reply
+                raw=json.dumps(raw).encode();message=root/'transport-message';message.write_bytes(collector.response_message(request,raw))
+                signature=root/'transport-signature';openssl('pkeyutl','-sign','-inkey',root/'observation.pem','-rawin','-in',message,'-out',signature)
+                return signature.read_bytes()+raw
+            with self.subTest(fault=fault),self.assertRaises(ValueError):authenticated(faulty_exchange)
+        # Exercise the exact same authenticated collection over a real local
+        # IPC boundary. Only synthetic metadata is supplied to the child.
+        if hasattr(socket,'SO_PEERCRED'):
+            sock=root/'collector.sock';fixture=root/'transport-fixture.json'
+            self.write(fixture,{'challenge':challenge,'scope_sha256':scope_digest,'identity':identity,'objects':objects})
+            server=r'''
+import hashlib,json,os,pathlib,socket,struct,subprocess,sys,tempfile
+root=pathlib.Path(sys.argv[1]); data=json.loads((root/'transport-fixture.json').read_text()); nonces=set()
+def read(c,n):
+    b=bytearray()
+    while len(b)<n:
+        x=c.recv(n-len(b))
+        if not x:raise EOFError()
+        b.extend(x)
+    return bytes(b)
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+    server.bind(str(root/'collector.sock'));server.listen(2)
+    for _ in range(13):
+        with server.accept()[0] as c:
+            c.settimeout(3);n=struct.unpack('!I',read(c,4))[0];assert 0<n<=4096
+            request=read(c,n);r=json.loads(request)
+            assert r['challenge']==data['challenge'] and r['scope_sha256']==data['scope_sha256'] and r['nonce'] not in nonces
+            nonces.add(r['nonce']);identity=data['identity']
+            if r['method']=='identity':response=identity
+            else:
+                assert r['method']=='metadata' and r['fields']==['id','name','parents','mimeType','trashed','size','headRevisionId','sha256Checksum']
+                oid=r['object_id'];response={'identity':identity,'requested_id':oid,'redirected':False,'http_status':200,'file':data['objects'][oid]}
+            raw=json.dumps(response,separators=(',',':')).encode()
+            message=b'StreamRec independent collector response v1\0'+hashlib.sha256(request).digest()+hashlib.sha256(raw).digest()
+            (root/'child-message').write_bytes(message)
+            sig=subprocess.check_output(['openssl','pkeyutl','-sign','-inkey',str(root/'observation.pem'),'-rawin','-in',str(root/'child-message')],timeout=3)
+            frame=sig+raw;c.sendall(struct.pack('!I',len(frame))+frame)
+'''
+            proc=subprocess.Popen([sys.executable,'-c',server,str(root)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                deadline=time.monotonic()+3
+                while not sock.exists() and proc.poll() is None and time.monotonic()<deadline:time.sleep(.01)
+                self.assertTrue(sock.exists())
+                with self.assertRaises(ValueError):authenticated(collector.UnixCollectorExchange(sock,expected_uid=os.getuid()+1))
+                observation=authenticated(collector.UnixCollectorExchange(sock,expected_uid=os.getuid()))
+                self.assertEqual(proc.wait(timeout=3),0)
+            finally:
+                if proc.poll() is None:proc.kill();proc.wait(timeout=3)
         self.write(self.observation,observation);sign('observation',self.observation)
         result=session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,scope_path=scope_path,now=1020,**keys)
         self.assertEqual(result,{'comparison':'matched_scoped_authenticated_statements','objects':5,'cloud_durability':'unknown','deletion_authorized':False})

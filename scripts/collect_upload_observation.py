@@ -9,13 +9,62 @@ from __future__ import annotations
 import hmac
 import hashlib
 import json
+import os
 import secrets
+import socket
+import stat
+import struct
 import time
 
 from scripts import check_encrypted_upload_evidence as evidence
 
 FIELDS = ('id','name','parents','mimeType','trashed','size','headRevisionId','sha256Checksum')
 MAX_SIGNED_REPLY = 64 * 1024
+
+
+class UnixCollectorExchange:
+    """Explicit local IPC to a separately managed collector, never a provider.
+
+    One bounded length-framed exchange per connection. The peer UID is a
+    supplementary local check, not a replacement for pinned signatures.
+    No default path, credential, key or collector process is created.
+    """
+    def __init__(self, path, *, expected_uid):
+        evidence.require(hasattr(socket, 'SO_PEERCRED') and type(expected_uid) is int and expected_uid >= 0)
+        self.path = os.fspath(path)
+        evidence.require(os.path.isabs(self.path))
+        self.expected_uid = expected_uid
+
+    def __call__(self, request, *, timeout):
+        evidence.require(isinstance(request, bytes) and 0 < len(request) <= 4096
+                         and type(timeout) in (int, float) and 0 < timeout <= 5)
+        before = os.lstat(self.path)
+        evidence.require(stat.S_ISSOCK(before.st_mode) and before.st_uid == self.expected_uid)
+        deadline = time.monotonic() + timeout
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            def remaining():
+                seconds = deadline - time.monotonic()
+                evidence.require(seconds > 0)
+                client.settimeout(seconds)
+            def read_exact(size):
+                data = bytearray()
+                while len(data) < size:
+                    remaining()
+                    block = client.recv(size - len(data))
+                    evidence.require(bool(block))
+                    data.extend(block)
+                return bytes(data)
+            remaining(); client.connect(self.path)
+            _, uid, _ = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+            evidence.require(uid == self.expected_uid)
+            after = os.lstat(self.path)
+            evidence.require((after.st_dev, after.st_ino, after.st_uid) == (before.st_dev, before.st_ino, before.st_uid))
+            remaining(); client.sendall(struct.pack('!I', len(request)) + request)
+            size = struct.unpack('!I', read_exact(4))[0]
+            evidence.require(64 < size <= 64 + MAX_SIGNED_REPLY)
+            result = read_exact(size)
+            remaining()
+            return result
 
 
 def response_message(request, response):
@@ -74,16 +123,16 @@ class AuthenticatedCollectorAdapter:
 def collect_authenticated(receipt_path, manifest_path, scope_path, *, collector_key,
                           collector_fingerprint, exchange, **kwargs):
     """Use only authenticated per-call evidence; no implicit unsigned fallback."""
-    evidence.require(collector_fingerprint!=kwargs.get('manifest_fingerprint') and 'adapter' not in kwargs)
+    evidence.require(collector_fingerprint!=kwargs.get('manifest_fingerprint') and 'adapter' not in kwargs and 'recheck' not in kwargs)
     adapter=AuthenticatedCollectorAdapter(exchange=exchange,challenge=kwargs['challenge'],
         scope_digest=kwargs['scope_digest'],key=collector_key,fingerprint=collector_fingerprint,
         monotonic=kwargs.get('monotonic',time.monotonic))
-    return collect(receipt_path,manifest_path,scope_path,adapter=adapter,**kwargs)
+    return collect(receipt_path,manifest_path,scope_path,adapter=adapter,recheck=True,**kwargs)
 
 
 def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
             manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
-            adapter, clock=time.time, monotonic=time.monotonic):
+            adapter, clock=time.time, monotonic=time.monotonic, recheck=False):
     """Return an unsigned schema-2 observation only after all checks pass.
 
     Challenge, scope digest, pins and window must arrive via a trusted verifier
@@ -131,17 +180,22 @@ def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
         while object_id!=root:
             object_id=expected[object_id]['parents'][0];count+=1
         return count
-    files=[]
-    for object_id in sorted(expected,key=lambda i:(depth(i),i)):
-        response,observed_at=checked_call(adapter.metadata,object_id,fields=FIELDS)
-        evidence.require(isinstance(response,dict) and response.get('identity')==identity
-                         and response.get('requested_id')==object_id and response.get('redirected') is False
-                         and type(response.get('http_status')) is int and response['http_status']==200)
-        entry=evidence.object_fields(response.get('file'))
-        evidence.require(entry==expected[object_id])
-        files.append(dict(entry,requested_id=object_id,http_status=200,observed_at=observed_at))
-    actual,completed=checked_call(adapter.identity)
-    evidence.require(actual==identity)
+    ordered=sorted(expected,key=lambda i:(depth(i),i))
+    # A second full observation under fresh per-call nonces detects a change
+    # to an earlier object while later objects are being checked. It is NOT
+    # an atomic provider snapshot, nor proof of future retention.
+    for _ in range(2 if recheck else 1):
+        files=[]
+        for object_id in ordered:
+            response,observed_at=checked_call(adapter.metadata,object_id,fields=FIELDS)
+            evidence.require(isinstance(response,dict) and response.get('identity')==identity
+                             and response.get('requested_id')==object_id and response.get('redirected') is False
+                             and type(response.get('http_status')) is int and response['http_status']==200)
+            entry=evidence.object_fields(response.get('file'))
+            evidence.require(entry==expected[object_id])
+            files.append(dict(entry,requested_id=object_id,http_status=200,observed_at=observed_at))
+        actual,completed=checked_call(adapter.identity)
+        evidence.require(actual==identity)
     observation={'schema':2,'scope_sha256':scope_digest,'manifest_sha256':digest,
                  'namespace_id':scope['namespace_id'],'collector_principal':scope['collector_principal'],
                  'collection_method':'drive_v3_files_get','started_at':started,'observed_at':completed,'files':files}
