@@ -1282,6 +1282,41 @@ class FastMountedPlaybackTests(unittest.TestCase):
                                         (True,1,False,self.control.stat().st_ino)])
         self.assertEqual(path.read_bytes(),self.payload)
 
+    def test_restore_late_fsync_cannot_publish_or_acknowledge_success(self):
+        stage=self.control/'staging'
+        real_fsync=os.fsync
+        for late in ('private','published'):
+            token=('a' if late=='private' else 'b')*32
+            path=stage/(token+'.media')
+            elapsed=[0.]
+            def copy(*args,**kwargs):Path(args[-1]).write_bytes(self.payload)
+            def fsync(fd):
+                real_fsync(fd)
+                if path.exists()==(late=='published'):
+                    elapsed[0]=7451.
+            with self.subTest(late=late), \
+                 patch('backup_worker.time.monotonic',side_effect=lambda:elapsed[0]), \
+                 patch.object(self.worker,'run',side_effect=copy), \
+                 patch.object(self.worker,'_verify_target',return_value=True), \
+                 patch('backup_worker.os.fsync',side_effect=fsync):
+                with self.assertRaisesRegex(RuntimeError,'timed out'):
+                    self.worker.restore(self.ref,token)
+            self.assertEqual(path.exists(),late=='published')
+            if path.exists():self.assertEqual(path.read_bytes(),self.payload)
+            self.assertFalse(list(stage.glob('.restore-*')))
+
+    def test_digest_rejects_deadline_crossed_during_last_read(self):
+        import io
+        elapsed=[0.]
+        class SlowEOF(io.BytesIO):
+            def read(self,size=-1):
+                result=super().read(size)
+                if not result:elapsed[0]=2.
+                return result
+        with patch('backup_worker.time.monotonic',side_effect=lambda:elapsed[0]):
+            with self.assertRaisesRegex(RuntimeError,'timed out'):
+                backup_worker.bounded_digest(SlowEOF(b'fixture'),7,1.)
+
     @unittest.skipUnless(__import__('sys').platform.startswith('linux'),'Linux descriptor publication')
     def test_restore_link_uses_verified_inode_not_replaced_path(self):
         stage=self.control/'staging';token='d'*32

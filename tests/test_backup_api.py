@@ -464,13 +464,83 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_restore_rechecks_reserve_after_staging(self):
         self.rec['backup']=self.ref
         self.media.unlink()
-        with patch.object(main,'_space_available',side_effect=[True,False]) as space,patch.object(main,'call_backup',AsyncMock(return_value={})) as call,patch.object(main,'_prepare_restore_async') as restore:
+        with patch.object(main,'_space_available',side_effect=[True,False]) as space,patch.object(main,'call_backup',AsyncMock(return_value={'restored':True})) as call,patch.object(main,'_prepare_restore_async') as restore:
             with self.assertRaisesRegex(RuntimeError,'reserve for restore output'):
                 await main._backup_one(self.rec,'gdrive:fixture','restore')
         self.assertEqual([c.args[0] for c in call.await_args_list],['restore','discard_stage'])
         self.assertEqual([c.args[0] for c in space.call_args_list],[2*self.ref['bytes'],self.ref['bytes']])
         restore.assert_not_called()
         self.assertFalse(self.media.exists())
+
+    async def test_restore_requires_explicit_worker_success_before_owning_stage(self):
+        self.rec['backup']=self.ref
+        self.media.unlink()
+        for response in ({},{'restored':False},{'restored':1}):
+            with self.subTest(response=response),patch.object(main,'_space_available',return_value=True), \
+                 patch.object(main,'call_backup',AsyncMock(return_value=response)) as call, \
+                 patch.object(main,'_prepare_restore_async') as prepare:
+                with self.assertRaisesRegex(RuntimeError,'restore'):
+                    await main._backup_one(self.rec,'gdrive:fixture','restore')
+                self.assertEqual([c.args[0] for c in call.await_args_list],['restore'])
+                prepare.assert_not_called()
+        self.assertFalse(self.media.exists())
+
+    async def test_backup_only_sync_fences_in_place_receipt_and_metadata_changes(self):
+        import copy
+        self.media.unlink()
+        for mutation in ('receipt','metadata','replacement'):
+            rec=self.rec
+            rec['backup']=copy.deepcopy(self.ref);rec['viewer_samples']=[{'seconds':1,'viewers':9}]
+            main.recordings['r1']=rec
+            prior=rec['backup']; candidate={**prior,'verified_at':999}
+            async def call(op,**kw):
+                self.assertEqual(op,'sync_metadata')
+                if mutation=='receipt':prior['verified_at']=456
+                elif mutation=='metadata':rec['viewer_samples'][0]['viewers']=10
+                else:main.recordings['r1']=dict(rec)
+                return {'ref':candidate}
+            with self.subTest(mutation=mutation),patch.object(main,'call_backup',side_effect=call), \
+                 patch.object(main,'_save_state_sync') as save:
+                with self.assertRaisesRegex(RuntimeError,'Recording changed'):
+                    await main._backup_one(rec,'gdrive:fixture','sync')
+                save.assert_not_called()
+                self.assertIs(rec['backup'],prior)
+
+    async def test_backup_only_sync_rollback_preserves_receipt_after_failed_commit(self):
+        self.media.unlink();self.rec['backup']=self.ref
+        other={**self.ref,'destination':'other:fixture'}
+        self.rec['backup_copies']=[other]
+        with patch.object(main,'call_backup',AsyncMock(return_value={'ref':{**self.ref,'verified_at':999}})), \
+             patch.object(main,'_save_state_sync',return_value=False):
+            with self.assertRaisesRegex(RuntimeError,'persist'):
+                await main._backup_one(self.rec,'gdrive:fixture','sync')
+        self.assertIs(self.rec['backup'],self.ref)
+        self.assertEqual(self.rec['backup_copies'],[other])
+
+    async def test_backup_only_migration_rechecks_policy_and_preserves_committed_metadata(self):
+        self.media.unlink()
+        for failure in ('policy', 'commit', 'success'):
+            self.rec['backup']=self.ref
+            self.rec.pop('backup_copies',None)
+            main.settings['backup_destination']='gdrive:next'
+            updated={**self.ref,'verified_at':999}
+            migrated={**updated,'destination':'gdrive:next'}
+            async def call(op,**kw):
+                if op=='sync_metadata':return {'ref':updated}
+                self.assertEqual(op,'replicate')
+                if failure=='policy':main.settings['backup_destination']='gdrive:changed'
+                return {'ref':migrated}
+            with self.subTest(failure=failure),patch.object(main,'call_backup',side_effect=call), \
+                 patch.object(main,'_save_state_sync',side_effect=[True,failure!='commit']) as save, \
+                 patch.object(main,'_sync_mirrors',AsyncMock()),patch.object(main,'_save_state'):
+                if failure=='success':
+                    await main._backup_one(self.rec,'gdrive:next','sync')
+                    self.assertIs(self.rec['backup'],migrated)
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'Recording changed|persist'):
+                        await main._backup_one(self.rec,'gdrive:next','sync')
+                    self.assertIs(self.rec['backup'],updated)
+                self.assertEqual(save.call_count,1 if failure=='policy' else 2)
 
     async def test_restore_rechecks_reserve_after_local_copy(self):
         payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref

@@ -441,6 +441,27 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(original.read_bytes(),b'owned')
         self.assertEqual(list(workspace.iterdir()),[original])
 
+    async def test_remux_rechecks_source_and_reserve_after_codec_probe(self):
+        workspace=self.media_root/'workspace';workspace.mkdir()
+        original=workspace/'fixture.flv';original.write_bytes(b'owned')
+        for fault in ('space','identity'):
+            identity=main._capture_file_info(original)[0]
+            async def probe(*args):
+                if fault=='identity':
+                    original.rename(workspace/'retained.flv')
+                    original.write_bytes(b'foreign')
+                return {'video_codec':'h264'}
+            with self.subTest(fault=fault), \
+                 patch.object(main,'probe_media',side_effect=probe), \
+                 patch.object(main,'_space_available',side_effect=[True,fault!='space']), \
+                 patch.object(main.asyncio,'create_subprocess_exec',AsyncMock(return_value=FixtureProcess(code=1))) as spawn:
+                result=await main._remux_owned_capture(original,identity,workspace,'.mp4','1',preserve_avc_config=True)
+                self.assertIsNone(result)
+                spawn.assert_not_awaited()
+            self.assertFalse(list(workspace.glob('.remux-*')))
+        self.assertEqual(original.read_bytes(),b'foreign')
+        self.assertEqual((workspace/'retained.flv').read_bytes(),b'owned')
+
     async def test_stdout_path_without_owned_media_is_not_adopted(self):
         rec=self.record('spoof'); unrelated=self.media_root/'other.mp4';unrelated.write_bytes(b'foreign')
         with patch.object(main.asyncio,'create_subprocess_exec',AsyncMock(return_value=FixtureProcess([str(unrelated)]))):

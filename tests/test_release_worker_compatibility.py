@@ -121,7 +121,7 @@ class ReleaseWorkerCompatibilityTests(unittest.TestCase):
             result = self.success('read_range',ref=receipt,offset=5,count=100)
             self.assertEqual(base64.b64decode(result['data']),self.media.read_bytes()[5:105])
             token = 'a'*32
-            self.success('restore',ref=receipt,token=token)
+            self.assertIs(self.success('restore',ref=receipt,token=token)['restored'],True)
             self.assertEqual((self.control/'staging'/(token+'.media')).read_bytes(),self.media.read_bytes())
             self.assertEqual(self.success('worker_status')['staging']['token_files'],1)
             self.success('discard_stage',token=token)
@@ -132,7 +132,7 @@ class ReleaseWorkerCompatibilityTests(unittest.TestCase):
             self.assertTrue(self.success('verify',ref=updated)['verified'])
             recovered = self.success('catalog_record',destination=str(self.destination),metadata=updated['metadata'])
             self.assertEqual(recovered['recording'],self.metadata)
-            self.success('restore',ref=updated,token='b'*32)
+            self.assertIs(self.success('restore',ref=updated,token='b'*32)['restored'],True)
             self.assertEqual((self.control/'staging'/('b'*32+'.media')).read_bytes(),self.media.read_bytes())
 
     def test_safe_ping_discovery_and_legacy_status_side_effect(self):

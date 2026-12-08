@@ -139,11 +139,17 @@ def bounded_digest(stream,size,deadline):
         if time.monotonic()>=deadline:
             raise RuntimeError('Backup verification timed out')
         block=stream.read(min(remaining,1024*1024))
+        if time.monotonic()>=deadline:
+            raise RuntimeError('Backup verification timed out')
         if not block:
             raise RuntimeError('Backup size mismatch')
         h.update(block);remaining-=len(block)
+    if time.monotonic()>=deadline:
+        raise RuntimeError('Backup verification timed out')
     if stream.read(1):
         raise RuntimeError('Backup size mismatch')
+    if time.monotonic()>=deadline:
+        raise RuntimeError('Backup verification timed out')
     return h.hexdigest()
 
 
@@ -1082,6 +1088,12 @@ class BackupWorker:
         return result
 
     def restore(self, ref, token):
+        deadline=time.monotonic()+7450
+        def remaining():
+            left=deadline-time.monotonic()
+            if left<=0:
+                raise RuntimeError('Backup restore timed out')
+            return left
         if not isinstance(token,str) or not DIGEST.fullmatch(token):
             raise ValueError('Invalid restore token')
         self.validate_receipt(ref)
@@ -1095,10 +1107,12 @@ class BackupWorker:
                 raise RuntimeError('Restore already exists')
         if shutil.disk_usage(stage if stage is not None else self.control).free<ref['bytes']+RESTORE_HEADROOM_BYTES:
             raise RuntimeError('Not enough temporary space above restore headroom')
+        remaining()
         target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
-        deadline=time.monotonic()+7450
+        remaining()
         if not self._verify_target(ref,target) or self.identity(target)!=identity:
             raise RuntimeError('Backup could not be verified')
+        remaining()
         stage=self.stage_directory(create=True)
         stage_info=stage.lstat()
         stage.chmod(0o755)
@@ -1107,6 +1121,7 @@ class BackupWorker:
             raise RuntimeError('Restore already exists')
         if shutil.disk_usage(stage).free<ref['bytes']+RESTORE_HEADROOM_BYTES:
             raise RuntimeError('Not enough temporary space above restore headroom')
+        remaining()
         # Never send rclone directly to the published token. On failure,
         # cleanup is confined to this fresh private workspace.
         workspace=tempfile.TemporaryDirectory(prefix='.restore-',dir=stage)
@@ -1115,7 +1130,8 @@ class BackupWorker:
             private=Path(workspace.name)/'download.media'
             self.run('copyto','--immutable','--checksum','--max-transfer',str(ref['bytes']+1)+'B',
                      '--cutoff-mode','HARD','--',self.target_file(target,ref['media']),str(private),
-                     timeout=min(7200,deadline-time.monotonic()),file_limit=ref['bytes'])
+                     timeout=min(7200,remaining()),file_limit=ref['bytes'])
+            remaining()
             media_fd=stage_fd=control_fd=None
             try:
                 with pinned_file(private,ref['bytes']) as (stream,before):
@@ -1162,6 +1178,7 @@ class BackupWorker:
                 os.fsync(media_fd)
                 check_stage()
                 check_private(file_identity(after))
+                remaining()
                 # Link the verified descriptor rather than reopening an
                 # untrusted name. linkat refuses an existing public token.
                 if sys.platform.startswith('linux'):
@@ -1196,6 +1213,7 @@ class BackupWorker:
                 if (file_identity(os.stat(path.name,dir_fd=stage_fd,follow_symlinks=False))!=file_identity(final)
                         or file_identity(os.fstat(media_fd))!=file_identity(final)):
                     raise RuntimeError('Restored file changed during workspace cleanup')
+                remaining()
                 # Do not unlink a public name on failure: it may belong to someone else.
             finally:
                 if control_fd is not None:os.close(control_fd)
@@ -1203,6 +1221,7 @@ class BackupWorker:
                 if media_fd is not None:os.close(media_fd)
         finally:
             if not cleaned:workspace.cleanup()
+        remaining()
         return {'restored':True}
 
     def execute(self, req):

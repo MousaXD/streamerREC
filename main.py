@@ -2449,6 +2449,10 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *,
                 # TikTok FLV can change parameter sets within one capture. Keep
                 # them in-band instead of relying on one static MP4 header.
                 codec = (await probe_media(source) or {}).get("video_codec")
+                # Probe can await a child while disk headroom or source
+                # ownership changes. Revalidate before spawning the remux.
+                if _capture_file_info(source) != info or not _space_available(info[1]):
+                    raise OSError("Remux source changed or free space is insufficient after probe")
                 if codec is None:
                     raise OSError("Could not identify Streamlink video codec")
                 if codec == "h264":
@@ -5387,7 +5391,9 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         stage_owned = False
         prepared = None
         try:
-            await call_backup("restore", timeout=7500, ref=expected_ref, token=token)
+            result = await call_backup("restore", timeout=7500, ref=expected_ref, token=token)
+            if not isinstance(result, dict) or result.get("restored") is not True:
+                raise RuntimeError("Host worker did not confirm restore publication")
             stage_owned = True
             check_restore_owner()
             if not _space_available(ref["bytes"]):
@@ -5504,15 +5510,46 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         if action == "sync" and not local:
             if fast:
                 raise RuntimeError("Backup outside approved mounted folders; no video downloaded")
-            updated=(await call_backup("sync_metadata", timeout=300, ref=ref, metadata=_backup_metadata(rec)))["ref"]
-            _store_receipt(rec,updated,primary=True)
-            if not _save_state_sync(durable=True):
-                raise RuntimeError("Could not persist backup metadata")
-            if destination and (destination!=updated["destination"] or updated.get("destination_identity")!=settings.get("backup_destination_identity")):
-                migrated=(await call_backup("replicate",timeout=14800,ref=updated,destination=destination,destination_identity=settings.get("backup_destination_identity")))["ref"]
-                _store_receipt(rec,migrated,primary=True)
+            from copy import deepcopy
+            metadata = deepcopy(_backup_metadata(rec))
+            target_config = deepcopy((settings.get("backup_destination"), settings.get("backup_destination_identity")))
+            expected_ref = deepcopy(ref)
+            expected_copies = deepcopy(rec.get("backup_copies", []))
+            def check_owner(current, expected, copies):
+                if (recordings.get(rid) is not rec or not _backup_eligible(rec)
+                        or not same_local() or rec.get("backup") is not current or current != expected
+                        or rec.get("backup_copies", []) != copies or _backup_metadata(rec) != metadata
+                        or (settings.get("backup_destination"), settings.get("backup_destination_identity")) != target_config
+                        or _fast_mounted_backup_enabled() != quick_mode):
+                    raise RuntimeError("Recording changed during backup metadata synchronization")
+            def commit_receipt(candidate):
+                previous = {key: rec[key] for key in ("backup", "backup_copies") if key in rec}
+                _store_receipt(rec, candidate, primary=True)
                 if not _save_state_sync(durable=True):
-                    raise RuntimeError("Could not persist migrated backup receipt")
+                    for key in ("backup", "backup_copies"):
+                        if key in previous:
+                            rec[key] = previous[key]
+                        else:
+                            rec.pop(key, None)
+                    raise RuntimeError("Could not persist backup metadata")
+            updated = (await call_backup("sync_metadata", timeout=300, ref=expected_ref, metadata=metadata))["ref"]
+            check_owner(ref, expected_ref, expected_copies)
+            if not isinstance(updated, dict) or any(updated.get(k) != expected_ref.get(k)
+                    for k in ("destination", "destination_identity", "media", "md5", "bytes")):
+                raise RuntimeError("Backup media identity changed during metadata synchronization")
+            commit_receipt(updated)
+            if destination and (destination!=updated["destination"] or updated.get("destination_identity")!=target_config[1]):
+                expected_updated = deepcopy(updated)
+                expected_copies = deepcopy(rec.get("backup_copies", []))
+                migrated = (await call_backup("replicate", timeout=14800, ref=expected_updated,
+                                             destination=destination, destination_identity=target_config[1]))["ref"]
+                check_owner(updated, expected_updated, expected_copies)
+                if (not isinstance(migrated, dict) or migrated.get("destination") != destination
+                        or migrated.get("destination_identity") != target_config[1]
+                        or any(migrated.get(k) != expected_updated.get(k)
+                               for k in ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))):
+                    raise RuntimeError("Backup identity changed during replication")
+                commit_receipt(migrated)
             await _sync_mirrors(rec,rec["backup"])
             rec.pop("backup_error", None)
             _save_state()
