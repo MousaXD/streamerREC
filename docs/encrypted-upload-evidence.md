@@ -567,3 +567,25 @@ database, its resistance to rollback, or provider durability. The
 synthetic authority fixture uses a fourth real signing key and explicitly
 rejects replay, cross-purpose signatures, evidence-key substitution and
 absent authority records. No production authority is installed.
+
+### Canonical checkpoint parsing and offline acknowledgement audit
+
+`parse_checkpoint(statement)` validates the bounded v1 domain and strict
+JSON shape, then reconstructs the canonical statement including the
+issuance commitment and requires byte equality. The acknowledgement
+message helper rejects noncanonical or inconsistent statements before
+signing. This does not replace the authority's own issued/consumed record
+comparison.
+
+`verify_historical_ack` validates a separately retained acknowledgement
+with the original externally trusted authority public key and pin, original
+expected nonce and purpose, exact statement, and independently known
+transport pin (distinct from the other three pins). This is an offline
+signature check, not a full archive verification or a current lookup.
+The caller must separately retain and authenticate the trust inputs.
+A rotated authority can answer fresh lookups only under its separately
+approved new pin; historical signatures remain verifiable under their
+original pins. Results deliberately report freshness not established,
+cloud durability unknown and deletion_authorized false. The synthetic
+rotation and replay fixtures do not establish production key custody,
+provider authentication or nonrollbackable authority state.

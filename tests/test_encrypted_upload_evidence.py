@@ -339,7 +339,7 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         def retain_final(statement,*,timeout):
             prefix=b'StreamRec retained evidence checkpoint v1\0'
             self.assertTrue(statement.startswith(prefix))
-            parsed=evidence.strict_json(statement[len(prefix):])
+            parsed=archive.parse_checkpoint(statement)
             ctx=parsed['context']
             self.assertEqual((ctx['challenge'],parsed['issuance_commitment'],ctx['manifest_fingerprint'],
                               ctx['observation_fingerprint'],ctx['issued'],ctx['expires']),issued_tuple)
@@ -373,6 +373,14 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         completion_ack=result.pop('checkpoint_ack')
         self.assertEqual(completion_ack['authority_fingerprint'],authority_pin)
         self.assertEqual(completion_ack['purpose'],'retain')
+        historical_statement=archive.checkpoint_bytes(publication['context'],publication['sha256'])
+        historical_ack_args=dict(authority_key=authority_public,authority_fingerprint=authority_pin,
+            expected_transport_fingerprint=pins['transport'],expected_nonce=completion_ack['nonce'],expected_purpose='retain')
+        self.assertEqual(archive.verify_historical_ack(historical_statement,completion_ack,**historical_ack_args)['freshness'],'not_established')
+        for changed in ({'expected_nonce':'0'*64},{'expected_purpose':'lookup'},
+                        {'expected_transport_fingerprint':authority_pin}):
+            with self.subTest(changed=changed),self.assertRaises(ValueError):
+                archive.verify_historical_ack(historical_statement,completion_ack,**{**historical_ack_args,**changed})
         self.assertEqual(result,expected)
         retained=destination/publication['name']
         trusted=dict(expected_sha256=publication['sha256'],expected_context=publication['context'])
@@ -517,6 +525,23 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             db.execute('UPDATE authority SET checkpoint=? WHERE challenge=?',(statement,challenge))
         with self.assertRaises(ValueError):
             archive.review(second,**{**second_trust,'expected_context':{**checkpoint['context'],'manifest_fingerprint':old_pins['manifest']}},check_final=check_final)
+        # Rotate the separately authorized lookup key as well. Historical
+        # acknowledgement verification continues under the original pin.
+        next_private=root/'checkpoint-next.pem';next_public=root/'checkpoint-next.der'
+        openssl('genpkey','-algorithm','ED25519','-out',next_private)
+        openssl('pkey','-in',next_private,'-pubout','-outform','DER','-out',next_public)
+        next_pin=hashlib.sha256(next_public.read_bytes()).hexdigest()
+        def rotated_lookup(statement,*,nonce,purpose,timeout):
+            self.assertTrue(check_final(statement,timeout=timeout))
+            return sign('checkpoint-next',archive.checkpoint_ack_message(statement,nonce,purpose=purpose),timeout=timeout)
+        next_trust=dict(authority_key=next_public,authority_fingerprint=next_pin)
+        self.assertEqual(archive.review(retained,**trusted,check_final=rotated_lookup,**next_trust)['checkpoint_ack']['authority_fingerprint'],next_pin)
+        self.assertEqual(archive.review(second,**second_trust,check_final=rotated_lookup,**next_trust)['archive_checkpoint'],'signed_lookup_verified')
+        with self.assertRaises(ValueError):
+            archive.review(retained,**trusted,check_final=rotated_lookup,**trust_authority)
+        self.assertFalse(archive.verify_historical_ack(historical_statement,completion_ack,**historical_ack_args)['deletion_authorized'])
+        with self.assertRaises(ValueError):
+            archive.verify_historical_ack(historical_statement,completion_ack,**{**historical_ack_args,**next_trust})
         second_raw=second.read_bytes()
         ledger.write_bytes(before_second)
         with self.assertRaises(ValueError):consume(archive_dir=destination,retain_final=retain_final)

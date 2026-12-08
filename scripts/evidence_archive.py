@@ -238,14 +238,61 @@ def checkpoint_bytes(context, archive_sha256):
             json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('ascii'))
 
 
+def parse_checkpoint(statement):
+    """Strict bounded authority-side decoding of the exact v1 statement.
+
+    This validates structure and commitment only. The authority still
+    has to compare it to its independently issued and consumed record.
+    """
+    prefix = b'StreamRec retained evidence checkpoint v1\0'
+    evidence.require(type(statement) is bytes and len(prefix)<len(statement)<=HEADER_LIMIT
+                     and statement.startswith(prefix))
+    value = evidence.strict_json(statement[len(prefix):])
+    evidence.require(isinstance(value,dict) and set(value)==
+                     {'schema','context','archive_sha256','issuance_commitment'}
+                     and type(value['schema']) is int and value['schema']==1)
+    evidence.require(checkpoint_bytes(value['context'],value['archive_sha256'])==statement)
+    return value
+
+
 def checkpoint_ack_message(statement, nonce, *, purpose):
     """Domain-separate completion from historical lookup and bind a fresh nonce."""
-    evidence.require(isinstance(statement, bytes) and 0 < len(statement) <= HEADER_LIMIT
-                     and type(nonce) is str and evidence.SHA.fullmatch(nonce) is not None
+    parse_checkpoint(statement)
+    evidence.require(type(nonce) is str and evidence.SHA.fullmatch(nonce) is not None
                      and purpose in ('retain', 'lookup'))
     return (b'StreamRec evidence checkpoint acknowledgement v1\0' +
             purpose.encode('ascii') + b'\0' + bytes.fromhex(nonce) +
             hashlib.sha256(statement).digest())
+
+
+def verify_historical_ack(statement, acknowledgement, *, authority_key,
+                          authority_fingerprint, expected_transport_fingerprint,
+                          expected_nonce, expected_purpose, timeout=5):
+    """Verify a separately retained acknowledgement under its original pin.
+
+    Neither the signed nonce nor this offline check establishes current
+    authority state. Fresh review must use a fresh challenge/lookup.
+    """
+    parsed = parse_checkpoint(statement)
+    evidence.require(isinstance(acknowledgement,dict) and set(acknowledgement)==
+                     {'authority_fingerprint','nonce','purpose','signature'})
+    evidence.require(acknowledgement['authority_fingerprint']==authority_fingerprint
+                     and acknowledgement['nonce']==expected_nonce
+                     and acknowledgement['purpose']==expected_purpose
+                     and type(acknowledgement['signature']) is str
+                     and len(acknowledgement['signature'])==128
+                     and all(c in '0123456789abcdef' for c in acknowledgement['signature']))
+    evidence.require(isinstance(authority_fingerprint,str) and evidence.SHA.fullmatch(authority_fingerprint) is not None
+                     and isinstance(expected_transport_fingerprint,str)
+                     and evidence.SHA.fullmatch(expected_transport_fingerprint) is not None
+                     and len({authority_fingerprint,expected_transport_fingerprint,
+                              parsed['context']['manifest_fingerprint'],parsed['context']['observation_fingerprint']})==4)
+    key=evidence.verified_key(Path(authority_key),authority_fingerprint)
+    evidence.verify_signature(key,bytes.fromhex(acknowledgement['signature']),
+                              checkpoint_ack_message(statement,expected_nonce,purpose=expected_purpose),
+                              timeout=timeout)
+    return {'comparison':'historical_checkpoint_signature_verified','freshness':'not_established',
+            'cloud_durability':'unknown','deletion_authorized':False}
 
 
 def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,

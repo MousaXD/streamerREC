@@ -26,6 +26,20 @@ def fixture():
 
 
 class FramingTests(unittest.TestCase):
+    def test_checkpoint_parser_rejects_noncanonical_or_unbound_statement(self):
+        statement=archive.checkpoint_bytes(context(),'6'*64)
+        parsed=archive.parse_checkpoint(statement)
+        self.assertEqual(parsed['context'],context())
+        prefix,body=statement.split(b'\0',1)
+        for changed in (statement+b' ',prefix+b'\0'+body.replace(b'"schema":1',b'"schema":true',1),
+                        prefix+b'\0'+body.replace(b'"archive_sha256":',b'"schema":1,"archive_sha256":',1),
+                        prefix+b'\0'+body.replace(parsed['issuance_commitment'].encode(),b'v3:'+b'0'*64),
+                        b'foreign'+body):
+            with self.subTest(changed=changed[:40]),self.assertRaises(ValueError):
+                archive.parse_checkpoint(changed)
+            with self.assertRaises(ValueError):
+                archive.checkpoint_ack_message(changed,'9'*64,purpose='lookup')
+
     def test_framing_limits_and_trailing_bytes(self):
         raw=archive.encode(context(),fixture())
         self.assertEqual(archive.decode(raw),(context(),fixture()))
