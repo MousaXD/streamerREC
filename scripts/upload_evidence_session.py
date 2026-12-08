@@ -22,6 +22,25 @@ from scripts import check_encrypted_upload_evidence as evidence
 
 MAX_SESSIONS = 1024
 APPLICATION_ID = 0x53524556  # SREV, a separate offline evidence ledger
+_SESSION_SCHEMA = """CREATE TABLE sessions (
+                challenge TEXT PRIMARY KEY, receipt TEXT NOT NULL,
+                manifest_pin TEXT NOT NULL, observation_pin TEXT NOT NULL,
+                issued INTEGER NOT NULL, expires INTEGER NOT NULL,
+                consumed INTEGER NOT NULL CHECK(consumed IN (0,1)))"""
+
+
+def _require_schema(db):
+    # Original v1 ledgers have exactly this table and its implicit primary
+    # key index. No triggers, views, alternate schema or additional indexes
+    # are authorized to affect durable challenge consumption.
+    evidence.require(db.execute('PRAGMA application_id').fetchone()==(APPLICATION_ID,)
+                     and db.execute('PRAGMA user_version').fetchone()==(1,))
+    objects=db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name LIMIT 3").fetchall()
+    evidence.require(len(objects)==2 and objects[0]==('index','sqlite_autoindex_sessions_1','sessions',None)
+                     and objects[1][:3]==('table','sessions','sessions')
+                     and isinstance(objects[1][3],str)
+                     and objects[1][3].split()==_SESSION_SCHEMA.split())
+
 
 
 def _ledger_identity(path):
@@ -68,20 +87,14 @@ def ledger(path, *, create=False):
         # A failed initial creation leaves a private empty file, not a ledger
         # that may be silently reinitialized on verification.
         if not created:
-            evidence.require(db.execute('PRAGMA application_id').fetchone() == (APPLICATION_ID,)
-                             and db.execute('PRAGMA user_version').fetchone() == (1,)
-                             and db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [('sessions',)])
+            _require_schema(db)
         db.execute('PRAGMA synchronous=FULL')
         evidence.require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',))
         if created:
             db.execute('BEGIN IMMEDIATE')
             db.execute(f'PRAGMA application_id={APPLICATION_ID}')
             db.execute('PRAGMA user_version=1')
-            db.execute('''CREATE TABLE sessions (
-                challenge TEXT PRIMARY KEY, receipt TEXT NOT NULL,
-                manifest_pin TEXT NOT NULL, observation_pin TEXT NOT NULL,
-                issued INTEGER NOT NULL, expires INTEGER NOT NULL,
-                consumed INTEGER NOT NULL CHECK(consumed IN (0,1)))''')
+            db.execute(_SESSION_SCHEMA)
             db.commit()
         evidence.require(_ledger_identity(path)==identity)
         yield db
@@ -110,8 +123,7 @@ def _session_row_guard(path, identity, challenge, expected, remaining, *, writer
         evidence.require(_ledger_identity(path)==identity)
         db.execute('BEGIN IMMEDIATE' if writer_fence else 'BEGIN')
         evidence.require(db.execute('PRAGMA journal_mode').fetchone()==('delete',))
-        evidence.require(db.execute('PRAGMA application_id').fetchone()==(APPLICATION_ID,)
-                         and db.execute('PRAGMA user_version').fetchone()==(1,))
+        _require_schema(db)
         row=db.execute('SELECT receipt,manifest_pin,observation_pin,issued,expires,consumed '
                        'FROM sessions WHERE challenge=?',(challenge,)).fetchone()
         evidence.require(row is not None and len(row)==len(expected)
@@ -194,6 +206,7 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
     with ledger(path, create=True) as db:
         identity=_ledger_identity(path)
         db.execute('BEGIN IMMEDIATE')
+        _require_schema(db)
         evidence.require(db.execute('SELECT count(*) FROM sessions').fetchone()[0] < MAX_SESSIONS)
         db.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?,0)',
                    (challenge, commitment, manifest_fingerprint, observation_fingerprint, current, current + ttl))
@@ -232,6 +245,7 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
     with ledger(path) as db:
         identity=_ledger_identity(path)
         db.execute('BEGIN IMMEDIATE')
+        _require_schema(db)
         row = db.execute('SELECT receipt,manifest_pin,observation_pin,issued,expires,consumed '
                          'FROM sessions WHERE challenge=?', (challenge,)).fetchone()
         evidence.require(row is not None and row[5] == 0
@@ -370,6 +384,11 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
     if publication_identity is not None:
         archive.require_archive_identity(Path(archive_dir)/result['archive']['name'],publication_identity)
     require_claim()
+    # The final ledger sample can itself outlast or replace the retained
+    # pathname. Re-sample the exact publication before returning success.
+    if publication_identity is not None:
+        archive.require_archive_identity(Path(archive_dir)/result['archive']['name'],publication_identity)
+        remaining()
     if claim_ack is not None:
         result['claim_ack']=claim_ack
     return result

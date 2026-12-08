@@ -341,3 +341,38 @@ with patch.object(a.os,'link',side_effect=crash):
             read.assert_not_called()
         self.assertFalse(list(self.root.glob('*.srev')))
         self.assertFalse(completed)
+
+    def test_consume_refuses_archive_replacement_during_final_ledger_sample(self):
+        receipt=self.root/'receipt';receipt.write_text('{}')
+        scope=self.root/'scope'
+        scope.write_text(json.dumps(dict(schema=4,provider='google_drive_v3',namespace_id='fixture',
+            root_id='root',collector_principal='collector',mapping_profile_sha256='1'*64,
+            receipt_sha256=evidence.read(receipt)[1],plaintext_sha256={'media':'2'*64,'metadata':'3'*64},
+            object_set_sha256='4'*64,collector_key_sha256='5'*64,mapping_sha256='6'*64,
+            transport_key_sha256='7'*64)))
+        ledger=self.root/'ledger'
+        challenge=session.issue(ledger,receipt,'8'*64,'5'*64,now=1000,
+            ttl=60,scope_path=scope,require_independent_claim=True)['challenge']
+        part=self.root/'part';part.write_bytes(b'fixture')
+        final=self.root/(challenge+'.srev')
+        retained=[];replaced=[]
+        original=session._require_session_row
+        def retain(*args,**kwargs):
+            retained.append(final.read_bytes());return True
+        def guard(*args,**kwargs):
+            original(*args,**kwargs)
+            if retained and not replaced:
+                clone=self.root/'replacement';clone.write_bytes(retained[0]);clone.chmod(0o600)
+                old=final.stat().st_ino;os.replace(clone,final)
+                replaced.append((old,final.stat().st_ino))
+        # Isolate publication; real signatures are covered by scope-4 integration.
+        with patch.object(evidence,'compare_authenticated',return_value={'comparison':'fixture'}), \
+             patch.object(session,'_require_session_row',side_effect=guard):
+            with self.assertRaises((ValueError,OSError)):
+                session.consume(ledger,challenge,receipt,part,part,manifest_key=part,
+                    manifest_signature=part,observation_key=part,observation_signature=part,
+                    now=1010,scope_path=scope,claim_final=lambda *a,**k:True,
+                    transcript_path=part,transport_key=part,archive_dir=self.root,retain_final=retain)
+        self.assertEqual(len(replaced),1)
+        self.assertNotEqual(*replaced[0])
+        self.assertEqual(final.read_bytes(),retained[0])

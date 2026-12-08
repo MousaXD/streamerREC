@@ -1038,6 +1038,27 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             verify.assert_not_called()
         self.assertEqual(len(claims),1)
 
+    def test_ledger_refuses_unexpected_schema_objects_before_claim_and_after_verification(self):
+        dummy=dict(manifest_key=self.manifest,manifest_signature=self.manifest,
+                   observation_key=self.observation,observation_signature=self.observation)
+        for late in (False,True):
+            with self.subTest(late=late):
+                path=self.receipt.parent/('schema-'+str(late)+'.sqlite3')
+                challenge=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=30)['challenge']
+                def mutate():
+                    with sqlite3.connect(path) as db:
+                        db.execute("CREATE TRIGGER unexpected AFTER UPDATE ON sessions BEGIN SELECT 1; END")
+                if not late:mutate()
+                def compare(*args,**kw):
+                    if late:mutate()
+                    return {'comparison':'fixture'}
+                with patch.object(evidence,'compare_authenticated',side_effect=compare) as verify:
+                    with self.assertRaises(ValueError):
+                        session.consume(path,challenge,self.receipt,self.manifest,self.observation,now=1010,**dummy)
+                    self.assertEqual(verify.call_count,int(late))
+                with sqlite3.connect(path) as db:
+                    self.assertEqual(db.execute('SELECT consumed FROM sessions').fetchone(),(int(late),))
+
     def test_ledger_journal_mode_change_during_verification_is_refused(self):
         path=self.receipt.parent/'mode.sqlite3'
         challenge=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=30)['challenge']
