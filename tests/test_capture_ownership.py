@@ -467,6 +467,43 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('last diagnostic',rec['log'])
         self.assertLessEqual(len(rec['log']),main.get_log_limits()[0])
 
+    async def test_invalid_numeric_progress_does_not_abort_owned_capture(self):
+        rec=self.record('progress-overflow')
+        async def spawn(*cmd,**kwargs):
+            self.output(cmd).write_bytes(b'owned capture')
+            return FixtureProcess(['frame=123 bitrate=1000kbits/s size='+'9'*400+'GiB',
+                                   '[download] '+'9'*400+'MiB at 1MiB/s',
+                                   '[download] 1KiB at 1MiB/s'])
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn):
+            await main._run_recording(rec['id'])
+        self.assertEqual(rec['status'],'completed')
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned capture')
+        self.assertEqual(rec['bytes'],len(b'owned capture'))
+        self.assertIsNone(self.channels[rec['id']]['recording_id'])
+
+    async def test_cancelled_optional_duration_probe_releases_finished_capture(self):
+        rec=self.record('cancel-duration')
+        entered=asyncio.Event()
+        async def spawn(*cmd,**kwargs):
+            self.output(cmd).write_bytes(b'owned capture')
+            return FixtureProcess()
+        async def measure(*args):
+            entered.set()
+            await asyncio.Future()
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn), \
+             patch.object(main,'_measure_recording_duration',side_effect=measure):
+            task=asyncio.create_task(main.run_recording(rec['id']))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):await task
+            finally:
+                if not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
+        self.assertIsNone(self.channels[rec['id']]['recording_id'])
+        self.assertNotIn(rec['id'],main._finalizing_ids)
+        self.assertEqual(rec['status'],'completed')
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned capture')
+
     async def test_diagnostic_parser_handles_split_utf8_delimiters_and_bounded_lines(self):
         reader=asyncio.StreamReader(limit=32)
         expected='fixture \u00e9'

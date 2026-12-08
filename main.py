@@ -3040,7 +3040,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 if m_size:
                     v = float(m_size.group(1))
                     u = {"GiB": 1024**3, "MiB": 1024**2, "KiB": 1024, "B": 1}[m_size.group(2)]
-                    rec["bytes"] = int(v * u)
+                    reported = v * u
+                    if math.isfinite(reported) and 0 <= reported < 2**63:
+                        rec["bytes"] = int(reported)
                 m_br = re.search(r"bitrate=\s*(\d+\.?\d*\s*\w+bits/s)", line)
                 if m_br:
                     rec["speed"] = m_br.group(1)
@@ -3050,7 +3052,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 if m:
                     v = float(m.group(1))
                     u = {"GiB": 1024**3, "MiB": 1024**2, "KiB": 1024, "B": 1}[m.group(2)]
-                    rec["bytes"] = int(v * u)
+                    reported = v * u
+                    if math.isfinite(reported) and 0 <= reported < 2**63:
+                        rec["bytes"] = int(reported)
                 m2 = re.search(r"(\d+\.?\d*\s*(?:GiB|MiB|KiB|B)/s)", line)
                 if m2:
                     rec["speed"] = m2.group(1)
@@ -3263,35 +3267,38 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         except OSError:
             pass
 
-        await _measure_recording_duration(rec)
+        try:
+            await _measure_recording_duration(rec)
+        finally:
+            # Optional metadata probing must not strand a reaped capture.
 
-        _finalizing_ids.discard(rec_id)
-        # Only clear the channel's recording pointer if it still points at US —
-        # a subsequent Record click could have already started a new rec_id.
-        if ch_id := rec.get("channel_id"):
-            ch_entry = channels.get(ch_id)
-            if ch_entry and ch_entry.get("recording_id") == rec_id:
-                ch_entry["recording_id"] = None
-                ch_entry["is_live"]      = False
-                ch_entry["viewer_count"] = None
-                ch_entry.pop("capture_engine", None)
-                ch_entry.pop("engine_checked_at", None)
-                if rec.get("live_check_status") == "unknown":
-                    ch_entry["live_check_status"] = "unknown"
-                    ch_entry["live_check_message"] = rec.get("error")
-                else:
-                    ch_entry.pop("live_check_status", None)
-                    ch_entry.pop("live_check_message", None)
-                # A completed segment or uncertain startup warrants a prompt status
-                # recheck, not blind capture retry. Explicit refusal takes precedence.
-                if rec.get("storage_stop"):
-                    _note_storage_block(ch_id, ch_entry)
-                    _monitor_request_recheck(ch_id, ch_entry)
-                elif not rec.get("stopping") or rec.get("capture_interruption") in ("stalled", "startup_timeout"):
-                    _monitor_note_capture_end(ch_id, ch_entry, rec)
-                    _monitor_request_recheck(ch_id, ch_entry)
+            _finalizing_ids.discard(rec_id)
+            # Only clear the channel's recording pointer if it still points at US —
+            # a subsequent Record click could have already started a new rec_id.
+            if ch_id := rec.get("channel_id"):
+                ch_entry = channels.get(ch_id)
+                if ch_entry and ch_entry.get("recording_id") == rec_id:
+                    ch_entry["recording_id"] = None
+                    ch_entry["is_live"]      = False
+                    ch_entry["viewer_count"] = None
+                    ch_entry.pop("capture_engine", None)
+                    ch_entry.pop("engine_checked_at", None)
+                    if rec.get("live_check_status") == "unknown":
+                        ch_entry["live_check_status"] = "unknown"
+                        ch_entry["live_check_message"] = rec.get("error")
+                    else:
+                        ch_entry.pop("live_check_status", None)
+                        ch_entry.pop("live_check_message", None)
+                    # A completed segment or uncertain startup warrants a prompt status
+                    # recheck, not blind capture retry. Explicit refusal takes precedence.
+                    if rec.get("storage_stop"):
+                        _note_storage_block(ch_id, ch_entry)
+                        _monitor_request_recheck(ch_id, ch_entry)
+                    elif not rec.get("stopping") or rec.get("capture_interruption") in ("stalled", "startup_timeout"):
+                        _monitor_note_capture_end(ch_id, ch_entry, rec)
+                        _monitor_request_recheck(ch_id, ch_entry)
 
-        _save_state()
+            _save_state()
 
         if ch_id := rec.get("channel_id"):
             _prune_channel_recordings(ch_id)
