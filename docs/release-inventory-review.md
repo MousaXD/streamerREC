@@ -113,3 +113,12 @@ when duplicate metadata advertises the same version. Duplicate distribution
 metadata makes import/installation provenance ambiguous; do not collapse it
 into one apparently checked identity. This check does not prove the loaded
 module came from the exact reviewed wheel or establish native clearance.
+
+The offline release gate now also validates supported public package identity
+syntax, canonical unique normalized PyPI names, a single Debian release and
+exact correspondence of Debian query identities to the observed binary
+source rows. Advertised complete query counts cannot validate an extra
+unobserved source, alternate distribution release or ambiguous duplicate.
+Multiple versions of a legitimate registry crate remain supported. These
+checks strengthen provenance consistency, not package authenticity or
+advisory provider completeness.

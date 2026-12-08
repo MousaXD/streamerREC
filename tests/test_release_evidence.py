@@ -221,6 +221,22 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'native artifact identity'):
             self.compare()
 
+    def test_coverage_counts_do_not_accept_ambiguous_package_identity(self):
+        for extra in ([['PyPI','curl-cffi','0.17.0'],['PyPI','curl_cffi','0.17.0']],
+                      [['PyPI','curl-cffi','0.17.0'],['PyPI','curl-cffi','0.18.0']],
+                      [['Debian:12','fixture','1']],
+                      [['Debian:13','unobserved','1']],
+                      [['unknown','fixture','1']]):
+            with self.subTest(extra=extra):
+                row=report('recorder')
+                row['public_package_versions']+=extra
+                row['osv'].update(checked=len(row['public_package_versions']),total=len(row['public_package_versions']))
+                with self.assertRaises(ValueError):gate.validate(row,'recorder',REVISION)
+        row=report('signer')
+        row['public_package_versions'] += [['crates.io','fixture','1'],['crates.io','fixture','2']]
+        row['osv'].update(checked=3,total=3)
+        gate.validate(row,'signer',REVISION)
+
     def test_duplicate_json_keys_and_duplicate_package_rows_rejected(self):
         path = self.actual / 'egress-inventory.json'
         path.write_text('{"schema":1,"schema":1}')

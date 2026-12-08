@@ -74,10 +74,28 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
     identities = set(map(tuple, packages))
     if len(identities) != len(packages):
         raise ValueError('Duplicate public package identity')
+    python_names=set()
+    debian_versions=set()
+    for ecosystem,name,version in identities:
+        if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}',name)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+:~!\-]{0,127}',version)):
+            raise ValueError('Invalid public package identity')
+        if ecosystem=='PyPI':
+            normalized=re.sub(r'[-_.]+','-',name).lower()
+            if name!=normalized or normalized in python_names:
+                raise ValueError('Ambiguous Python distribution identity')
+            python_names.add(normalized)
+        elif re.fullmatch(r'Debian:[0-9]{1,2}',ecosystem):
+            debian_versions.add(ecosystem)
+        elif ecosystem not in ('crates.io','Go'):
+            raise ValueError('Unsupported advisory ecosystem')
+    if len(debian_versions)!=1:
+        raise ValueError('Ambiguous Debian advisory release')
     os_packages = row.get('os_packages')
     if not isinstance(os_packages, list) or not 0 < len(os_packages) <= MAX_PACKAGES:
         raise ValueError('Missing OS inventory')
     names = set()
+    observed_sources=set()
     debian_sources = {(n,v) for e,n,v in identities if e.startswith('Debian:')}
     for package in os_packages:
         if (not isinstance(package, dict) or set(package) != {'binary', 'version', 'source', 'source_version'}
@@ -86,6 +104,9 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
                 or (package['source'],package['source_version']) not in debian_sources):
             raise ValueError('OS package/source inventory inconsistent')
         names.add(package['binary'])
+        observed_sources.add((package['source'],package['source_version']))
+    if observed_sources!=debian_sources:
+        raise ValueError('Unobserved Debian advisory identity')
     files = row.get('verified_file_sha256')
     required = {'recorder': {'/app/main.py', '/app/index.html', '/app/requirements.lock', '/usr/local/bin/yt-dlp'},
                 'ingress': {'/app/ingress.py'}, 'egress': {'/etc/squid/squid.conf'},
