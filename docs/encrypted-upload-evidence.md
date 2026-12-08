@@ -275,3 +275,24 @@ provider context. The local synthetic process fixture demonstrates IPC and
 key-based statement verification, not isolation of real key custody or real
 provider authentication. No provider endpoint, OAuth client or credentials
 are shipped; durability and deletion authorization remain unknown/false.
+
+### Scoped producer authorization
+
+`ScopedCollectorAuthority` is an injectable server-side exchange, not an
+installed service. It independently verifies the receipt, pinned uploader
+signature, verifier-supplied scope digest and declared ancestry before any
+provider request. It accepts only the exact two parent-first sweeps and three
+identity checks, with a fixed field list, bounded unique nonces and a shared
+deadline. Before the first provider call it requires an injected atomic,
+durable one-shot challenge claim bound to the scope, manifest and time window.
+An admitted failure burns the in-memory session; there is no resume. Only
+validated, normalized metadata is signed by the independent callback via a
+domain-separated message digest. A failed claim, foreign object, identity
+mismatch, non-200/redirect, deadline or malformed signature cannot produce a
+successful statement. The fixture uses SQLite and a separate OpenSSL signing
+process; recreating the authority cannot reuse a claimed challenge in that
+fixture. SQLite alone is not rollback-resistant: the real claim implementation
+must be backed by an independently protected monotonic authority. Provider
+authentication, actual signing-key custody, independent mapping completeness,
+trusted clock and nonrollbackable persistence remain operator prerequisites.
+No provider client or credentials are installed.

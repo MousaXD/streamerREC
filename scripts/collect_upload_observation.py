@@ -14,6 +14,7 @@ import secrets
 import socket
 import stat
 import struct
+import threading
 import time
 
 from scripts import check_encrypted_upload_evidence as evidence
@@ -130,19 +131,9 @@ def collect_authenticated(receipt_path, manifest_path, scope_path, *, collector_
     return collect(receipt_path,manifest_path,scope_path,adapter=adapter,recheck=True,**kwargs)
 
 
-def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
-            manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
-            adapter, clock=time.time, monotonic=time.monotonic, recheck=False):
-    """Return an unsigned schema-2 observation only after all checks pass.
-
-    Challenge, scope digest, pins and window must arrive via a trusted verifier
-    channel. Adapter results are assertions of that trusted adapter, not
-    independent provider signatures. It must actually enforce supplied timeout.
-    """
-    current=int(clock())
-    evidence.require(evidence.timestamp(issued) and evidence.timestamp(expires)
-                     and issued <= current <= expires and 1 <= expires-issued <= 3600)
-    deadline=monotonic()+max(0,expires-current)
+def _authorized_context(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
+                        manifest_key, manifest_fingerprint, manifest_signature):
+    evidence.require(isinstance(challenge,str) and evidence.SHA.fullmatch(challenge) is not None)
     receipt,receipt_digest=evidence.read(receipt_path)
     scope,actual_scope=evidence.read(scope_path)
     evidence.require(isinstance(scope_digest,str) and evidence.SHA.fullmatch(scope_digest) is not None
@@ -153,6 +144,130 @@ def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
     evidence.verify_signature(key,evidence.read_bytes(manifest_signature,64),
                               evidence.signature_message('manifest',challenge,digest))
     expected=evidence.validate_manifest(receipt,receipt_digest,manifest,scope=scope,scope_digest=scope_digest)
+    return receipt,receipt_digest,scope,manifest,digest,expected
+
+
+def _parent_first(expected, root):
+    def depth(object_id):
+        count=0
+        while object_id!=root:
+            object_id=expected[object_id]['parents'][0];count+=1
+        return count
+    return sorted(expected,key=lambda i:(depth(i),i))
+
+
+def _checked_metadata(response, identity, object_id, expected):
+    evidence.require(isinstance(response,dict) and response.get('identity')==identity
+                     and response.get('requested_id')==object_id and response.get('redirected') is False
+                     and type(response.get('http_status')) is int and response['http_status']==200)
+    entry=evidence.object_fields(response.get('file'))
+    evidence.require(entry==expected[object_id])
+    return entry
+
+
+class ScopedCollectorAuthority:
+    """Server-side one-session authorization, with no built-in provider or key store.
+
+    The operator supplies independently authenticated context, an adapter, an
+    atomic durable challenge claim (outside a rollbackable local snapshot),
+    and a separate signer. All callbacks must enforce their supplied timeout.
+    A failed admitted request burns the session; no resume or unsigned fallback.
+    """
+    def __init__(self, receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
+                 manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
+                 adapter, claim_challenge, sign, clock=time.time, monotonic=time.monotonic):
+        current=int(clock())
+        evidence.require(evidence.timestamp(issued) and evidence.timestamp(expires)
+                         and issued <= current < expires and 1 <= expires-issued <= 3600)
+        self._deadline=monotonic()+expires-current
+        _,_,scope,manifest,digest,expected=_authorized_context(receipt_path,manifest_path,scope_path,
+            challenge=challenge,scope_digest=scope_digest,manifest_key=manifest_key,
+            manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature)
+        evidence.require(manifest['completed_at'] <= current and callable(claim_challenge) and callable(sign))
+        self._identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
+        self._expected=expected
+        sweep=[('metadata',i) for i in _parent_first(expected,manifest['root_id'])]+[('identity',None)]
+        self._sequence=[('identity',None)]+sweep+sweep
+        self._context=(challenge,scope_digest,digest,issued,expires)
+        self._adapter=adapter; self._claim=claim_challenge; self._sign=sign
+        self._clock=clock; self._monotonic=monotonic; self._last=current
+        self._lock=threading.Lock(); self._position=0; self._nonces=set(); self._failed=False
+
+    def __call__(self, request, *, timeout):
+        evidence.require(isinstance(request,bytes) and 0<len(request)<=4096
+                         and type(timeout) in (int,float) and 0<timeout<=5)
+        def unique(pairs):
+            result={}
+            for key,value in pairs:
+                evidence.require(key not in result);result[key]=value
+            return result
+        decoded=json.loads(request,object_pairs_hook=unique)
+        evidence.require(isinstance(decoded,dict))
+        challenge,scope,digest,issued,expires=self._context
+        nonce=decoded.get('nonce'); method=decoded.get('method')
+        evidence.require(type(decoded.get('schema')) is int and decoded['schema']==1
+                         and decoded.get('challenge')==challenge and decoded.get('scope_sha256')==scope
+                         and isinstance(nonce,str) and evidence.SHA.fullmatch(nonce) is not None)
+        keys={'schema','challenge','scope_sha256','nonce','method'}
+        if method=='metadata':
+            keys|={'object_id','fields'}
+            evidence.require(evidence.valid_id(decoded.get('object_id')) and decoded.get('fields')==list(FIELDS))
+        else:
+            evidence.require(method=='identity')
+        evidence.require(set(decoded)==keys)
+        evidence.require(self._lock.acquire(blocking=False))
+        try:
+            evidence.require(not self._failed and self._position<len(self._sequence) and nonce not in self._nonces
+                             and (method,decoded.get('object_id'))==self._sequence[self._position])
+            end=min(self._deadline,self._monotonic()+timeout)
+            def remaining():
+                current=int(self._clock()); left=end-self._monotonic()
+                evidence.require(self._last<=current<=expires and left>0)
+                self._last=current
+                return left
+            # Claim before any adapter call. A restart cannot retry a claimed
+            # challenge if the supplied durable authority really is independent.
+            if self._position==0:
+                evidence.require(self._claim(challenge,scope,digest,issued,expires,timeout=remaining()) is True)
+            self._nonces.add(nonce)
+            if method=='identity':
+                result=self._adapter.identity(timeout=remaining())
+                evidence.require(result==self._identity)
+                result=dict(self._identity)
+            else:
+                object_id=decoded['object_id']
+                result=self._adapter.metadata(object_id,fields=FIELDS,timeout=remaining())
+                entry=_checked_metadata(result,self._identity,object_id,self._expected)
+                result={'identity':self._identity,'requested_id':object_id,'redirected':False,
+                        'http_status':200,'file':entry}
+            raw=json.dumps(result,ensure_ascii=True,separators=(',',':')).encode('ascii')
+            signature=self._sign(response_message(request,raw),timeout=remaining())
+            evidence.require(isinstance(signature,bytes) and len(signature)==64)
+            remaining()
+            self._position+=1
+            return signature+raw
+        except BaseException:
+            self._failed=True
+            raise
+        finally:
+            self._lock.release()
+
+
+def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
+            manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
+            adapter, clock=time.time, monotonic=time.monotonic, recheck=False):
+    """Return an unsigned schema-2 observation only after all checks pass.
+
+    Adapter results are assertions of that trusted adapter, not independent
+    provider signatures. It must actually enforce supplied timeout.
+    """
+    current=int(clock())
+    evidence.require(evidence.timestamp(issued) and evidence.timestamp(expires)
+                     and issued <= current <= expires and 1 <= expires-issued <= 3600)
+    deadline=monotonic()+max(0,expires-current)
+    receipt,receipt_digest,scope,manifest,digest,expected=_authorized_context(receipt_path,manifest_path,scope_path,
+        challenge=challenge,scope_digest=scope_digest,manifest_key=manifest_key,
+        manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature)
     # No adapter invocation before uploader authentication, scope and complete
     # declared ancestry validation. Parent-first reads stop on foreign roots.
     identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
@@ -174,13 +289,7 @@ def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
     evidence.require(started >= manifest['completed_at'])
     actual,_=checked_call(adapter.identity)
     evidence.require(actual==identity)
-    root=manifest['root_id']
-    def depth(object_id):
-        count=0
-        while object_id!=root:
-            object_id=expected[object_id]['parents'][0];count+=1
-        return count
-    ordered=sorted(expected,key=lambda i:(depth(i),i))
+    ordered=_parent_first(expected,manifest['root_id'])
     # A second full observation under fresh per-call nonces detects a change
     # to an earlier object while later objects are being checked. It is NOT
     # an atomic provider snapshot, nor proof of future retention.
@@ -188,11 +297,7 @@ def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
         files=[]
         for object_id in ordered:
             response,observed_at=checked_call(adapter.metadata,object_id,fields=FIELDS)
-            evidence.require(isinstance(response,dict) and response.get('identity')==identity
-                             and response.get('requested_id')==object_id and response.get('redirected') is False
-                             and type(response.get('http_status')) is int and response['http_status']==200)
-            entry=evidence.object_fields(response.get('file'))
-            evidence.require(entry==expected[object_id])
+            entry=_checked_metadata(response,identity,object_id,expected)
             files.append(dict(entry,requested_id=object_id,http_status=200,observed_at=observed_at))
         actual,completed=checked_call(adapter.identity)
         evidence.require(actual==identity)

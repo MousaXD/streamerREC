@@ -380,6 +380,51 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):authenticated(transport)
         with self.assertRaises(ValueError):authenticated(collector_fingerprint=pins[0])
         with self.assertRaises(ValueError):authenticated(collector_fingerprint='0'*64)
+        # The producer must also reject requests outside the independently
+        # validated manifest, even if the caller can generate fresh nonces.
+        claim_path=root/'authority-claims.sqlite3'
+        with sqlite3.connect(claim_path) as db:
+            db.execute('CREATE TABLE claims(challenge TEXT PRIMARY KEY, scope TEXT, manifest TEXT)')
+        def claim(challenge_value,scope_value,digest,issued,expires,*,timeout):
+            self.assertEqual((challenge_value,scope_value,issued,expires),(challenge,scope_digest,1000,1060))
+            self.assertEqual(digest,hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+            with sqlite3.connect(claim_path,timeout=timeout) as db:
+                db.execute('PRAGMA synchronous=FULL')
+                return db.execute('INSERT OR IGNORE INTO claims VALUES (?,?,?)',(challenge_value,scope_value,digest)).rowcount==1
+        signing_calls=[]
+        def sign_response(message,*,timeout):
+            self.assertTrue(message.startswith(b'StreamRec independent collector response v1\0'))
+            signing_calls.append(message)
+            path=root/'authority-message';path.write_bytes(message)
+            return subprocess.check_output(['openssl','pkeyutl','-sign','-inkey',str(root/'observation.pem'),'-rawin','-in',str(path)],timeout=timeout)
+        def authority(adapter,**overrides):
+            args=dict(challenge=challenge,scope_digest=scope_digest,manifest_key=keys['manifest_key'],manifest_fingerprint=pins[0],
+                      manifest_signature=keys['manifest_signature'],issued=1000,expires=1060,clock=lambda:1010,
+                      adapter=adapter,claim_challenge=claim,sign=sign_response)
+            return collector.ScopedCollectorAuthority(self.receipt,self.manifest,scope_path,**{**args,**overrides})
+        for overrides in ({'manifest_fingerprint':'0'*64},{'scope_digest':'0'*64},{'clock':lambda:1061}):
+            adapter=Adapter()
+            with self.assertRaises(ValueError):authority(adapter,**overrides)
+            self.assertEqual((adapter.identities,adapter.calls),(0,[]))
+        adapter=Adapter();service=authority(adapter,claim_challenge=lambda *a,**k:False)
+        with self.assertRaises(ValueError):authenticated(service)
+        self.assertEqual((adapter.identities,adapter.calls,len(signing_calls)),(0,[],0))
+        adapter=Adapter();service=authority(adapter,claim_challenge=lambda *a,**k:True)
+        foreign=dict(schema=1,challenge=challenge,scope_sha256=scope_digest,nonce='1'*64,method='metadata',object_id='foreign',fields=list(collector.FIELDS))
+        with self.assertRaises(ValueError):service(json.dumps(foreign).encode(),timeout=2)
+        self.assertEqual((adapter.identities,adapter.calls,len(signing_calls)),(0,[],0))
+        with self.assertRaises(ValueError):authenticated(service) # poisoned, no retry
+        adapter=Adapter('redirect');service=authority(adapter,claim_challenge=lambda *a,**k:True)
+        with self.assertRaises(ValueError):authenticated(service)
+        self.assertEqual((adapter.identities,adapter.calls,len(signing_calls)),(1,['vault'],1))
+        signing_calls.clear()
+        adapter=Adapter();service=authority(adapter)
+        observation=authenticated(service)
+        self.assertEqual((adapter.identities,len(adapter.calls),len(signing_calls)),(3,10,13))
+        # The same challenge cannot be reused after recreating the service.
+        adapter=Adapter();restarted=authority(adapter)
+        with self.assertRaises(ValueError):authenticated(restarted)
+        self.assertEqual((adapter.identities,adapter.calls,len(signing_calls)),(0,[],13))
         # A signed 404 is still incomplete, even if visibility later recovers.
         # A mutation to an object read early is detected by the second sweep.
         for fault in ('missing','changed','late_identity'):
