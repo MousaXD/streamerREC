@@ -93,8 +93,10 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
         evidence.validate_scope(scope,receipt_digest)
         if scope['schema']>=2:
             evidence.require(scope['collector_key_sha256']==observation_fingerprint)
-        if scope['schema']==3:
+        if scope['schema']>=3:
             evidence.require(require_independent_claim)
+        if scope['schema']==4:
+            evidence.require(scope['transport_key_sha256'] not in (manifest_fingerprint,observation_fingerprint))
         commitment = evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
     if require_independent_claim:
         # Opt-in mode requires the independently reviewed full object set
@@ -124,7 +126,7 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
 
 def consume(path, challenge, receipt_path, manifest_path, observation_path, *, manifest_key,
             manifest_signature, observation_key, observation_signature, now=None, scope_path=None,
-            claim_final=None):
+            claim_final=None, transcript_path=None, transport_key=None):
     started = time.monotonic()
     wall_started = time.time() if now is None else now
     current = int(wall_started) if now is None else now
@@ -164,7 +166,7 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
             evidence.require(scope['schema']>=2 and scope['collector_key_sha256']==observation_pin)
             commitment='v3:'+commitment[3:]
         else:
-            evidence.require(scope['schema']!=3)
+            evidence.require(scope['schema']<3)
         evidence.require(receipt == commitment)
         receipt = receipt_digest
         scoped = {'scope':scope,'scope_digest':scope_digest}
@@ -182,7 +184,7 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
         manifest_signature=manifest_signature, observation_key=observation_key,
         observation_fingerprint=observation_pin, observation_signature=observation_signature,
         expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued,
-        remaining=remaining, **scoped)
+        remaining=remaining, transcript_path=transcript_path,transport_key=transport_key, **scoped)
     # A real verification can cross the session deadline. Do not report a
     # successful result after it; deterministic fixture clocks are explicit.
     # A wall clock may stall or move back within the same integer second.

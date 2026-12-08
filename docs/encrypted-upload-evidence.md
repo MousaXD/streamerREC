@@ -383,3 +383,38 @@ actually produced the reviewed plaintext-to-ciphertext mapping, that a
 provider authenticated its responses, or that independently protected key
 custody, nonrollbackable authority storage or cloud durability exist.
 Deletion authorization remains false.
+
+### Optional retained transport transcript (scope schema 4)
+
+Schema 4 adds `transport_key_sha256` to schema 3, independently pinned
+and distinct from both manifest and final observation signing keys. Use
+`collect_authenticated_transcript` to receive the observation and exact
+signed transport transcript bytes together. Ordinary unsigned and
+non-retaining collection modes cannot collect this scope. The final
+observation commits to `transcript_sha256`; pass the retained
+`transcript_path` and `transport_key` to authenticated comparison or
+session consumption. Independent final challenge consumption remains
+mandatory for the session API.
+
+The binary format begins with the domain marker
+`StreamRec collector transcript v1\0` (NUL terminated). Each frame uses
+two unsigned big-endian 32-bit lengths, exact request bytes, then exact
+reply bytes (64-byte detached signature followed by response bytes).
+Limits are 16 MiB total, 2051 frames, 4096 request bytes and 64 KiB
+response bytes plus signature. Verification repeats the expected
+parent-first object sequence twice with three identity checks, validates
+each exact request, unique nonce, challenge, scope and pinned transport
+signature, and checks the observed identity and object metadata. A final
+observation signature alone cannot substitute for a missing or changed
+transport transcript. All verification remains within the session budget.
+
+Retain these bytes privately: object identifiers, names and metadata may
+be sensitive. Do not publish them or place them in general application
+logs. Three pinned keys do not establish genuinely separate custody.
+The transport signature authenticates a collector's statement, not a
+provider-issued signature or a proof of encryption. A real independent
+provider adapter, protected keys, trusted clock and nonrollbackable final
+claim authority are still required. The fixture demonstrates independent
+signature checking and rejection of local ledger replay against a separate
+claim callback, not production durability. Cloud durability remains
+unknown and deletion authorization remains false.

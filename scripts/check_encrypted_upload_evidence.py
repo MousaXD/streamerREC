@@ -78,20 +78,26 @@ def timestamp(value):
 
 def validate_scope(scope, receipt_digest):
     """Verifier-owned context, not a claim obtained from either producer."""
-    require(isinstance(scope, dict) and type(scope.get('schema')) is int and scope['schema'] in (1,2,3))
+    require(isinstance(scope, dict) and type(scope.get('schema')) is int and scope['schema'] in (1,2,3,4))
     fields = {
         'schema', 'provider', 'namespace_id', 'root_id', 'collector_principal',
         'mapping_profile_sha256', 'receipt_sha256', 'plaintext_sha256'}
     if scope['schema'] >= 2:
         fields |= {'object_set_sha256','collector_key_sha256'}
-    if scope['schema']==3:
+    if scope['schema']>=3:
         fields.add('mapping_sha256')
+    if scope['schema']==4:
+        fields.add('transport_key_sha256')
     require(set(scope)==fields)
     if scope['schema'] >= 2:
         require(all(isinstance(scope[k],str) and SHA.fullmatch(scope[k]) is not None
                     for k in ('object_set_sha256','collector_key_sha256')))
-    if scope['schema']==3:
+    if scope['schema']>=3:
         require(isinstance(scope['mapping_sha256'],str) and SHA.fullmatch(scope['mapping_sha256']) is not None)
+    if scope['schema']==4:
+        require(isinstance(scope['transport_key_sha256'],str)
+                and SHA.fullmatch(scope['transport_key_sha256']) is not None
+                and scope['transport_key_sha256']!=scope['collector_key_sha256'])
     require(scope['provider'] == 'google_drive_v3'
             and all(valid_id(scope[k]) for k in ('namespace_id','root_id','collector_principal'))
             and scope['receipt_sha256'] == receipt_digest
@@ -159,7 +165,7 @@ def validate_mapping(receipt, manifest, expected, scope, scope_digest):
         ids = row['object_ids']
         require(isinstance(ids,list) and 0 < len(ids) <= MAX_OBJECTS and all(valid_id(i) for i in ids))
         require(len(set(ids)) == len(ids) and set(ids) == {i for i in expected if roles[i] == role})
-    if scope['schema']==3:
+    if scope['schema']>=3:
         ancillary=manifest.get('ancillary_mapping')
         require(hmac.compare_digest(scope['mapping_sha256'],mapping_commitment(mapping,ancillary)))
         require({oid for row in ancillary for oid in row['object_ids']}
@@ -173,6 +179,9 @@ def validate_collection(manifest, observation, scope, scope_digest, *, not_befor
             and observation.get('collection_method') == 'drive_v3_files_get'
             and timestamp(observation.get('started_at'))
             and max(not_before,manifest['completed_at']) <= observation['started_at'] <= observation['observed_at'])
+    if scope['schema']==4:
+        require(isinstance(observation.get('transcript_sha256'),str)
+                and SHA.fullmatch(observation['transcript_sha256']) is not None)
     # Every observation is explicitly tied to an exact requested provider ID
     # and its own collection time, not just a batch-completion timestamp.
     for row in observation['files']:
@@ -336,6 +345,7 @@ def verified_key(path, fingerprint):
 
 def verify_signature(key, signature, message, *, timeout=5):
     require(len(signature) == 64 and type(timeout) in (int,float) and 0<timeout<=5)
+    deadline=time.monotonic()+timeout
     # Use an existing trusted OpenSSL 3 CLI, not custom cryptography. Private
     # scratch contains only public keys, detached signatures and short messages.
     with tempfile.TemporaryDirectory(prefix='streamrec-evidence-') as folder:
@@ -343,19 +353,22 @@ def verify_signature(key, signature, message, *, timeout=5):
         (root / 'key.der').write_bytes(key)
         (root / 'signature').write_bytes(signature)
         (root / 'message').write_bytes(message)
+        left=deadline-time.monotonic()
+        require(0<left<=timeout)
         result = subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-keyform', 'DER',
                                  '-inkey', str(root / 'key.der'), '-rawin', '-in', str(root / 'message'),
                                  '-sigfile', str(root / 'signature')],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=timeout, check=False)
-        require(result.returncode == 0)
+                                stderr=subprocess.DEVNULL, timeout=left, check=False)
+        require(result.returncode == 0 and time.monotonic()<deadline)
 
 
 def compare_authenticated(receipt_path, manifest_path, observation_path, *, challenge,
                           manifest_key, manifest_fingerprint, manifest_signature,
                           observation_key, observation_fingerprint, observation_signature,
                           now=None, max_age=300, expected_receipt_digest=None, not_before=None,
-                          scope=None, scope_digest=None, remaining=None):
+                          scope=None, scope_digest=None, remaining=None,
+                          transcript_path=None, transport_key=None):
     """Verify two independently pinned producer keys and verifier challenge.
 
     A successful comparison authenticates the supplied statements under those
@@ -363,8 +376,13 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
     owns challenge freshness/one-time consumption and producer key custody.
     """
     require(type(max_age) is int and 1 <= max_age <= 3600)
+    deadline=time.monotonic()+max_age
     def budget():
-        return 5 if remaining is None else remaining()
+        left=deadline-time.monotonic()
+        require(left>0)
+        result=min(5,left) if remaining is None else min(5,left,remaining())
+        require(result>0)
+        return result
     budget()
     receipt, receipt_digest = read(receipt_path)
     if expected_receipt_digest is not None:
@@ -379,6 +397,9 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
         validate_scope(scope,receipt_digest)
         if scope['schema']>=2:
             require(hmac.compare_digest(scope['collector_key_sha256'],observation_fingerprint))
+    transcript_required=scope is not None and scope['schema']==4
+    require((transcript_path is not None and transport_key is not None) if transcript_required
+            else (transcript_path is None and transport_key is None))
     verify_signature(first, read_bytes(manifest_signature, 64),
                      signature_message('manifest', challenge, manifest_digest), timeout=budget())
     verify_signature(second, read_bytes(observation_signature, 64),
@@ -386,9 +407,22 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
     budget()
     result = compare_values(receipt, receipt_digest, manifest, manifest_digest, observation,
                             now=now, max_age=max_age, scope=scope, scope_digest=scope_digest, not_before=not_before)
+    if transcript_required:
+        from scripts import collector_transcript
+        pin=scope['transport_key_sha256']
+        require(pin not in (manifest_fingerprint,observation_fingerprint))
+        third=verified_key(transport_key,pin)
+        require(third not in (first,second))
+        raw=read_bytes(transcript_path,collector_transcript.MAX_BYTES)
+        require(hmac.compare_digest(hashlib.sha256(raw).hexdigest(),observation['transcript_sha256']))
+        expected=validate_manifest(receipt,receipt_digest,manifest,scope=scope,scope_digest=scope_digest)
+        collector_transcript.verify(raw,key=third,challenge=challenge,scope=scope,scope_digest=scope_digest,
+                                    expected=expected,remaining=budget)
     if not_before is not None:
         require(timestamp(not_before) and observation['observed_at'] >= not_before)
-    result['comparison'] = 'matched_scoped_authenticated_statements' if scope is not None else 'matched_authenticated_statements'
+    result['comparison'] = ('matched_scoped_transcript_authenticated_statements' if transcript_required
+                            else 'matched_scoped_authenticated_statements' if scope is not None
+                            else 'matched_authenticated_statements')
     budget()
     return result
 

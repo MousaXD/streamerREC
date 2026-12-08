@@ -122,6 +122,23 @@ class AuthenticatedCollectorAdapter:
 def collect_authenticated(receipt_path, manifest_path, scope_path, *, collector_key,
                           collector_fingerprint, exchange, **kwargs):
     """Use only authenticated per-call evidence; no implicit unsigned fallback."""
+    return _collect_authenticated(receipt_path,manifest_path,scope_path,collector_key=collector_key,
+                                  collector_fingerprint=collector_fingerprint,exchange=exchange,
+                                  transcript=None,**kwargs)
+
+
+def collect_authenticated_transcript(receipt_path,manifest_path,scope_path,*,transport_key,
+                                     transport_fingerprint,exchange,**kwargs):
+    """Scope 4: return observation and exact signed transcript bytes together."""
+    from scripts.collector_transcript import Transcript
+    transcript=Transcript()
+    return _collect_authenticated(receipt_path,manifest_path,scope_path,collector_key=transport_key,
+                                  collector_fingerprint=transport_fingerprint,exchange=exchange,
+                                  transcript=transcript,**kwargs)
+
+
+def _collect_authenticated(receipt_path,manifest_path,scope_path,*,collector_key,
+                           collector_fingerprint,exchange,transcript,**kwargs):
     evidence.require(collector_fingerprint!=kwargs.get('manifest_fingerprint') and 'adapter' not in kwargs
                      and 'recheck' not in kwargs and '_window' not in kwargs)
     clock=kwargs.get('clock',time.time)
@@ -129,12 +146,27 @@ def collect_authenticated(receipt_path, manifest_path, scope_path, *, collector_
     window=_collection_window(kwargs['issued'],kwargs['expires'],clock,monotonic)
     scope,actual_scope=evidence.read(scope_path)
     evidence.require(actual_scope==kwargs['scope_digest'] and isinstance(scope,dict))
+    evidence.require((scope.get('schema')==4)==(transcript is not None))
     if scope.get('schema') in (2,3):
         evidence.require(scope.get('collector_key_sha256')==collector_fingerprint)
+    if transcript is not None:
+        evidence.require(scope.get('transport_key_sha256')==collector_fingerprint
+                         and scope.get('collector_key_sha256')!=collector_fingerprint)
+        original=exchange
+        def exchange(request,*,timeout):
+            reply=original(request,timeout=timeout)
+            transcript.append(request,reply)
+            return reply
     adapter=AuthenticatedCollectorAdapter(exchange=exchange,challenge=kwargs['challenge'],
         scope_digest=kwargs['scope_digest'],key=collector_key,fingerprint=collector_fingerprint,
         monotonic=monotonic)
-    return _collect(receipt_path,manifest_path,scope_path,adapter=adapter,recheck=True,_window=window,**kwargs)
+    observation=_collect(receipt_path,manifest_path,scope_path,adapter=adapter,recheck=True,_window=window,
+                         transcript=transcript,**kwargs)
+    if transcript is None:
+        return observation
+    raw=transcript.bytes()
+    _authorization_budget(window,kwargs['expires'],clock,monotonic)
+    return observation,raw
 
 
 def _collection_window(issued,expires,clock,monotonic):
@@ -163,6 +195,8 @@ def _authorized_context(receipt_path, manifest_path, scope_path, *, challenge, s
     evidence.require(isinstance(scope_digest,str) and evidence.SHA.fullmatch(scope_digest) is not None
                      and hmac.compare_digest(scope_digest,actual_scope))
     evidence.validate_scope(scope,receipt_digest)
+    if scope['schema']==4:
+        evidence.require(manifest_fingerprint not in (scope['transport_key_sha256'],scope['collector_key_sha256']))
     manifest,digest=evidence.read(manifest_path)
     key=evidence.verified_key(manifest_key,manifest_fingerprint)
     evidence.verify_signature(key,evidence.read_bytes(manifest_signature,64),
@@ -288,12 +322,13 @@ def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
 
 def _collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
              manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
-             adapter, _window, clock=time.time, monotonic=time.monotonic, recheck=False):
+             adapter, _window, clock=time.time, monotonic=time.monotonic, recheck=False,transcript=None):
     wall_started,monotonic_started=_window
     receipt,receipt_digest,scope,manifest,digest,expected=_authorized_context(receipt_path,manifest_path,scope_path,
         challenge=challenge,scope_digest=scope_digest,manifest_key=manifest_key,
         manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature,
         remaining=lambda:_authorization_budget(_window,expires,clock,monotonic))
+    evidence.require((scope['schema']==4)==(transcript is not None))
     # No adapter invocation before uploader authentication, scope and complete
     # declared ancestry validation. Parent-first reads stop on foreign roots.
     identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
@@ -331,6 +366,8 @@ def _collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest
     observation={'schema':2,'scope_sha256':scope_digest,'manifest_sha256':digest,
                  'namespace_id':scope['namespace_id'],'collector_principal':scope['collector_principal'],
                  'collection_method':'drive_v3_files_get','started_at':started,'observed_at':completed,'files':files}
+    if transcript is not None:
+        observation['transcript_sha256']=transcript.digest()
     evidence.compare_values(receipt,receipt_digest,manifest,digest,observation,now=completed,
                             max_age=expires-issued,scope=scope,scope_digest=scope_digest,not_before=issued)
     evidence.require(len(json.dumps(observation,ensure_ascii=True,separators=(',',':')).encode('ascii'))<=evidence.MAX_BYTES)

@@ -211,6 +211,119 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         ledger.write_bytes(snapshot)
         with self.assertRaises(ValueError):consume()
 
+    @unittest.skipUnless(shutil.which('openssl'),'OpenSSL CLI needed for separate transport signer fixture')
+    def test_scope4_retains_and_independently_verifies_signed_transcript(self):
+        from scripts import collector_transcript as transcript
+        root=self.receipt.parent
+        scope_path=root/'scope4.json';ledger=root/'scope4.sqlite3';trace_path=root/'trace.bin'
+        keys={};pins={}
+        def openssl(*args):
+            subprocess.run(['openssl',*map(str,args)],check=True,timeout=5,
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for role in ('manifest','observation','transport'):
+            private=root/(role+'.pem');public=root/(role+'.der')
+            openssl('genpkey','-algorithm','ED25519','-out',private)
+            openssl('pkey','-in',private,'-pubout','-outform','DER','-out',public)
+            keys[role]=public;pins[role]=hashlib.sha256(public.read_bytes()).hexdigest()
+        plan={**self.plan,'schema':2,
+              'mapping':[{'role':'media','plaintext_sha256':'d'*64,'plaintext_bytes':10,'object_ids':['video']},
+                         {'role':'metadata','plaintext_sha256':'e'*64,'plaintext_bytes':20,'object_ids':['sidecar']}],
+              'ancillary_mapping':[{'logical_id':'dir','plaintext_sha256':'f'*64,'plaintext_bytes':4,'object_ids':['dirid']}]}
+        scope={'schema':4,'provider':'google_drive_v3','namespace_id':'fixture_namespace',
+               'root_id':'vault','collector_principal':'fixture_collector','mapping_profile_sha256':'c'*64,
+               'receipt_sha256':plan['receipt_sha256'],'plaintext_sha256':{'media':'d'*64,'metadata':'e'*64},
+               'object_set_sha256':evidence.object_set_commitment(plan['objects']),
+               'collector_key_sha256':pins['observation'],'transport_key_sha256':pins['transport'],
+               'mapping_sha256':evidence.mapping_commitment(plan['mapping'],plan['ancillary_mapping'])}
+        scope_digest=self.write(scope_path,scope)
+        plan.update(scope_sha256=scope_digest,namespace_id=scope['namespace_id'],mapping_profile_sha256=scope['mapping_profile_sha256'])
+        md=self.write(self.manifest,plan)
+        with self.assertRaises(ValueError):
+            session.issue(ledger,self.receipt,pins['transport'],pins['observation'],scope_path=scope_path,
+                          now=1000,require_independent_claim=True)
+        self.assertFalse(ledger.exists())
+        challenge=session.issue(ledger,self.receipt,pins['manifest'],pins['observation'],scope_path=scope_path,
+                                now=1000,ttl=60,require_independent_claim=True)['challenge']
+        def sign(role,message,*,timeout=5):
+            path=root/'signed-message';path.write_bytes(message)
+            return subprocess.check_output(['openssl','pkeyutl','-sign','-inkey',str(root/(role+'.pem')),
+                                            '-rawin','-in',str(path)],timeout=timeout)
+        manifest_sig=root/'manifest.sig';observation_sig=root/'observation.sig'
+        manifest_sig.write_bytes(sign('manifest',evidence.signature_message('manifest',challenge,md)))
+        identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
+        objects={r['id']:evidence.object_fields(r) for r in plan['objects']}
+        class Adapter:
+            def identity(self,*,timeout):return dict(identity)
+            def metadata(self,oid,*,fields,timeout):
+                return {'identity':dict(identity),'requested_id':oid,'http_status':200,
+                        'redirected':False,'file':copy.deepcopy(objects[oid])}
+        calls=[]
+        def claim(*args,timeout):
+            calls.append(args);return len(calls)==1
+        common=dict(challenge=challenge,scope_digest=scope_digest,manifest_key=keys['manifest'],
+                    manifest_fingerprint=pins['manifest'],manifest_signature=manifest_sig,
+                    issued=1000,expires=1060,clock=lambda:1010)
+        authority=collector.ScopedCollectorAuthority(self.receipt,self.manifest,scope_path,
+                   adapter=Adapter(),claim_challenge=claim,sign=lambda m,timeout:sign('transport',m,timeout=timeout),**common)
+        with self.assertRaises(ValueError):
+            collector.collect_authenticated(self.receipt,self.manifest,scope_path,collector_key=keys['observation'],
+                collector_fingerprint=pins['observation'],exchange=authority,**common)
+        self.assertFalse(calls)
+        observation,raw=collector.collect_authenticated_transcript(self.receipt,self.manifest,scope_path,
+                 transport_key=keys['transport'],transport_fingerprint=pins['transport'],exchange=authority,**common)
+        self.assertEqual(len(list(transcript.frames(raw))),13)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(observation['transcript_sha256'],hashlib.sha256(raw).hexdigest())
+        def publish_trace(data):
+            trace_path.write_bytes(data)
+            digest=self.write(self.observation,{**observation,'transcript_sha256':hashlib.sha256(data).hexdigest()})
+            observation_sig.write_bytes(sign('observation',evidence.signature_message('observation',challenge,digest)))
+        args=dict(challenge=challenge,manifest_key=keys['manifest'],manifest_fingerprint=pins['manifest'],
+                  manifest_signature=manifest_sig,observation_key=keys['observation'],
+                  observation_fingerprint=pins['observation'],observation_signature=observation_sig,
+                  now=1020,not_before=1000,scope=scope,scope_digest=scope_digest,
+                  transcript_path=trace_path,transport_key=keys['transport'])
+        def compare(**overrides):
+            return evidence.compare_authenticated(self.receipt,self.manifest,self.observation,**{**args,**overrides})
+        original=list(transcript.frames(raw))
+        # Even a valid final observation signature and a recomputed digest
+        # cannot forge the separately pinned per-call transport signature.
+        for fault in ('truncated','reordered','duplicate','extra','tampered','foreign_challenge'):
+            changed=list(original)
+            if fault=='truncated':changed.pop()
+            elif fault=='reordered':changed[1],changed[2]=changed[2],changed[1]
+            elif fault=='duplicate':changed[2]=changed[1]
+            elif fault=='extra':changed.append(changed[-1])
+            elif fault=='tampered':
+                request,reply=changed[1];changed[1]=(request,reply[:1]+bytes([reply[1]^1])+reply[2:])
+            else:
+                request,reply=changed[0]
+                altered=json.loads(request);altered['challenge']='0'*64
+                request=json.dumps(altered,separators=(',',':')).encode()
+                changed[0]=(request,sign('transport',collector.response_message(request,reply[64:]))+reply[64:])
+            out=transcript.Transcript()
+            for frame in changed:out.append(*frame)
+            publish_trace(out.bytes())
+            with self.subTest(fault=fault),self.assertRaises(ValueError):compare()
+        publish_trace(raw)
+        for overrides in ({'transport_key':keys['observation']},{'transcript_path':None}):
+            with self.assertRaises(ValueError):compare(**overrides)
+        expected={'comparison':'matched_scoped_transcript_authenticated_statements','objects':5,
+                  'cloud_durability':'unknown','deletion_authorized':False}
+        self.assertEqual(compare(),expected)
+        snapshot=ledger.read_bytes();claims=set()
+        def final_claim(value,*args,timeout):
+            if value in claims:return False
+            claims.add(value);return True
+        def consume():
+            return session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,
+                manifest_key=keys['manifest'],manifest_signature=manifest_sig,observation_key=keys['observation'],
+                observation_signature=observation_sig,now=1020,scope_path=scope_path,claim_final=final_claim,
+                transcript_path=trace_path,transport_key=keys['transport'])
+        self.assertEqual(consume(),expected)
+        ledger.write_bytes(snapshot)
+        with self.assertRaises(ValueError):consume()
+
     def test_missing_or_changed_ciphertext_metadata(self):
         for fault in ('missing', 'duplicate', 'checksum', 'revision', 'size', 'trashed', 'parent', 'name', 'no_checksum'):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
