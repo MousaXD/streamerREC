@@ -63,6 +63,28 @@ def _escape_recording_payload(payload, escape_match):
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
+def _strict_snapshot_json(raw):
+    def unique(pairs):
+        result={}
+        for key,value in pairs:
+            if key in result:
+                raise SnapshotConflict('Duplicate committed metadata field')
+            result[key]=value
+        return result
+    def finite(value):
+        number=float(value)
+        if not math.isfinite(number):
+            raise SnapshotConflict('Non-finite committed metadata field')
+        return number
+    try:
+        return json.loads(raw,object_pairs_hook=unique,parse_constant=finite,parse_float=finite)
+    except (json.JSONDecodeError,UnicodeError,RecursionError) as exc:
+        raise SnapshotConflict('Invalid committed metadata JSON') from exc
+
+
+def _exact_json(value):
+    return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)
+
 @contextmanager
 def connect(state_file, *, owner=None):
     path = Path(state_file).with_suffix('.sqlite3')
@@ -309,10 +331,11 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
             marker=db.execute("SELECT payload FROM entities WHERE kind='settings' AND id=?",
                               (REMOVAL_CHECKPOINT_KEY,)).fetchone()
             if marker is not None:
-                old['settings'][REMOVAL_CHECKPOINT_KEY]=json.loads(marker[0])
-            predicate=' OR '.join("json_type(payload,'$."+key+"') IS NOT NULL" for key in _PROTECTED_BACKUP_FIELDS)
-            for rid,payload in db.execute("SELECT id,payload FROM entities WHERE kind='recordings' AND ("+predicate+")"):
-                old['recordings'][rid]=json.loads(payload)
+                old['settings'][REMOVAL_CHECKPOINT_KEY]=_strict_snapshot_json(marker[0])
+            placeholders=','.join('?' for _ in _PROTECTED_BACKUP_FIELDS)
+            predicate="EXISTS (SELECT 1 FROM json_each(entities.payload) WHERE key IN ("+placeholders+"))"
+            for rid,payload in db.execute("SELECT id,payload FROM entities WHERE kind='recordings' AND ("+predicate+")",_PROTECTED_BACKUP_FIELDS):
+                old['recordings'][rid]=_strict_snapshot_json(payload)
             checkpoint.verify(old)
             checkpoint.advance(data)
         saved = _save_snapshot(db, data, reuse_revision=reuse_revision if signer_append is None else None)
@@ -328,7 +351,7 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
 
 
 @contextmanager
-def _committed_snapshot(state_file, saved, *, timeout=5):
+def _committed_snapshot(state_file, saved, *, timeout=5, writer_fence=False):
     path = Path(state_file).with_suffix('.sqlite3')
     if path.is_symlink():
         raise OSError('Unsafe database path')
@@ -339,10 +362,13 @@ def _committed_snapshot(state_file, saved, *, timeout=5):
                 or (opened.st_dev,opened.st_ino)!=(named.st_dev,named.st_ino)):
             raise SnapshotConflict('Committed database identity changed')
     check()
-    db = sqlite3.connect(path.absolute().as_uri()+'?mode=ro', uri=True, timeout=timeout)
+    mode='rw' if writer_fence else 'ro'
+    db = sqlite3.connect(path.absolute().as_uri()+'?mode='+mode, uri=True, timeout=timeout)
     try:
         check()
-        db.execute('BEGIN')
+        # Hold a reserved SQLite writer lock across the short irreversible
+        # local namespace operation; never create a missing database.
+        db.execute('BEGIN IMMEDIATE' if writer_fence else 'BEGIN')
         if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
             raise SnapshotConflict('Snapshot revision changed before export')
         yield db
@@ -357,20 +383,43 @@ def require_snapshot_revision(state_file, *, saved):
         pass
 
 
-def require_recording_snapshot(state_file, rid, fields, *, saved, field_names, checkpoint_tip=None, timeout=5):
-    """Check the exact committed recording boundary without loading the library."""
-    with _committed_snapshot(state_file,saved,timeout=timeout) as db:
+@contextmanager
+def recording_snapshot_guard(state_file, rid, fields, *, saved, field_names,
+                             checkpoint_tip=None, timeout=5, writer_fence=False):
+    """Check exact committed fields; optionally exclude SQLite writers until exit.
+
+    This is not a filesystem lease. Callers must not await remote work or
+    invoke another state write while holding the short writer fence.
+    """
+    with _committed_snapshot(state_file,saved,timeout=timeout,writer_fence=writer_fence) as db:
         row = db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id=?", (rid,)).fetchone()
         if row is None:
             raise SnapshotConflict('Removal recording missing from committed snapshot')
-        rec = json.loads(row[0])
-        if {k:rec[k] for k in field_names if k in rec} != fields:
+        rec = _strict_snapshot_json(row[0])
+        if not isinstance(rec,dict) or _exact_json({k:rec[k] for k in field_names if k in rec}) != _exact_json(fields):
             raise SnapshotConflict('Removal evidence changed in committed snapshot')
         if checkpoint_tip is not None:
             marker=db.execute("SELECT payload FROM entities WHERE kind='settings' AND id=?",
                               (REMOVAL_CHECKPOINT_KEY,)).fetchone()
-            if marker is None or json.loads(marker[0])!=checkpoint_tip:
+            if marker is None or _exact_json(_strict_snapshot_json(marker[0]))!=_exact_json(checkpoint_tip):
                 raise SnapshotConflict('Removal checkpoint changed in committed snapshot')
+        yield
+
+
+def require_recording_snapshot(state_file, rid, fields, *, saved, field_names, checkpoint_tip=None, timeout=5):
+    with recording_snapshot_guard(state_file,rid,fields,saved=saved,field_names=field_names,
+                                  checkpoint_tip=checkpoint_tip,timeout=timeout):
+        pass
+
+
+def require_export_recording(state_file, rid, fields, *, field_names, checkpoint=None):
+    """Validate the protected rollback content, not just its sampled inode."""
+    data=_read_legacy(state_file)
+    rec=data['recordings'].get(rid)
+    if not isinstance(rec,dict) or _exact_json({k:rec[k] for k in field_names if k in rec})!=_exact_json(fields):
+        raise SnapshotConflict('Rollback export recording differs from committed removal')
+    if checkpoint is not None:
+        checkpoint.verify(data)
 
 
 def write_snapshot_json(state_file, out, *, saved):
@@ -458,16 +507,9 @@ def _read_legacy(path):
         if not stat.S_ISREG(before.st_mode) or not 0<before.st_size<=MAX_ROLLBACK_EXPORT_BYTES:
             raise OSError('Rollback export type or size outside limit')
         raw=stream.read(before.st_size+1)
-        def unique(pairs):
-            result={}
-            for key,value in pairs:
-                if key in result:
-                    raise ValueError('Duplicate rollback export field')
-                result[key]=value
-            return result
         if len(raw)!=before.st_size:
             raise OSError('Rollback export changed during continuity check')
-        data=json.loads(raw,object_pairs_hook=unique)
+        data=_strict_snapshot_json(raw)
         identity=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
         if identity(before)!=identity(os.fstat(stream.fileno())) or identity(before)!=identity(path.lstat()):
             raise OSError('Rollback export changed during continuity check')
@@ -506,7 +548,7 @@ def load(state_file, *, with_revision=False, owner=None, verify=None):
         if revision:
             data = {k:{} for k in ('channels','settings','recordings')}
             for kind,key,payload in db.execute('SELECT kind,id,payload FROM entities'):
-                data[kind][key] = json.loads(payload)
+                data[kind][key] = _strict_snapshot_json(payload)
             return result(data,revision[0])
         # A job journal may exist before the first state save. Apply the same
         # validation and defaults as migration into a brand new database.
@@ -557,6 +599,11 @@ REMOVAL_CHECKPOINT_KEY = "_removal_checkpoint"
 _PROTECTED_BACKUP_FIELDS = ('backup','backup_copies','backup_removal','backup_error',
                             'backup_checksum_required','local_removed_at')
 MAX_ROLLBACK_EXPORT_BYTES = 128*1024*1024
+
+
+def has_backup_protection(rec):
+    """Invalidation alone is protected, even with no surviving receipt."""
+    return any(k in rec for k in _PROTECTED_BACKUP_FIELDS)
 
 
 def removal_projection(data, *, version=2):
@@ -718,6 +765,16 @@ class RemovalCheckpoint:
                 or type(anchor['sequence']) is not int or not 1<=anchor['sequence']<=len(self.chain)
                 or anchor['sha256']!=self.chain[anchor['sequence']-1].hex()):
             raise SnapshotConflict('Independent removal checkpoint not in local chain')
+
+    def require_current_anchor(self,anchor):
+        """Compare a caller-authenticated current tip, not merely a prefix.
+
+        The caller must obtain this exact tip independently and establish its
+        freshness. Neither this method nor a local journal authenticates it.
+        """
+        self.require_anchor(anchor)
+        if anchor!=self.tip():
+            raise SnapshotConflict('Independent current removal checkpoint differs')
 
     def advance(self,data):
         """Persist the next intent before metadata commit. Return whether appended."""

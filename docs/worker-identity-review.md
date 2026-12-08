@@ -269,3 +269,44 @@ or same-UID atomicity claim follows. A hostile writer able to replace all
 local artifacts still needs an independently protected current anchor to
 be detected. Quiesce old binaries before migration/rollback; old v1-only
 implementations cannot validate the new v2 tip. No deletion authorization.
+
+### Final local namespace and committed-witness fences
+
+The current protected row and the exact checkpoint marker are compared using
+strict JSON and type-sensitive canonical encodings, not Python's numeric
+equality (which equates true and 1). Startup commits an initial protected
+legacy baseline and v2 projection before making receipts available. The
+rollback export is parsed and checked against the exact prepared row and
+current checkpoint before verified removal; its pathname stamp alone does
+not establish its content. A substituted export cannot authorize unlink.
+
+A short SQLite BEGIN IMMEDIATE transaction on the existing database holds
+the final committed-row/revision/tip check through the local eviction unlink
+and directory synchronization, and through the final verified restore
+publication. No remote await or recursive metadata save occurs under that
+transaction. This excludes other SQLite writers on that database, not raw
+file edits, a displaced database, a hostile same-UID rename, or a remote
+provider/worker revocation after its sampled proof. SQLite contention is
+bounded at acquisition; filesystem and kernel stalls are not bounded.
+A failed publication or ambiguous destructive outcome retains the relevant
+review/invalidations rather than claiming success.
+
+Existing-receipt sync jobs durably mark the proof unresolved before worker
+admission; full checksum-required invalidations survive primary and mirror
+receipt commits until successful job completion. Cancellation or failure
+cannot leave an older settled receipt merely because the primary transfer
+returned. Ordinary retention, pruning and direct deletion share a canonical
+regular-file/path check, reject descendant symlinks, shared indexed names,
+multiply linked files and backup/capture protection (including an
+invalidation with no surviving receipt). A committed-row writer fence
+prevents a stale in-memory omission of a receipt from bypassing protection.
+Unmanaged deletion still has no cross-system atomic transaction; a crash
+or failed fsync can leave a missing indexed file requiring reconciliation.
+Legacy non-POSIX pathname semantics have weaker guarantees.
+
+The optional require_current_anchor() interface checks an independently
+obtained exact tip rather than merely a chain prefix. It refuses both a
+rolled-back local chain and a local suffix that the supplied current anchor
+does not confirm. The caller must establish authentication, monotonicity and
+freshness; this local comparison installs no protected external authority.
+Neither a prefix nor an exact tip is deletion authorization.

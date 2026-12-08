@@ -129,6 +129,41 @@ except RuntimeError:
         rolled.verify(self.snapshot)
         with self.assertRaises(state_store.SnapshotConflict):rolled.require_anchor(current)
 
+    def test_current_anchor_refuses_stale_prefix_and_unconfirmed_suffix(self):
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        baseline=checkpoint.tip()
+        data=self.removal_fixture()
+        checkpoint.advance(data)
+        current=checkpoint.tip()
+        for _ in range(2):
+            reopened=state_store.RemovalCheckpoint(self.path)
+            reopened.require_anchor(baseline)
+            reopened.require_current_anchor(current)
+            with self.assertRaises(state_store.SnapshotConflict):
+                reopened.require_current_anchor(baseline)
+        checkpoint.path.write_bytes(checkpoint.path.read_bytes()[:-state_store._REMOVAL_RECORD.size])
+        with self.assertRaises(state_store.SnapshotConflict):
+            state_store.RemovalCheckpoint(self.path).require_current_anchor(current)
+
+    def test_startup_commits_initial_protected_tip_before_serving_receipts(self):
+        data=self.removal_fixture()
+        state_store.save(self.path,data)
+        self.path.write_text(json.dumps(data))
+        for _ in range(2):
+            with state_store.application_owner(self.path) as owner:
+                checkpoint=state_store.RemovalCheckpoint(self.path)
+                with patch.object(main,'STATE_FILE',self.path),patch.object(main,'recordings',{}), \
+                     patch.object(main,'channels',{}),patch.object(main,'settings',{}), \
+                     patch.object(main,'_maintenance_state',{}),patch.object(main,'_signer_block',None), \
+                     patch.object(main,'_state_load_failed',False),patch.object(main,'_state_owner_check',owner), \
+                     patch.object(main,'_state_owner_revision',None),patch.object(main,'_state_removal_checkpoint',checkpoint):
+                    main._load_state()
+                    committed=state_store.load(self.path)
+                    checkpoint.require_current_anchor(committed['settings'][state_store.REMOVAL_CHECKPOINT_KEY])
+                    self.assertEqual(checkpoint.tip()['sequence'],1)
+                    self.assertTrue(main.recordings['r']['backup_checksum_required'])
+
     def test_checkpoint_tracks_invalidations_before_any_removal_witness(self):
         import copy
         clean=copy.deepcopy(self.snapshot)
@@ -227,6 +262,19 @@ except RuntimeError:
             state_store.save(self.path,updated,checkpoint=checkpoint,expected_revision=revision)
         self.assertEqual(checkpoint.path.read_bytes(),raw)
         self.assertEqual(state_store.load(self.path)['recordings']['r'],revoked)
+
+    def test_committed_receipt_comparison_rejects_type_aliases_and_duplicate_keys(self):
+        import sqlite3
+        data=self.removal_fixture()
+        rev=state_store.save(self.path,data)
+        rec=data['recordings']['r']
+        fields=('backup_removal','backup_checksum_required')
+        for changed in (json.dumps(rec).replace('"backup_checksum_required": true','"backup_checksum_required": 1'),
+                        json.dumps(rec).replace('"backup_checksum_required": true','"backup_checksum_required": false,"backup_checksum_required": true')):
+            with sqlite3.connect(self.path.with_suffix('.sqlite3')) as db:
+                db.execute("UPDATE entities SET payload=? WHERE kind='recordings' AND id='r'",(changed,))
+            with self.subTest(changed=changed),self.assertRaises(state_store.SnapshotConflict):
+                state_store.require_recording_snapshot(self.path,'r',{k:rec[k] for k in fields},saved=rev,field_names=fields)
 
     def test_checkpoint_process_exit_after_intent_before_metadata_commit(self):
         import subprocess,sys

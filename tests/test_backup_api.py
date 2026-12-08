@@ -398,6 +398,58 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertEqual(pings,2)
         self.assertEqual(self.media.read_bytes(),b'fixture media')
 
+    async def test_final_eviction_refuses_same_revision_change_after_export_check(self):
+        import sqlite3
+        original=main._require_removal_export
+        def revoke(*args):
+            original(*args)
+            with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                saved=json.loads(db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id='r1'").fetchone()[0])
+                saved['backup_error']='fixture late revocation'
+                db.execute("UPDATE entities SET payload=? WHERE kind='recordings' AND id='r1'",(json.dumps(saved),))
+        with patch.object(main,'_require_removal_export',side_effect=revoke), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+            with self.assertRaisesRegex(RuntimeError,'Committed removal evidence'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_error'],'fixture late revocation')
+        self.assertTrue(main._state_load_failed)
+
+    async def test_removal_refuses_wrong_export_bytes_from_successful_writer(self):
+        original=state_store.write_snapshot_json
+        def corrupt(state_file,out,*,saved):
+            import io
+            buf=io.StringIO();original(state_file,buf,saved=saved)
+            data=json.loads(buf.getvalue())
+            rec=data['recordings']['r1']
+            if rec.get('backup_removal',{}).get('phase')=='prepared':
+                rec.pop('backup_checksum_required',None)
+            json.dump(data,out)
+        with patch.object(state_store,'write_snapshot_json',side_effect=corrupt), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+            with self.assertRaisesRegex(RuntimeError,'rollback export'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_removal']['phase'],'prepared')
+
+    async def test_final_removal_holds_sqlite_writer_fence_through_unlink(self):
+        import sqlite3
+        unlink=main.os.unlink
+        attempts=[]
+        def competing(path,*args,**kw):
+            if path==self.media.name and kw.get('dir_fd') is not None:
+                attempts.append(path)
+                with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3'),timeout=.02) as db:
+                    with self.assertRaisesRegex(sqlite3.OperationalError,'locked'):
+                        db.execute("UPDATE entities SET payload=payload WHERE kind='recordings' AND id='r1'")
+            return unlink(path,*args,**kw)
+        with patch.object(main.os,'unlink',side_effect=competing), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+            await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertFalse(self.media.exists())
+        if main.os.name=='posix':self.assertEqual(attempts,[self.media.name])
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_removal']['phase'],'completed')
+
     async def test_final_eviction_rejects_competing_committed_revision(self):
         ticket={'schema':1,'instance':'1'*32,'epoch':3};pings=0
         async def call(op,**kw):
@@ -970,6 +1022,57 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertIsNone(main._backup_playback_policy(self.rec)[0])
         self.assertEqual(job['state'],'interrupted')
 
+    async def test_cancelled_sync_job_durably_invalidates_existing_receipt_before_worker(self):
+        self.media.unlink();self.rec['backup']=self.ref
+        self.assertTrue(main._save_state_sync(durable=True))
+        job={'id':'job','state':'running','action':'sync','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        entered=asyncio.Event()
+        async def transfer(*args,**kwargs):
+            entered.set()
+            await asyncio.Future()
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+             patch.object(main,'call_backup',side_effect=transfer):
+            task=asyncio.create_task(main._run_backup(job))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                persisted=state_store.load(main.STATE_FILE)['recordings']['r1']
+                self.assertTrue(persisted.get('backup_error'))
+                self.assertIs(persisted.get('backup_checksum_required'),True)
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertEqual(job['state'],'interrupted')
+        self.assertIsNone(main._backup_playback_policy(self.rec)[0])
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],self.ref)
+
+    async def test_sync_job_pending_marker_survives_primary_publication_and_mirror_cancellation(self):
+        self.media.unlink();self.rec['backup']=self.ref
+        main.settings['backup_mirrors']=[{'destination':'mirror:fixture'}]
+        self.assertTrue(main._save_state_sync(durable=True))
+        job={'id':'job','state':'running','action':'sync','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        entered=asyncio.Event()
+        async def call(op,**kw):
+            if op=='sync_metadata':return {'ref':{**self.ref,'verified_at':999}}
+            self.assertEqual(op,'replicate')
+            entered.set()
+            await asyncio.Future()
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+             patch.object(main,'call_backup',side_effect=call):
+            task=asyncio.create_task(main._run_backup(job))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                persisted=state_store.load(main.STATE_FILE)['recordings']['r1']
+                self.assertEqual(persisted['backup']['verified_at'],999)
+                self.assertTrue(persisted.get('backup_error'))
+                self.assertIs(persisted.get('backup_checksum_required'),True)
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertIsNone(main._backup_playback_policy(self.rec)[0])
+        self.assertEqual(job['state'],'interrupted')
+
     async def test_failed_checksum_cannot_be_downgraded_to_quick_removal(self):
         root,ref,job=self.quick_removal_fixture()
         main.settings['backup_fast_mounted_checks']=False
@@ -1169,6 +1272,26 @@ with state_store.application_owner(main.STATE_FILE) as owner:
                 self.assertTrue(main._state_load_failed)
                 self.assertFalse(main._save_state_sync(durable=True))
                 self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_error'],'fixture revocation')
+
+    async def test_buffered_playback_rejects_same_revision_checkpoint_marker_change(self):
+        import sqlite3,base64
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint):
+                self.assertTrue(main._save_state_sync(durable=True))
+                async def call(op,**kw):
+                    if op=='read_range':return {'data':base64.b64encode(payload).decode(),'proof_identity':ticket}
+                    with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                        db.execute("DELETE FROM entities WHERE kind='settings' AND id=?",(state_store.REMOVAL_CHECKPOINT_KEY,))
+                    return {'proof_identity':ticket}
+                with patch.object(main,'call_backup',side_effect=call):
+                    response=await main._backup_preview(self.rec,SimpleNamespace(headers={}))
+                    with self.assertRaisesRegex(RuntimeError,'Committed backup'):
+                        await anext(response.body_iterator)
+                self.assertTrue(main._state_load_failed)
 
     async def test_backup_only_sync_rollback_preserves_receipt_after_failed_commit(self):
         self.media.unlink();self.rec['backup']=self.ref
@@ -1425,6 +1548,32 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
         self.assertFalse(list(stage.iterdir()))
 
+    async def test_restore_fences_competing_metadata_writer_through_publication(self):
+        import sqlite3
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir()
+        async def call(op,**kw):
+            p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True}
+            p.unlink();return {}
+        publish=main._publish_prepared_restore
+        def compete(prepared,target):
+            with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3'),timeout=.01) as db:
+                with self.assertRaisesRegex(sqlite3.OperationalError,'locked'):
+                    db.execute("UPDATE entities SET payload=payload WHERE kind='recordings' AND id='r1'")
+            publish(prepared,target)
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'), \
+                 patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',side_effect=call), \
+                 patch.object(main,'_publish_prepared_restore',side_effect=compete):
+                self.assertTrue(main._save_state_sync(durable=True))
+                await main._backup_one(self.rec,'gdrive:fixture','restore')
+            self.assertEqual(self.media.read_bytes(),payload)
+            checkpoint.verify(state_store.load(main.STATE_FILE))
+        self.assertFalse(list(stage.iterdir()))
+
     @unittest.skipUnless(main.os.name=='posix','checkpoint inode replacement')
     async def test_restore_rejects_replaced_checkpoint_during_final_worker_sample(self):
         payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
@@ -1597,6 +1746,55 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertEqual(self.ref['signature'],main._backup_signature(self.media))
         self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],self.ref)
         self.assertEqual(ops,['restore','discard_stage']*2)
+
+    @unittest.skipUnless(main.os.name=='posix','synthetic pathname alias')
+    async def test_unmanaged_deletion_and_retention_never_follow_recording_alias(self):
+        target=self.root/'other.mp4'
+        self.media.rename(target);self.media.symlink_to(target)
+        main.settings.update(backup_destination='',retention_days=1)
+        self.channel['max_streams']=1
+        main.recordings['newer']={'id':'newer','channel_id':'c1','status':'completed','created_at':200}
+        with patch.object(main,'_save_state'):
+            main._prune_channel_recordings('c1')
+            self.assertEqual(target.read_bytes(),b'fixture media')
+            self.assertIn('r1',main.recordings)
+            await main._run_retention_cleanup()
+            self.assertEqual(target.read_bytes(),b'fixture media')
+            self.assertIn('r1',main.recordings)
+            with self.assertRaises(main.HTTPException):
+                await main.delete_recording('r1')
+        self.assertEqual(target.read_bytes(),b'fixture media')
+        self.assertTrue(self.media.is_symlink())
+
+    async def test_unmanaged_deletion_protects_invalidation_without_receipt(self):
+        self.rec['backup_checksum_required']=True
+        self.rec['backup_error']='fixture interrupted proof'
+        main.settings.update(backup_destination='',retention_days=1)
+        self.channel['max_streams']=1
+        main.recordings['newer']={'id':'newer','channel_id':'c1','status':'completed','created_at':200}
+        with patch.object(main,'_save_state'):
+            main._prune_channel_recordings('c1')
+            await main._run_retention_cleanup()
+            with self.assertRaises(main.HTTPException) as exc:
+                await main.delete_recording('r1')
+        self.assertEqual(exc.exception.status_code,409)
+        self.assertIn('r1',main.recordings)
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    async def test_unmanaged_deletion_refuses_stale_memory_after_committed_backup(self):
+        main.settings['backup_destination']=''
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint):
+                self.rec['backup']=self.ref
+                self.assertTrue(main._save_state_sync(durable=True))
+                self.rec.pop('backup')
+                with self.assertRaises(main.HTTPException):
+                    await main.delete_recording('r1')
+                self.assertTrue(main._state_load_failed)
+                self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],self.ref)
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
 
     async def test_capture_review_index_survives_retention_and_explicit_delete(self):
         self.rec['capture_recovery_review']={'legacy_path':str(self.media)}
