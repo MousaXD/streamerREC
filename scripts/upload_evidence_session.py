@@ -108,7 +108,9 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
 
 def consume(path, challenge, receipt_path, manifest_path, observation_path, *, manifest_key,
             manifest_signature, observation_key, observation_signature, now=None, scope_path=None):
-    current = int(time.time()) if now is None else now
+    started = time.monotonic()
+    wall_started = time.time() if now is None else now
+    current = int(wall_started) if now is None else now
     evidence.require(evidence.timestamp(current) and isinstance(challenge, str)
                      and evidence.SHA.fullmatch(challenge) is not None)
     # Claim the challenge in a committed transaction BEFORE expensive signature
@@ -141,8 +143,12 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
         expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued, **scoped)
     # A real verification can cross the session deadline. Do not report a
     # successful result after it; deterministic fixture clocks are explicit.
-    final = int(time.time()) if now is None else now
-    evidence.require(current <= final <= expires)
+    final = time.time() if now is None else now
+    # A wall clock may stall or move back within the same integer second.
+    # The elapsed budget covers lock acquisition, the durable claim and all
+    # verification. It cannot prove clock/ledger integrity across restarts.
+    elapsed = time.monotonic() - started
+    evidence.require(wall_started <= final <= expires and 0 <= elapsed <= expires-wall_started)
     return result
 
 

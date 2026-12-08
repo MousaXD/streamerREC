@@ -215,6 +215,24 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             compare.assert_called_once()
             self.assertEqual(compare.call_args.kwargs['expected_receipt_digest'],hashlib.sha256(self.receipt.read_bytes()).hexdigest())
 
+    def test_session_monotonic_deadline_burns_claim_even_if_wall_clock_stalls(self):
+        path=self.receipt.parent/'elapsed.sqlite3'
+        issued=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=10)
+        dummy=dict(manifest_key=self.manifest,manifest_signature=self.manifest,
+                   observation_key=self.observation,observation_signature=self.observation)
+        elapsed=[0.]
+        def slow_verify(*args,**kwargs):
+            elapsed[0]=9.
+            return {'comparison':'fixture'}
+        with patch.object(session.time,'time',return_value=1002), \
+             patch.object(session.time,'monotonic',side_effect=lambda:elapsed[0]), \
+             patch.object(evidence,'compare_authenticated',side_effect=slow_verify) as compare:
+            with self.assertRaises(ValueError):
+                session.consume(path,issued['challenge'],self.receipt,self.manifest,self.observation,**dummy)
+            with self.assertRaises(ValueError):
+                session.consume(path,issued['challenge'],self.receipt,self.manifest,self.observation,**dummy)
+            compare.assert_called_once()
+
     @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL CLI needed for independent signature fixture')
     def test_scoped_mapping_and_per_object_observations_fail_closed(self):
         root=self.receipt.parent; ledger=root/'scoped.sqlite3'; scope_path=root/'scope.json'
