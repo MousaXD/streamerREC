@@ -100,6 +100,7 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
         policies = {
             'identity-only-v1':(20,'6eca853b7fec5755a0f618abf9f5fc31e206a0c462acc07013bd92438880e432'),
             'identity-only-v2':(25,'7b714b04eb57dff91057427de87a62de65ac1e1b03aef3e030639945ea019483'),
+            'identity-only-v3':(33,'713c47affd7394cdf9ad97cbae1eb9603df60f954fd19abce89f2ddcd9c7cfa4'),
         }
         if (kind != 'recorder' or '/app/curl_content_policy.py' not in files or not source
                 or not isinstance(policy, dict) or type(policy.get('checks')) is not int

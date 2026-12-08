@@ -15,9 +15,9 @@ from pathlib import Path
 import sys
 
 UPSTREAM_SHA256 = 'd8056ac29831d6f20bd95b6ded0742f5c6996bf6eb4ded91a53bd67d28503737'
-PATCHED_SHA256 = '7b714b04eb57dff91057427de87a62de65ac1e1b03aef3e030639945ea019483'
-POLICY_NAME = 'identity-only-v2'
-POLICY_CHECKS = 25
+PATCHED_SHA256 = '713c47affd7394cdf9ad97cbae1eb9603df60f954fd19abce89f2ddcd9c7cfa4'
+POLICY_NAME = 'identity-only-v3'
+POLICY_CHECKS = 33
 MODULE = 'curl_cffi/requests/utils.py'
 ANCHORS = (
     (b'    h.update(headers)\n', b'    h.update(headers)\n'
@@ -27,7 +27,10 @@ ANCHORS = (
      b'''        for option, setting in curl_options.items():
             # Curl.setopt appends to the native slist. Sanitize before the
             # original call, not by appending a second header list afterward.
-            if option in (CurlOpt.HTTPHEADER, CurlOpt.HTTP3_HTTPHEADER):
+            if option == CurlOpt.HTTPBASEHEADER:
+                raise ValueError("Raw base-header override conflicts with HTTP identity policy")
+            if option in (CurlOpt.HTTPHEADER, CurlOpt.HTTP3_HTTPHEADER,
+                          CurlOpt.PROXYHEADER, CurlOpt.WS_HTTPHEADER):
                 safe_headers = []
                 for raw_header in setting:
                     line = raw_header.encode() if isinstance(raw_header, str) else raw_header
@@ -36,6 +39,10 @@ ANCHORS = (
                     name = line.split(b":", 1)[0].split(b";", 1)[0].strip().lower()
                     if name != b"accept-encoding":
                         safe_headers.append(line)
+                if option == CurlOpt.WS_HTTPHEADER:
+                    # Native WS handshake uses its own list rather than the
+                    # ordinary HTTP headers when explicitly overridden.
+                    safe_headers.append(b"Accept-Encoding: identity")
                 setting = safe_headers
             c.setopt(option, setting)
 '''),
@@ -46,6 +53,9 @@ ANCHORS = (
     c.setopt(CurlOpt.HTTP_CONTENT_DECODING, 0)
     c.setopt(CurlOpt.ACCEPT_ENCODING, b"identity")
     c.setopt(CurlOpt.TRANSFER_ENCODING, 0)
+    c.setopt(CurlOpt.HTTP_TRANSFER_DECODING, 1)
+    c.setopt(CurlOpt.HEADER, 0)
+    c.setopt(CurlOpt.SUPPRESS_CONNECT_HEADERS, 0)
 
     def identity_header(line):
         # Reject obsolete folding rather than interpreting an ambiguous coding.
@@ -204,9 +214,10 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
 
         def do_GET(self):
             seen.append((self.path, self.headers.get_all('Accept-Encoding'), self.headers.get('X-Fixture')))
-            route = self.path
+            from urllib.parse import urlsplit
+            route = urlsplit(self.path).path
             body = payload
-            self.send_response(302 if route in ('/redirect', '/redirect-zstd') else 206 if route == '/range' else 200)
+            self.send_response(403 if route == '/ws-refuse' else 302 if route in ('/redirect', '/redirect-zstd') else 206 if route == '/range' else 200)
             if route == '/redirect':
                 self.send_header('Location', '/plain'); body = b''
             if route == '/redirect-zstd':
@@ -272,6 +283,44 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
                     if seen[-1][2] != 'kept':
                         raise ValueError('Unrelated caller header lost')
                     count += 1
+            # Explicit proxy header list, separate native WS handshake list,
+            # and raw transfer options must not bypass the final policy.
+            with requests.Session(trust_env=False, curl_options={
+                    CurlOpt.PROXYHEADER:[b'Accept-Encoding: zstd',b'X-Fixture: kept']}) as session:
+                response=session.get('http://fixture.invalid/plain',proxy=url,timeout=3)
+                if response.content!=payload or seen[-1][1:]!=(['identity'],'kept'):
+                    raise ValueError('Proxy header bypassed identity policy')
+                count+=1
+            raw_options={CurlOpt.HTTP_TRANSFER_DECODING:0,CurlOpt.HTTP_CONTENT_DECODING:1,
+                         CurlOpt.ACCEPT_ENCODING:b'zstd',CurlOpt.TRANSFER_ENCODING:1,CurlOpt.HEADER:1}
+            with requests.Session(trust_env=False,curl_options=raw_options) as session:
+                if session.get(url+'/chunked',timeout=3).content!=payload:
+                    raise ValueError('Raw options broke chunk framing')
+                count+=1
+                try:
+                    session.get(url+'/transfer',timeout=3)
+                except requests.errors.RequestsError:
+                    count+=1
+                else:raise ValueError('Raw transfer coding override accepted compressed body')
+            from curl_cffi import CurlError
+            with requests.Session(trust_env=False) as session:
+                for options in ({}, {CurlOpt.WS_HTTPHEADER:[b'Accept-Encoding: zstd',b'X-Fixture: kept']}):
+                    before=len(seen)
+                    try:
+                        session.ws_connect(url.replace('http:','ws:')+'/ws-refuse',timeout=3,curl_options=options)
+                    except CurlError:
+                        if len(seen)!=before+1 or seen[-1][1]!=['identity'] or (options and seen[-1][2]!='kept'):
+                            raise ValueError('WS handshake bypassed identity policy')
+                    else:raise ValueError('Refused synthetic WS handshake accepted')
+                    count+=1
+            with requests.Session(trust_env=False,curl_options={CurlOpt.HTTPBASEHEADER:b'fixture'}) as session:
+                before=len(seen)
+                try:
+                    session.get(url+'/plain',timeout=3)
+                except ValueError:
+                    if len(seen)!=before:raise ValueError('Raw base header sent before rejection')
+                    count+=1
+                else:raise ValueError('Raw base header accepted')
             with requests.Session(trust_env=False) as session:
                 try:
                     session.get(url+'/redirect-zstd', timeout=3)
@@ -281,7 +330,13 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
                     raise ValueError('Compressed redirect target accepted')
 
             async def async_check():
-                async with requests.AsyncSession(trust_env=False) as session:
+                async with requests.AsyncSession(trust_env=False,curl_options=raw_options) as session:
+                    if (await session.get(url+'/chunked',timeout=3)).content!=payload:
+                        raise ValueError('Async raw options broke chunk framing')
+                    try:
+                        await session.get(url+'/transfer',timeout=3)
+                    except requests.errors.RequestsError:pass
+                    else:raise ValueError('Async raw transfer override accepted compressed body')
                     if (await session.get(url+'/plain', timeout=3)).content != payload:
                         raise ValueError('Async identity request failed')
                     try:
@@ -297,7 +352,7 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
                     except requests.errors.RequestsError:
                         return
                     raise ValueError('Async compressed redirect accepted')
-            asyncio.run(async_check()); count += 3
+            asyncio.run(async_check()); count += 5
             # Exercise the actual pinned executable's request handler, not a
             # substitute Python wrapper, including stream reads and close.
             sys.path.insert(0, yt_dlp)

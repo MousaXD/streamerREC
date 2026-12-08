@@ -47,14 +47,23 @@ All existing license, reachable-source privacy and no-cost review gates remain.
    or without `--require-signer-native` for old signer bundles, but the current
    manual publication workflow requires both checks. It also requires
    `--require-curl-policy`: the exact transformed curl-cffi source hash,
-   committed policy script and successful 20-check offline HTTP probe on the
-   actual recorder image. The native wheel still contains zstd; the policy
-   disables content decoding in the shared high-level request setup and rejects
-   nonidentity content and nonchunked transfer codings. Compression-only
-   endpoints can fail; raw Curl/native calls and noncanonical installations
-   are outside this mitigation. The policy is not an upstream native fix or
-   a security clearance. A changed wheel/source must be reviewed, not patched
-   by fuzzy matching. Keep upstream notices and review redistribution separately.
+   committed policy script and successful exact-version offline HTTP probe
+   on the actual recorder image (v1: 20 checks; v2: 25; v3: 33).
+   V3 additionally filters proxy and WebSocket raw header lists, rejects
+   raw base-header overrides, and restores normal chunked transfer decoding
+   and header visibility after caller options. It preserves unrelated raw
+   headers. The native wheel still contains zstd; the policy disables content
+   decoding in the shared high-level request setup and rejects nonidentity
+   content and nonchunked transfer codings. Compression-only endpoints can
+   fail; raw Curl/native calls and noncanonical installations are outside
+   this mitigation. Loopback HTTP, redirect, async streaming, and refused
+   WebSocket handshake tests do not prove HTTP/3 or real provider compatibility.
+   The native symbol observation binds the bundled decoder to the imported
+   curl-cffi extension; the optional fixed-native-zstd gate requires exact
+   version 1.6.0, not merely a fixed system library or version banner.
+   Neither gate is a security clearance. A changed wheel/source must be
+   reviewed, not patched by fuzzy matching. Keep upstream notices and review
+   redistribution separately.
    The expected
    OCI labels change local image IDs, so the comparison does not equate those
    IDs or prove all image layers reproducible. Any observed drift, even a newly

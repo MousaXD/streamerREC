@@ -159,6 +159,20 @@ class ReleaseEvidenceTests(unittest.TestCase):
             with self.subTest(name=name,count=count,hash_value=hash_value),self.assertRaisesRegex(ValueError,'decoding policy'):
                 gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
 
+    def test_v3_policy_binds_new_probe_count_and_exact_source(self):
+        row=report('recorder')
+        source='/usr/local/lib/python3.12/site-packages/curl_cffi/requests/utils.py'
+        v3='713c47affd7394cdf9ad97cbae1eb9603df60f954fd19abce89f2ddcd9c7cfa4'
+        row['verified_file_sha256'].update({'/app/curl_content_policy.py':'a'*64,source:v3})
+        row['curl_content_policy']={'policy':'identity-only-v3','checks':33,'source_sha256':v3}
+        self.write(self.reviewed,row);self.write(self.actual,row)
+        digest=gate.load_bundle(self.reviewed,REVISION,require_curl_policy=True)[1]
+        gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
+        row['curl_content_policy']['checks']=25
+        self.write(self.actual,row)
+        with self.assertRaisesRegex(ValueError,'decoding policy'):
+            gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
+
     def test_native_binary_drift_rejected_even_when_versions_unchanged(self):
         row = report('recorder')
         row['native_runtime_file_sha256'] = {k: 'c' * 64 for k in ('python', 'ssl_extension',
