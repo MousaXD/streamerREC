@@ -589,3 +589,35 @@ original pins. Results deliberately report freshness not established,
 cloud durability unknown and deletion_authorized false. The synthetic
 rotation and replay fixtures do not establish production key custody,
 provider authentication or nonrollbackable authority state.
+
+### Optional signed final-claim acknowledgement
+
+The library issuance interface accepts claim_authority_fingerprint alongside
+require_independent_claim. It records a v4-tagged local ledger commitment
+containing the existing scoped commitment digest and the authority pin.
+This is an issuance tag, not scope schema 5 or an archive format change.
+Consumption of that tag requires the independently supplied public key and
+pin; the legacy boolean claim response cannot satisfy it. The pinned key
+must differ from the manifest, observation and scope-4 transport keys.
+After the local durable claim, the authority callback receives the exact
+issued tuple, fresh nonce and remaining timeout. It must atomically compare
+and consume that issued tuple before signing final_claim_message(), a
+domain-separated commitment to the nonce and exact tuple. Only the exact
+64-byte Ed25519 signature is accepted. The acknowledgement is returned
+separately in claim_ack; preserve it with the historical trust inputs.
+Completion and historical lookup remain separate acknowledgement purposes;
+the archive completion statement retains its existing v3 scoped digest,
+so the authority must correlate it with the exact tagged issuance by
+challenge. V1-v3 issuance, schema-4 transcripts and existing archive bytes
+remain compatible. V3 boolean claims retain their weaker trust assumption.
+The optional v4 interface is not enabled by the legacy CLI.
+
+Local ledger directory/file identities are sampled around transaction
+boundaries and callbacks. The archive directory is held across completion
+or lookup acknowledgement; exact file identity and bytes are checked
+before and after it, including identical-byte substitution. These checks
+are not atomic protection against arbitrary same-user changes. The
+authority must enforce its own monotonic claim state, deadlines, key
+custody and authenticated transport. No real provider or external authority
+has been installed; signature validity is not cloud durability, provider
+authentication or deletion authorization.

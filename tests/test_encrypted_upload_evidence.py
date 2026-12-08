@@ -242,8 +242,18 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             session.issue(ledger,self.receipt,pins['transport'],pins['observation'],scope_path=scope_path,
                           now=1000,require_independent_claim=True)
         self.assertFalse(ledger.exists())
+        authority_private=root/'checkpoint.pem';authority_public=root/'checkpoint.der'
+        openssl('genpkey','-algorithm','ED25519','-out',authority_private)
+        openssl('pkey','-in',authority_private,'-pubout','-outform','DER','-out',authority_public)
+        authority_pin=hashlib.sha256(authority_public.read_bytes()).hexdigest()
+        claim_trust=dict(claim_authority_key=authority_public,claim_authority_fingerprint=authority_pin)
+        with self.assertRaises(ValueError):
+            session.issue(ledger,self.receipt,pins['manifest'],pins['observation'],scope_path=scope_path,
+                          now=1000,require_independent_claim=True,claim_authority_fingerprint=pins['transport'])
+        self.assertFalse(ledger.exists())
         challenge=session.issue(ledger,self.receipt,pins['manifest'],pins['observation'],scope_path=scope_path,
-                                now=1000,ttl=60,require_independent_claim=True)['challenge']
+                                now=1000,ttl=60,require_independent_claim=True,
+                                claim_authority_fingerprint=authority_pin)['challenge']
         def sign(role,message,*,timeout=5):
             path=root/'signed-message';path.write_bytes(message)
             return subprocess.check_output(['openssl','pkeyutl','-sign','-inkey',str(root/(role+'.pem')),
@@ -315,21 +325,35 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         # Independent synthetic authority with separately committed issuance,
         # consumption and completion. SQLite is not rollback-proof by itself.
         authority_db=root/'authority.sqlite3'
-        issued_commitment='v3:'+evidence.scoped_receipt_commitment(scope['receipt_sha256'],scope_digest)[3:]
+        issued_commitment='v4:'+evidence.scoped_receipt_commitment(scope['receipt_sha256'],scope_digest)[3:]+':'+authority_pin
         issued_tuple=(challenge,issued_commitment,pins['manifest'],pins['observation'],1000,1060)
         with sqlite3.connect(authority_db) as db:
             db.execute('CREATE TABLE authority (challenge TEXT PRIMARY KEY, commitment TEXT, manifest TEXT, observation TEXT, issued INTEGER, expires INTEGER, claimed INTEGER, checkpoint BLOB)')
             db.execute('INSERT INTO authority VALUES (?,?,?,?,?,?,0,NULL)',issued_tuple)
-        def final_claim(value,*args,timeout):
+        def final_claim(value,*args,timeout,nonce=None):
             with sqlite3.connect(authority_db) as db:
-                return db.execute('UPDATE authority SET claimed=1 WHERE challenge=? AND commitment=? AND manifest=? AND observation=? AND issued=? AND expires=? AND claimed=0',(value,*args)).rowcount==1
+                accepted=db.execute('UPDATE authority SET claimed=1 WHERE challenge=? AND commitment=? AND manifest=? AND observation=? AND issued=? AND expires=? AND claimed=0',(value,*args)).rowcount==1
+            if nonce is None:return accepted
+            if not accepted:return b''
+            return sign('checkpoint',session.final_claim_message(value,*args,nonce),timeout=timeout)
         def consume(**kwargs):
+            options=dict(claim_final=final_claim,**(claim_trust if issued_commitment.startswith('v4:') else {}))
+            options.update(kwargs)
             return session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,
                 manifest_key=keys['manifest'],manifest_signature=manifest_sig,observation_key=keys['observation'],
-                observation_signature=observation_sig,now=1020,scope_path=scope_path,claim_final=final_claim,
-                transcript_path=trace_path,transport_key=keys['transport'],**kwargs)
+                observation_signature=observation_sig,now=1020,scope_path=scope_path,
+                transcript_path=trace_path,transport_key=keys['transport'],**options)
+        # A signed-claim issuance cannot downgrade to the former boolean API.
+        for changed in (dict(claim_authority_key=None,claim_authority_fingerprint=None),
+                        dict(claim_final=lambda *a,**kw:True),
+                        dict(claim_final=lambda *a,nonce,timeout:sign('checkpoint',session.final_claim_message(*a,'0'*64)))):
+            with patch.object(evidence,'compare_authenticated') as verifier:
+                with self.assertRaises(ValueError):consume(**changed)
+                verifier.assert_not_called()
+            ledger.write_bytes(snapshot)
         if os.name != 'posix':
-            self.assertEqual(consume(),expected)
+            result=consume();self.assertEqual(result.pop('claim_ack')['authority_fingerprint'],authority_pin)
+            self.assertEqual(result,expected)
             ledger.write_bytes(snapshot)
             with self.assertRaises(ValueError):consume()
             return
@@ -342,7 +366,8 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             parsed=archive.parse_checkpoint(statement)
             ctx=parsed['context']
             self.assertEqual((ctx['challenge'],parsed['issuance_commitment'],ctx['manifest_fingerprint'],
-                              ctx['observation_fingerprint'],ctx['issued'],ctx['expires']),issued_tuple)
+                              ctx['observation_fingerprint'],ctx['issued'],ctx['expires']),
+                             (issued_tuple[0],'v3:'+issued_tuple[1].split(':')[1],*issued_tuple[2:]))
             self.assertEqual(ctx['scope_sha256'],scope_digest)
             self.assertEqual(ctx['receipt_sha256'],scope['receipt_sha256'])
             self.assertEqual(statement,archive.checkpoint_bytes(ctx,parsed['archive_sha256']))
@@ -358,16 +383,22 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
                 return row is not None and row[0]==statement
         # Fourth, independently pinned key authenticates the completion
         # authority. Legacy boolean lookup is still separately exercised.
-        authority_private=root/'checkpoint.pem';authority_public=root/'checkpoint.der'
-        openssl('genpkey','-algorithm','ED25519','-out',authority_private)
-        openssl('pkey','-in',authority_private,'-pubout','-outform','DER','-out',authority_public)
-        authority_pin=hashlib.sha256(authority_public.read_bytes()).hexdigest()
         trust_authority=dict(authority_key=authority_public,authority_fingerprint=authority_pin)
         def signed_retain(statement,*,nonce,purpose,timeout):
             self.assertEqual(purpose,'retain')
             self.assertTrue(retain_final(statement,timeout=timeout))
             return sign('checkpoint',archive.checkpoint_ack_message(statement,nonce,purpose=purpose),timeout=timeout)
         result=consume(archive_dir=destination,retain_final=signed_retain,**trust_authority)
+        claim_ack=result.pop('claim_ack')
+        self.assertEqual(claim_ack['authority_fingerprint'],authority_pin)
+        self.assertEqual(claim_ack['commitment'],issued_commitment)
+        evidence.verify_signature(authority_public.read_bytes(),bytes.fromhex(claim_ack['signature']),
+            session.final_claim_message(*issued_tuple,claim_ack['nonce']))
+        ledger.write_bytes(snapshot)
+        with patch.object(archive,'snapshot') as read:
+            with self.assertRaises(ValueError):
+                consume(archive_dir=destination,claim_final=lambda *a,**kw:bytes.fromhex(claim_ack['signature']))
+            read.assert_not_called()
         publication=result.pop('archive')
         self.assertEqual(result.pop('archive_checkpoint'),'signed_completion_verified')
         completion_ack=result.pop('checkpoint_ack')
@@ -763,6 +794,30 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             verify.assert_called_once()
         with sqlite3.connect(authority) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM claims').fetchone(),(1,))
+
+    @unittest.skipUnless(os.name=='posix','ledger inode replacement')
+    def test_independent_claim_refuses_replaced_local_ledger(self):
+        root=self.receipt.parent;path=root/'replace.sqlite3';scope_path=root/'scope.json'
+        scope={'schema':2,'provider':'google_drive_v3','namespace_id':'fixture_namespace',
+               'root_id':'vault','collector_principal':'fixture_collector','mapping_profile_sha256':'c'*64,
+               'receipt_sha256':self.plan['receipt_sha256'],'plaintext_sha256':{'media':'d'*64,'metadata':'e'*64},
+               'object_set_sha256':evidence.object_set_commitment(self.plan['objects']),'collector_key_sha256':'b'*64}
+        self.write(scope_path,scope)
+        challenge=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=30,scope_path=scope_path,
+                                require_independent_claim=True)['challenge']
+        def claim(*args,timeout):
+            copy_path=root/'replacement';copy_path.write_bytes(path.read_bytes())
+            copy_path.chmod(0o600);copy_path.replace(path)
+            return True
+        with patch.object(evidence,'compare_authenticated',return_value={'comparison':'fixture'}) as verify:
+            with self.assertRaises(ValueError):
+                session.consume(path,challenge,self.receipt,self.manifest,self.observation,
+                    manifest_key=self.manifest,manifest_signature=self.manifest,
+                    observation_key=self.observation,observation_signature=self.observation,
+                    now=1010,scope_path=scope_path,claim_final=claim)
+            verify.assert_not_called()
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute('SELECT consumed FROM sessions').fetchone(),(1,))
 
     def test_issue_and_claim_budget_includes_slow_durable_operations(self):
         root=self.receipt.parent;path=root/'deadline.sqlite3'

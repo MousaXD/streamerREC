@@ -305,33 +305,39 @@ def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
     evidence.require(callable(adapter) and (authority_key is None) == (authority_fingerprint is None))
     statement = checkpoint_bytes(context, archive_sha256)
     remaining()
-    raw = read_archive(path)
-    evidence.require(hmac.compare_digest(digest(raw), archive_sha256))
-    retained_context, parts = decode(raw)
-    evidence.require(retained_context == context)
-    if authority_key is not None:
-        key = evidence.verified_key(Path(authority_key), authority_fingerprint)
-        # A collector/uploader key cannot be its own independent authority.
-        evidence.require(authority_fingerprint not in
-                         {digest(parts[name]) for name in ('manifest_key', 'observation_key', 'transport_key')})
-    del raw, parts
-    ack = None
-    if authority_key is None:
-        evidence.require(adapter(statement, timeout=remaining()) is True)
-    else:
-        nonce = secrets.token_hex(32)
-        signature = adapter(statement, nonce=nonce, purpose=purpose, timeout=remaining())
-        evidence.require(type(signature) is bytes and len(signature) == 64)
-        evidence.verify_signature(key, signature, checkpoint_ack_message(statement, nonce, purpose=purpose),
-                                  timeout=remaining())
-        ack = dict(authority_fingerprint=authority_fingerprint, nonce=nonce,
-                   purpose=purpose, signature=signature.hex())
-    remaining()
-    # A lost acknowledgement or changed local archive must not be successful.
-    # The authority may already have committed: retain ambiguous files/state.
-    evidence.require(hmac.compare_digest(digest(read_archive(path)), archive_sha256))
-    remaining()
-    return ack
+    path=Path(path).absolute()
+    with directory(path.parent) as (fd,current):
+        raw, before = read_pinned(fd,path.name)
+        evidence.require(hmac.compare_digest(digest(raw), archive_sha256))
+        retained_context, parts = decode(raw)
+        evidence.require(retained_context == context)
+        if authority_key is not None:
+            key = evidence.verified_key(Path(authority_key), authority_fingerprint)
+            # A collector/uploader key cannot be its own independent authority.
+            evidence.require(authority_fingerprint not in
+                             {digest(parts[name]) for name in ('manifest_key', 'observation_key', 'transport_key')})
+        del raw, parts
+        ack = None
+        if authority_key is None:
+            evidence.require(adapter(statement, timeout=remaining()) is True)
+        else:
+            nonce = secrets.token_hex(32)
+            signature = adapter(statement, nonce=nonce, purpose=purpose, timeout=remaining())
+            evidence.require(type(signature) is bytes and len(signature) == 64)
+            evidence.verify_signature(key, signature, checkpoint_ack_message(statement, nonce, purpose=purpose),
+                                      timeout=remaining())
+            ack = dict(authority_fingerprint=authority_fingerprint, nonce=nonce,
+                       purpose=purpose, signature=signature.hex())
+        remaining()
+        # Replacing the archive with identical bytes or replacing its directory
+        # during acknowledgement is not continuity of this publication.
+        retained, after = read_pinned(fd,path.name)
+        stamp=lambda st:(identity(st),st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        evidence.require(stamp(before)==stamp(after)
+                         and hmac.compare_digest(digest(retained),archive_sha256))
+        current()
+        remaining()
+        return ack
 
 
 def review(path, *, expected_sha256, expected_context, timeout=300, check_final=None,

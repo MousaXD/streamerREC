@@ -191,6 +191,19 @@ class ArchivePublicationTests(unittest.TestCase):
             archive.confirm_checkpoint(self.path,self.ctx,sha,adapter,lambda:5)
         self.assertEqual(len(calls),1)
 
+    def test_checkpoint_rejects_identical_replacement_during_ack(self):
+        publication=self.publish()
+        raw=self.path.read_bytes()
+        replacement=self.root/'replacement'
+        def substitute(*args,**kwargs):
+            replacement.write_bytes(raw)
+            replacement.chmod(0o600)
+            replacement.replace(self.path)
+            return True
+        with self.assertRaises(ValueError):
+            archive.confirm_checkpoint(self.path,self.ctx,publication['sha256'],substitute,lambda:5)
+        self.assertEqual(self.path.read_bytes(),raw)
+
     def test_crash_between_file_sync_and_link_or_link_and_cleanup(self):
         script="""
 import os,sys
