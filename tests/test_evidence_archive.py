@@ -62,6 +62,14 @@ class ArchivePublicationTests(unittest.TestCase):
     def publish(self,remaining=lambda:5):
         return archive.publish(self.root,self.ctx,self.parts,remaining)
 
+    def test_invalid_checkpoint_purpose_never_calls_authority(self):
+        from unittest.mock import Mock
+        publication=self.publish()
+        adapter=Mock(return_value=True)
+        with self.assertRaises(ValueError):
+            archive.confirm_checkpoint(self.path,self.ctx,publication['sha256'],adapter,lambda:5,purpose='unknown')
+        adapter.assert_not_called()
+
     def test_immutable_name_permissions_and_no_overwrite(self):
         result=self.publish()
         raw=archive.read_archive(self.path)

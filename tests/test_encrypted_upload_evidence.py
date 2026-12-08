@@ -597,6 +597,79 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         self.assertEqual(second.read_bytes(),second_raw)
         self.assertEqual(retained.read_bytes(),saved)
 
+        # v5 retains the exact original signed claim inside the independently
+        # stored completion, even when the consuming process gets no reply.
+        # The archive framing and producer/collector transcript stay v1/v4.
+        challenge=session.issue(ledger,self.receipt,pins['manifest'],pins['observation'],
+            scope_path=scope_path,now=1002,ttl=60,require_independent_claim=True,
+            claim_authority_fingerprint=next_pin,require_bound_completion=True)['challenge']
+        issued_commitment='v5:'+evidence.scoped_receipt_commitment(scope['receipt_sha256'],scope_digest)[3:]+':'+next_pin
+        issued_tuple=(challenge,issued_commitment,pins['manifest'],pins['observation'],1002,1062)
+        with sqlite3.connect(authority_db) as db:
+            db.execute('INSERT INTO authority VALUES (?,?,?,?,?,?,0,NULL)',issued_tuple)
+        manifest_sig.write_bytes(sign('manifest',evidence.signature_message('manifest',challenge,md)))
+        common.update(challenge=challenge,issued=1002,expires=1062)
+        calls.clear()
+        authority=collector.ScopedCollectorAuthority(self.receipt,self.manifest,scope_path,
+            adapter=Adapter(),claim_challenge=claim,sign=lambda m,timeout:sign('transport',m,timeout=timeout),**common)
+        observation,raw=collector.collect_authenticated_transcript(self.receipt,self.manifest,scope_path,
+            transport_key=keys['transport'],transport_fingerprint=pins['transport'],exchange=authority,**common)
+        publish_trace(raw)
+        before_third=ledger.read_bytes()
+        def bound_final(value,*args,nonce,timeout):
+            with sqlite3.connect(authority_db) as db:
+                accepted=db.execute('UPDATE authority SET claimed=1 WHERE challenge=? AND commitment=? AND manifest=? AND observation=? AND issued=? AND expires=? AND claimed=0',(value,*args)).rowcount==1
+            return sign('checkpoint-next',session.final_claim_message(value,*args,nonce),timeout=timeout) if accepted else b''
+        third_trust=dict(claim_final=bound_final,claim_authority_key=next_public,claim_authority_fingerprint=next_pin)
+        with patch.object(evidence,'compare_authenticated') as verifier:
+            with self.assertRaises(ValueError):consume(**third_trust)
+            verifier.assert_not_called()
+        ledger.write_bytes(before_third)
+        def bound_lost(statement,*,nonce,purpose,timeout):
+            self.assertEqual(purpose,'retain')
+            value=archive.parse_checkpoint(statement)
+            self.assertEqual(value['schema'],2)
+            self.assertEqual(value['issuance_commitment'],issued_commitment)
+            original=value['claim_ack']
+            archive.verify_historical_claim(value['context'],original,authority_key=next_public,
+                authority_fingerprint=next_pin,expected_nonce=original['nonce'],
+                expected_transport_fingerprint=pins['transport'])
+            with sqlite3.connect(authority_db) as db:
+                self.assertEqual(db.execute('UPDATE authority SET checkpoint=? WHERE challenge=? AND commitment=? AND claimed=1 AND checkpoint IS NULL',(statement,challenge,issued_commitment)).rowcount,1)
+            raise OSError('fixture bound completion lost')
+        with self.assertRaisesRegex(OSError,'bound completion lost'):
+            consume(archive_dir=destination,retain_final=bound_lost,**third_trust,**next_trust)
+        third=destination/(challenge+'.srev')
+        third_raw=third.read_bytes()
+        with sqlite3.connect(authority_db) as db:
+            committed=db.execute('SELECT checkpoint FROM authority WHERE challenge=? AND claimed=1',(challenge,)).fetchone()[0]
+        bound=archive.parse_checkpoint(committed)
+        original=bound['claim_ack']
+        restored=dict(expected_context=bound['context'],expected_sha256=bound['archive_sha256'],
+            claim_ack=original,claim_authority_key=next_public,claim_authority_fingerprint=next_pin,
+            expected_claim_nonce=original['nonce'])
+        def bound_lookup(statement,*,nonce,purpose,timeout):
+            with sqlite3.connect(authority_db) as db:
+                recorded=db.execute('SELECT checkpoint FROM authority WHERE challenge=? AND claimed=1',(challenge,)).fetchone()
+            return sign('checkpoint-next',archive.checkpoint_ack_message(statement,nonce,purpose=purpose),timeout=timeout) if recorded==(statement,) else b''
+        reviewed=archive.review(third,**restored,check_final=bound_lookup,**next_trust)
+        self.assertEqual(reviewed['completion_statement_schema'],2)
+        self.assertEqual(reviewed['claim_checkpoint'],'historical_signed_claim_verified')
+        self.assertFalse(reviewed['deletion_authorized'])
+        self.assertEqual(reviewed['cloud_durability'],'unknown')
+        with self.assertRaises(ValueError):
+            archive.review(third,**restored)
+        with self.assertRaises(ValueError):
+            archive.review(third,expected_context=bound['context'],expected_sha256=bound['archive_sha256'],
+                check_final=bound_lookup,**next_trust)
+        with patch.object(evidence,'verify_signature',wraps=evidence.verify_signature):
+            with self.assertRaises(ValueError):
+                archive.review(third,**{**restored,'expected_claim_nonce':'0'*64},check_final=bound_lookup,**next_trust)
+        ledger.write_bytes(before_third)
+        with self.assertRaises(ValueError):
+            consume(archive_dir=destination,retain_final=bound_lost,**third_trust,**next_trust)
+        self.assertEqual(third.read_bytes(),third_raw)
+
     def test_missing_or_changed_ciphertext_metadata(self):
         for fault in ('missing', 'duplicate', 'checksum', 'revision', 'size', 'trashed', 'parent', 'name', 'no_checksum'):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
@@ -836,6 +909,45 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             verify.assert_not_called()
         with sqlite3.connect(path) as db:
             self.assertEqual(db.execute('SELECT consumed FROM sessions').fetchone(),(1,))
+
+    def test_same_inode_ledger_claim_rollback_is_rejected_before_evidence_reads(self):
+        root=self.receipt.parent;path=root/'rollback.sqlite3';scope_path=root/'scope.json'
+        scope={'schema':2,'provider':'google_drive_v3','namespace_id':'fixture_namespace',
+               'root_id':'vault','collector_principal':'fixture_collector','mapping_profile_sha256':'c'*64,
+               'receipt_sha256':self.plan['receipt_sha256'],'plaintext_sha256':{'media':'d'*64,'metadata':'e'*64},
+               'object_set_sha256':evidence.object_set_commitment(self.plan['objects']),'collector_key_sha256':'b'*64}
+        self.write(scope_path,scope)
+        challenge=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=30,scope_path=scope_path,
+                                require_independent_claim=True)['challenge']
+        inode=path.stat().st_ino
+        claims=[]
+        def claim(*args,timeout):
+            claims.append(args)
+            with sqlite3.connect(path) as db:
+                db.execute('UPDATE sessions SET consumed=0 WHERE challenge=?',(challenge,))
+            self.assertEqual(path.stat().st_ino,inode)
+            return True
+        with patch.object(evidence,'compare_authenticated',return_value={'comparison':'fixture'}) as verify:
+            with self.assertRaises(ValueError):
+                session.consume(path,challenge,self.receipt,self.manifest,self.observation,
+                    manifest_key=self.manifest,manifest_signature=self.manifest,
+                    observation_key=self.observation,observation_signature=self.observation,
+                    now=1010,scope_path=scope_path,claim_final=claim)
+            verify.assert_not_called()
+        self.assertEqual(len(claims),1)
+
+    def test_local_claim_revoked_during_verification_cannot_report_success(self):
+        path=self.receipt.parent/'local.sqlite3'
+        challenge=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=30)['challenge']
+        def revoke(*args,**kwargs):
+            with sqlite3.connect(path) as db:
+                db.execute('UPDATE sessions SET consumed=0 WHERE challenge=?',(challenge,))
+            return {'comparison':'fixture'}
+        with patch.object(evidence,'compare_authenticated',side_effect=revoke):
+            with self.assertRaises(ValueError):
+                session.consume(path,challenge,self.receipt,self.manifest,self.observation,
+                    manifest_key=self.manifest,manifest_signature=self.manifest,
+                    observation_key=self.observation,observation_signature=self.observation,now=1010)
 
     def test_issue_and_claim_budget_includes_slow_durable_operations(self):
         root=self.receipt.parent;path=root/'deadline.sqlite3'

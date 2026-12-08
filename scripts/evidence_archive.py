@@ -236,12 +236,11 @@ def read_archive(path, *, with_identity=False):
         return (raw,archive_identity(fd,info)) if with_identity else raw
 
 
-def checkpoint_bytes(context, archive_sha256):
-    """Canonical immutable commitment for an independently protected authority.
+def checkpoint_bytes(context, archive_sha256, *, claim_ack=None):
+    """Canonical commitment; v2 retains the original v5 signed claim.
 
-    The callback must authorize the already-consumed exact issuance tuple,
-    atomically bind the archive digest and refuse replacement/replay. This
-    helper neither creates nor authenticates that authority.
+    Structure alone is not signature verification or independent custody.
+    Existing v1 bytes and signature messages remain unchanged.
     """
     validate_context(context)
     evidence.require(isinstance(archive_sha256, str)
@@ -249,24 +248,30 @@ def checkpoint_bytes(context, archive_sha256):
     commitment = evidence.scoped_receipt_commitment(context['receipt_sha256'], context['scope_sha256'])
     payload = {'schema': 1, 'context': dict(context), 'archive_sha256': archive_sha256,
                'issuance_commitment': 'v3:' + commitment[3:]}
-    return (b'StreamRec retained evidence checkpoint v1\0' +
-            json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('ascii'))
+    if claim_ack is not None:
+        evidence.require(isinstance(claim_ack,dict))
+        commitment, _ = _claim_fields(context,claim_ack,claim_ack.get('authority_fingerprint'),
+                                       claim_ack.get('nonce'),version=5)
+        payload.update(schema=2,issuance_commitment=commitment,claim_ack=dict(claim_ack))
+    prefix = b'StreamRec retained evidence checkpoint v2\0' if claim_ack is not None else b'StreamRec retained evidence checkpoint v1\0'
+    raw=prefix+json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('ascii')
+    evidence.require(len(raw)<=HEADER_LIMIT)
+    return raw
 
 
 def parse_checkpoint(statement):
-    """Strict bounded authority-side decoding of the exact v1 statement.
-
-    This validates structure and commitment only. The authority still
-    has to compare it to its independently issued and consumed record.
-    """
-    prefix = b'StreamRec retained evidence checkpoint v1\0'
-    evidence.require(type(statement) is bytes and len(prefix)<len(statement)<=HEADER_LIMIT
-                     and statement.startswith(prefix))
-    value = evidence.strict_json(statement[len(prefix):])
-    evidence.require(isinstance(value,dict) and set(value)==
-                     {'schema','context','archive_sha256','issuance_commitment'}
-                     and type(value['schema']) is int and value['schema']==1)
-    evidence.require(checkpoint_bytes(value['context'],value['archive_sha256'])==statement)
+    """Strict bounded decoding; the authority must verify its issued tuple."""
+    evidence.require(type(statement) is bytes and 0<len(statement)<=HEADER_LIMIT)
+    prefix,sep,body=statement.partition(b'\0')
+    evidence.require(sep==b'\0' and prefix in (b'StreamRec retained evidence checkpoint v1',
+                                                  b'StreamRec retained evidence checkpoint v2'))
+    bound=prefix.endswith(b'v2')
+    value=evidence.strict_json(body)
+    fields={'schema','context','archive_sha256','issuance_commitment'}
+    evidence.require(isinstance(value,dict) and set(value)==fields|({'claim_ack'} if bound else set())
+                     and type(value['schema']) is int and value['schema']==(2 if bound else 1))
+    evidence.require(checkpoint_bytes(value['context'],value['archive_sha256'],
+                     claim_ack=value.get('claim_ack'))==statement)
     return value
 
 
@@ -302,6 +307,8 @@ def verify_historical_ack(statement, acknowledgement, *, authority_key,
                      and evidence.SHA.fullmatch(expected_transport_fingerprint) is not None
                      and len({authority_fingerprint,expected_transport_fingerprint,
                               parsed['context']['manifest_fingerprint'],parsed['context']['observation_fingerprint']})==4)
+    if parsed['schema']==2:
+        evidence.require(parsed['claim_ack']['authority_fingerprint']!=expected_transport_fingerprint)
     key=evidence.verified_key(Path(authority_key),authority_fingerprint)
     evidence.verify_signature(key,bytes.fromhex(acknowledgement['signature']),
                               checkpoint_ack_message(statement,expected_nonce,purpose=expected_purpose),
@@ -311,14 +318,20 @@ def verify_historical_ack(statement, acknowledgement, *, authority_key,
 
 
 def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
-                       authority_key=None, authority_fingerprint=None, purpose='lookup', expected_identity=None):
+                       authority_key=None, authority_fingerprint=None, purpose='lookup', expected_identity=None, bound_claim=None):
     """Check exact bytes around a bounded, independently trusted callback.
 
     Optional separately pinned Ed25519 authority must sign a fresh nonce;
     a previously captured acknowledgement is not a live lookup response.
     """
-    evidence.require(callable(adapter) and (authority_key is None) == (authority_fingerprint is None))
-    statement = checkpoint_bytes(context, archive_sha256)
+    evidence.require(callable(adapter) and purpose in ('retain','lookup')
+                     and (authority_key is None) == (authority_fingerprint is None))
+    evidence.require(bound_claim is None or (authority_key is not None and isinstance(bound_claim,dict)
+                     and set(bound_claim)=={'acknowledgement','authority_key','authority_fingerprint','expected_nonce'}))
+    if bound_claim is not None:
+        evidence.require(isinstance(bound_claim['acknowledgement'],dict))
+        bound_claim={**bound_claim,'acknowledgement':dict(bound_claim['acknowledgement'])}
+    statement = checkpoint_bytes(context, archive_sha256, claim_ack=None if bound_claim is None else bound_claim['acknowledgement'])
     remaining()
     path=Path(path).absolute()
     with directory(path.parent) as (fd,current):
@@ -332,6 +345,9 @@ def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
             # A collector/uploader key cannot be its own independent authority.
             evidence.require(authority_fingerprint not in
                              {digest(parts[name]) for name in ('manifest_key', 'observation_key', 'transport_key')})
+        if bound_claim is not None:
+            verify_historical_claim(retained_context, expected_transport_fingerprint=digest(parts['transport_key']),
+                                    timeout=remaining(), **bound_claim)
         del raw, parts
         ack = None
         if authority_key is None:
@@ -356,16 +372,12 @@ def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
         return ack
 
 
-def verify_historical_claim(context, acknowledgement, *, authority_key, authority_fingerprint,
-                            expected_nonce, expected_transport_fingerprint, timeout=5):
-    """Verify the original signed issuance/claim, not fresh authority state."""
-    from scripts.upload_evidence_session import final_claim_message
+def _claim_fields(context, acknowledgement, authority_fingerprint, expected_nonce, *, version):
     validate_context(context)
-    evidence.require(all(isinstance(pin,str) and evidence.SHA.fullmatch(pin) is not None
-                         for pin in (authority_fingerprint,expected_transport_fingerprint,expected_nonce))
-                     and len({authority_fingerprint,expected_transport_fingerprint,
-                              context['manifest_fingerprint'],context['observation_fingerprint']})==4)
-    commitment='v4:'+evidence.scoped_receipt_commitment(context['receipt_sha256'],context['scope_sha256'])[3:]+':'+authority_fingerprint
+    evidence.require(version in (4,5) and all(isinstance(pin,str) and evidence.SHA.fullmatch(pin) is not None
+                         for pin in (authority_fingerprint,expected_nonce))
+                     and len({authority_fingerprint,context['manifest_fingerprint'],context['observation_fingerprint']})==3)
+    commitment=f'v{version}:'+evidence.scoped_receipt_commitment(context['receipt_sha256'],context['scope_sha256'])[3:]+':'+authority_fingerprint
     expected={k:context[k] for k in ('challenge','manifest_fingerprint','observation_fingerprint','issued','expires')}
     expected.update(commitment=commitment,authority_fingerprint=authority_fingerprint,nonce=expected_nonce)
     evidence.require(isinstance(acknowledgement,dict) and set(acknowledgement)==set(expected)|{'signature'}
@@ -373,8 +385,20 @@ def verify_historical_claim(context, acknowledgement, *, authority_key, authorit
     signature=acknowledgement['signature']
     evidence.require(type(signature) is str and len(signature)==128
                      and all(c in '0123456789abcdef' for c in signature))
+    return commitment,bytes.fromhex(signature)
+
+
+def verify_historical_claim(context, acknowledgement, *, authority_key, authority_fingerprint,
+                            expected_nonce, expected_transport_fingerprint, timeout=5):
+    """Verify the original signed issuance/claim, not fresh authority state."""
+    from scripts.upload_evidence_session import final_claim_message
+    evidence.require(isinstance(acknowledgement,dict) and isinstance(acknowledgement.get('commitment'),str))
+    version=5 if acknowledgement['commitment'].startswith('v5:') else 4
+    commitment,signature=_claim_fields(context,acknowledgement,authority_fingerprint,expected_nonce,version=version)
+    evidence.require(isinstance(expected_transport_fingerprint,str) and evidence.SHA.fullmatch(expected_transport_fingerprint) is not None
+                     and expected_transport_fingerprint not in (authority_fingerprint,context['manifest_fingerprint'],context['observation_fingerprint']))
     key=evidence.verified_key(Path(authority_key),authority_fingerprint)
-    evidence.verify_signature(key,bytes.fromhex(signature),
+    evidence.verify_signature(key,signature,
         final_claim_message(context['challenge'],commitment,context['manifest_fingerprint'],
                             context['observation_fingerprint'],context['issued'],context['expires'],expected_nonce),
         timeout=timeout)
@@ -418,6 +442,11 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
         verify_historical_claim(context,claim_ack,authority_key=claim_authority_key,
             authority_fingerprint=claim_authority_fingerprint,expected_nonce=expected_claim_nonce,
             expected_transport_fingerprint=scope['transport_key_sha256'],timeout=remaining())
+    bound_claim=None
+    if claim_requested and claim_ack['commitment'].startswith('v5:'):
+        evidence.require(callable(check_final) and authority_key is not None)
+        bound_claim=dict(acknowledgement=dict(claim_ack),authority_key=claim_authority_key,
+                         authority_fingerprint=claim_authority_fingerprint,expected_nonce=expected_claim_nonce)
     with materialize(parts, remaining) as paths:
         result = evidence.compare_authenticated(paths['receipt'], paths['manifest'], paths['observation'],
             challenge=context['challenge'], manifest_key=paths['manifest_key'],
@@ -435,10 +464,12 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
     if check_final is not None:
         ack = confirm_checkpoint(path, context, expected_sha256, check_final, remaining,
                                  authority_key=authority_key, authority_fingerprint=authority_fingerprint,
-                                 expected_identity=opened_identity)
+                                 expected_identity=opened_identity,bound_claim=bound_claim)
         reviewed['archive_checkpoint'] = 'adapter_confirmed' if ack is None else 'signed_lookup_verified'
         if ack is not None:
             reviewed['checkpoint_ack'] = ack
+        if bound_claim is not None:
+            reviewed['completion_statement_schema']=2
     require_archive_identity(path,opened_identity)
     remaining()
     return reviewed

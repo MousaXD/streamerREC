@@ -95,6 +95,30 @@ def ledger(path, *, create=False):
         db.close()
 
 
+def _require_session_row(path, identity, challenge, expected, remaining):
+    """Sample the exact durable tuple, not only its pathname/inode.
+
+    Reopening read-only avoids creating a replacement database. This does
+    not make a locally writable ledger rollback-resistant across calls.
+    """
+    timeout=remaining()
+    evidence.require(_ledger_identity(path)==identity)
+    db=sqlite3.connect(Path(path).absolute().as_uri()+'?mode=ro',uri=True,timeout=min(3,timeout))
+    try:
+        evidence.require(_ledger_identity(path)==identity)
+        db.execute('BEGIN')
+        evidence.require(db.execute('PRAGMA application_id').fetchone()==(APPLICATION_ID,)
+                         and db.execute('PRAGMA user_version').fetchone()==(1,))
+        row=db.execute('SELECT receipt,manifest_pin,observation_pin,issued,expires,consumed '
+                       'FROM sessions WHERE challenge=?',(challenge,)).fetchone()
+        evidence.require(row is not None and len(row)==len(expected)
+                         and all(type(a) is type(b) and a==b for a,b in zip(row,expected)))
+        evidence.require(_ledger_identity(path)==identity)
+    finally:
+        db.close()
+    remaining()
+
+
 def final_claim_message(challenge, commitment, manifest_pin, observation_pin, issued, expires, nonce):
     """Domain-separated signed acknowledgement of a durable final claim.
 
@@ -103,7 +127,7 @@ def final_claim_message(challenge, commitment, manifest_pin, observation_pin, is
     """
     evidence.require(all(isinstance(v,str) and evidence.SHA.fullmatch(v) is not None
                          for v in (challenge,manifest_pin,observation_pin,nonce))
-                     and isinstance(commitment,str) and commitment.startswith('v4:'))
+                     and isinstance(commitment,str) and commitment.startswith(('v4:', 'v5:')))
     fields=commitment.split(':')
     evidence.require(len(fields)==3 and all(evidence.SHA.fullmatch(v) is not None for v in fields[1:])
                      and len({manifest_pin,observation_pin,fields[2]})==3
@@ -116,12 +140,14 @@ def final_claim_message(challenge, commitment, manifest_pin, observation_pin, is
 
 
 def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, ttl=300, now=None, scope_path=None,
-          require_independent_claim=False, claim_authority_fingerprint=None):
+          require_independent_claim=False, claim_authority_fingerprint=None, require_bound_completion=False):
     started = time.monotonic()
     wall_started = time.time() if now is None else now
     current = int(wall_started) if now is None else now
     evidence.require(evidence.timestamp(current) and type(ttl) is int and 1 <= ttl <= 3600
-                     and evidence.timestamp(current + ttl) and type(require_independent_claim) is bool)
+                     and evidence.timestamp(current + ttl) and type(require_independent_claim) is bool
+                     and type(require_bound_completion) is bool
+                     and (not require_bound_completion or claim_authority_fingerprint is not None))
     for pin in (manifest_fingerprint, observation_fingerprint):
         evidence.require(isinstance(pin, str) and evidence.SHA.fullmatch(pin) is not None)
     evidence.require(manifest_fingerprint != observation_fingerprint)
@@ -150,7 +176,9 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
         if claim_authority_fingerprint is not None:
             # The existing ledger row durably opts into signed claims. An
             # older verifier or omitted key cannot downgrade this mode.
-            commitment='v4:'+commitment[3:]+':'+claim_authority_fingerprint
+            if require_bound_completion:
+                evidence.require(scope['schema']==4)
+            commitment=('v5:' if require_bound_completion else 'v4:')+commitment[3:]+':'+claim_authority_fingerprint
     challenge = secrets.token_hex(32)
     with ledger(path, create=True) as db:
         identity=_ledger_identity(path)
@@ -166,10 +194,14 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
             os.fsync(fd)
         finally:
             os.close(fd)
-    evidence.require(_ledger_identity(path)==identity)
-    final = time.time() if now is None else now
-    elapsed = time.monotonic()-started
-    evidence.require(wall_started <= final < current+ttl and 0<=elapsed<current+ttl-wall_started)
+    def remaining():
+        final=time.time() if now is None else now
+        elapsed=time.monotonic()-started
+        budget=current+ttl-wall_started-elapsed
+        evidence.require(wall_started<=final<current+ttl and 0<=elapsed and budget>0)
+        return min(5,budget,current+ttl-final)
+    _require_session_row(path,identity,challenge,
+        (commitment,manifest_fingerprint,observation_fingerprint,current,current+ttl,0),remaining)
     return {'challenge': challenge, 'expires_at': current + ttl}
 
 
@@ -204,13 +236,19 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
         budget=expires-wall_started-elapsed
         evidence.require(wall_started<=final<expires and 0<=elapsed and budget>0)
         return min(5,budget,expires-final)
-    remaining()
-    evidence.require(_ledger_identity(path)==identity)
-    signed_claim=receipt.startswith('v4:')
+    consumed=(receipt,manifest_pin,observation_pin,issued,expires,1)
+    def require_claim():
+        _require_session_row(path,identity,challenge,consumed,remaining)
+    require_claim()
+    bound_completion=receipt.startswith('v5:')
+    signed_claim=bound_completion or receipt.startswith('v4:')
     independent=signed_claim or receipt.startswith('v3:')
     evidence.require((callable(claim_final) if independent else claim_final is None))
     evidence.require((claim_authority_key is not None and claim_authority_fingerprint is not None)
                      if signed_claim else (claim_authority_key is None and claim_authority_fingerprint is None))
+    # v5 issuance cannot be consumed without a signed completion adapter.
+    evidence.require(not bound_completion or (archive_dir is not None and callable(retain_final)
+                     and authority_key is not None and authority_fingerprint is not None))
     claim_ack=None
     if independent:
         # Consume independently before any caller-controlled evidence file
@@ -233,8 +271,7 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
             evidence.require(evidence.SHA.fullmatch(receipt[3:]) is not None)
             evidence.require(claim_final(challenge,receipt,manifest_pin,observation_pin,
                                          issued,expires,timeout=remaining()) is True)
-        remaining()
-        evidence.require(_ledger_identity(path)==identity)
+        require_claim()
     evidence.require(retain_final is None or (independent and archive_dir is not None
                                                and callable(retain_final)))
     evidence.require((authority_key is None) == (authority_fingerprint is None)
@@ -272,7 +309,7 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
                 commitment='v3:'+commitment[3:]
                 if signed_claim:
                     evidence.require(scope.get('transport_key_sha256')!=claim_authority_fingerprint)
-                    commitment='v4:'+commitment[3:]+':'+claim_authority_fingerprint
+                    commitment=('v5:' if bound_completion else 'v4:')+commitment[3:]+':'+claim_authority_fingerprint
             else:
                 evidence.require(scope['schema']<3)
             evidence.require(receipt == commitment)
@@ -291,7 +328,7 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
         # A wall clock may stall or move back within the same integer second.
         # The elapsed budget covers lock acquisition, the durable claim and all
         # verification. It cannot prove clock/ledger integrity across restarts.
-        remaining()
+        require_claim()
         if parts is not None:
             # Check that the exact snapshot verified is the one retained. The
             # archive remains metadata-only and outside the application receipt.
@@ -302,20 +339,23 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
                            expires=expires, verified_at=current)
             publication, publication_identity=archive.publish(archive_dir,context,parts,remaining,with_identity=True)
             result={**result,'archive':publication}
-    remaining()
+    require_claim()
     if retain_final is not None:
         publication = result['archive']
+        bound_claim = dict(acknowledgement=claim_ack, authority_key=claim_authority_key,
+                           authority_fingerprint=claim_authority_fingerprint, expected_nonce=claim_ack['nonce']) if bound_completion else None
         ack = archive.confirm_checkpoint(Path(archive_dir) / publication['name'], publication['context'],
                                          publication['sha256'], retain_final, remaining,
                                          authority_key=authority_key, authority_fingerprint=authority_fingerprint,
-                                         purpose='retain',expected_identity=publication_identity)
+                                         purpose='retain',expected_identity=publication_identity,bound_claim=bound_claim)
         result['archive_checkpoint'] = 'adapter_acknowledged' if ack is None else 'signed_completion_verified'
         if ack is not None:
             result['checkpoint_ack'] = ack
+        if bound_completion:
+            result['completion_statement_schema']=2
     if publication_identity is not None:
         archive.require_archive_identity(Path(archive_dir)/result['archive']['name'],publication_identity)
-    remaining()
-    evidence.require(_ledger_identity(path)==identity)
+    require_claim()
     if claim_ack is not None:
         result['claim_ack']=claim_ack
     return result

@@ -645,3 +645,51 @@ between stages is refused, not merely replacement during an acknowledgement
 callback. These process-local stamps are not permanent custody evidence.
 No real provider authentication, protected monotonic authority, cloud
 durability or deletion authorization is established.
+
+### Claim-bound completion and same-inode ledger continuity
+
+Each issuance and consumed-session boundary additionally reopens the private
+ledger read-only and checks the exact challenge row, including the issued
+commitment, original pins, expiry and integer consumed flag. An unchanged
+inode does not suffice when its row has been rolled back or revoked. These
+checks run after the local transaction, after the independent claim, after
+signature verification, before completion and before returning. The same
+elapsed budget applies; an independent callback or publication can have an
+ambiguous outcome even when the verifier fails closed. This is sampled
+continuity, not a rollback-resistant local database.
+
+For scope 4, issue(..., require_independent_claim=True,
+claim_authority_fingerprint=..., require_bound_completion=True) opts into a
+v5 issuance tag (not a new receipt, scope, transcript or archive format).
+The tag requires the pinned signed final claim and a signed completion
+adapter with archive retention. Omitting them burns the local challenge
+without returning a verified result. The authority must independently
+compare and consume the exact issued tuple, including the v5 tag, before
+signing. Existing v1-v4 issuance and v1 completion statements retain their
+original semantics and bytes.
+
+The v2 completion statement commits the exact original v5 claim
+acknowledgement (signature, challenge, commitment, pins, times and nonce)
+alongside the verified archive digest and original context. It remains
+canonical, bounded and separate from the archive whose bytes it binds.
+parse_checkpoint validates both v1 and v2 structures; the original signed
+claim must still be checked using its independently retained public key,
+pin and nonce. The signed completion/lookup domain continues to hash the
+whole statement, including its version and original claim. The authority
+must atomically retain the exact v2 statement, refuse replacement and
+never accept a v1 downgrade for that v5 issuance.
+
+If completion commits but its acknowledgement is lost, a trusted authority
+may return its retained v2 statement through an independently authenticated
+recovery channel. Supply the original context/digest, claim_ack and original
+claim pin/key/nonce to review(), plus a fresh signed check_final lookup
+under the separately approved current completion key. The v5 claim causes
+review to reconstruct the exact v2 statement; an absent signed lookup
+cannot satisfy that bound review. A fresh response must bind the original
+statement and a new nonce. Do not recover those trust inputs merely from a
+local archive. The real Ed25519 fixture exercises v4 historical rotation,
+v3 lost completion, v5 lost completion, an independently committed exact
+statement, reopen, wrong nonce, downgrade refusal and replayed ledger.
+Its SQLite authority is synthetic, not nonrollbackable custody. The
+archive remains evidence only: cloud durability unknown, freshness not
+established by historical review, deletion_authorized false.
