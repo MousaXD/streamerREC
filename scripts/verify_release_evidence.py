@@ -23,9 +23,22 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_PACKAGES = 2000
 
 
-def read_json(path):
-    if path.is_symlink() or not path.is_file():
+def _file_stamp(info):
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def _inventory_stamp(path):
+    try:
+        info=path.lstat()
+    except OSError as exc:
+        raise ValueError('Inventory file unavailable') from exc
+    if not stat.S_ISREG(info.st_mode):
         raise ValueError('Expected a regular inventory file')
+    return _file_stamp(info)
+
+
+def read_json(path):
+    named=_inventory_stamp(path)
     fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
                  | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
     with os.fdopen(fd, 'rb') as stream:
@@ -34,8 +47,8 @@ def read_json(path):
             raise ValueError('Inventory size or file type outside limit')
         raw = stream.read(MAX_BYTES + 1)
         after = os.fstat(stream.fileno())
-        identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-        if len(raw) != before.st_size or identity(before) != identity(after):
+        if (len(raw) != before.st_size or named!=_file_stamp(before)
+                or named!=_file_stamp(after) or named!=_inventory_stamp(path)):
             raise ValueError('Inventory changed during read')
 
     return strict_json(raw), raw
@@ -233,14 +246,25 @@ def load_bundle(directory, revision, *, require_native=False, require_signer_nat
     if not REV.fullmatch(revision):
         raise ValueError('Exact reviewed revision required')
     reports, digest = {}, hashlib.sha256()
+    # Sample the whole four-row namespace before and after reading. This
+    # refuses mixed observations during a concurrent directory/file replacement;
+    # it is not an atomic snapshot of a hostile writable artifact directory.
+    parent=directory.lstat()
+    if not stat.S_ISDIR(parent.st_mode):
+        raise ValueError('Expected an inventory directory')
+    paths={kind:directory/(kind+'-inventory.json') for kind in KINDS}
+    stamps={kind:_inventory_stamp(path) for kind,path in paths.items()}
     for kind in KINDS:
-        row, raw = read_json(directory / (kind + '-inventory.json'))
+        row, raw = read_json(paths[kind])
         validate(row, kind, revision, require_native=require_native, require_signer_native=require_signer_native,
                  require_curl_policy=require_curl_policy,require_fixed_native_zstd=require_fixed_native_zstd,
                  require_curl_native_zstd=require_curl_native_zstd)
         reports[kind] = row
         # Domain-separated, length-framed exact bytes, including image IDs.
         digest.update(kind.encode('ascii') + b'\0' + len(raw).to_bytes(8, 'big') + raw)
+    if (_file_stamp(directory.lstat())!=_file_stamp(parent)
+            or any(_inventory_stamp(path)!=stamps[kind] for kind,path in paths.items())):
+        raise ValueError('Inventory bundle changed during read')
     return reports, digest.hexdigest()
 
 

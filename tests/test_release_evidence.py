@@ -48,6 +48,19 @@ class ReleaseEvidenceTests(unittest.TestCase):
     def compare(self):
         return gate.compare(self.reviewed, self.actual, REVISION, self.digest)
 
+    def test_bundle_refuses_replaced_earlier_inventory_during_later_read(self):
+        from unittest.mock import patch
+        original=gate.read_json
+        first=self.reviewed/'recorder-inventory.json'
+        raw=first.read_bytes()
+        def read(path,*args,**kwargs):
+            if path.name=='egress-inventory.json':
+                clone=first.with_suffix('.clone');clone.write_bytes(raw);clone.replace(first)
+            return original(path,*args,**kwargs)
+        with patch.object(gate,'read_json',side_effect=read):
+            with self.assertRaises(ValueError):gate.load_bundle(self.reviewed,REVISION)
+        self.assertEqual(first.read_bytes(),raw)
+
     def test_same_observations_different_label_image_ids(self):
         result = self.compare()
         self.assertEqual(result['reviewed_inventory_sha256'], self.digest)
