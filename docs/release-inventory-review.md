@@ -122,3 +122,12 @@ unobserved source, alternate distribution release or ambiguous duplicate.
 Multiple versions of a legitimate registry crate remain supported. These
 checks strengthen provenance consistency, not package authenticity or
 advisory provider completeness.
+
+A complete offline advisory summary must have exactly the four producer
+fields (complete, checked, total, matches); error, continuation or other
+unexpected fields are not complete evidence. Signer Cargo.lock and notice
+index commitments must be actual hexadecimal SHA-256 strings, not numeric
+values that happen to stringify to 64 digits. This preserves the existing
+historical valid summary format and strengthens its fail-closed parser;
+it does not establish advisory provider authenticity or signer distribution
+approval.

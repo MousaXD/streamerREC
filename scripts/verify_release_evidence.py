@@ -171,7 +171,8 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
         built = row.get('builder_file_sha256')
         if (not IMAGE.fullmatch(str(row.get('builder_image_id', '')))
                 or not isinstance(built, dict)
-                or not HASH.fullmatch(str(built.get('/src/Cargo.lock', '')))
+                or type(built.get('/src/Cargo.lock')) is not str
+                or not HASH.fullmatch(built['/src/Cargo.lock'])
                 or built.get('/src/target/release/ttl-live-api') != files['/usr/local/bin/ttl-live-api']):
             raise ValueError('Signer executable not bound to builder')
         if require_signer_native or 'signer_native_source' in row or 'signer_notices' in row:
@@ -189,7 +190,8 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
             registry_stems={n+'-'+v for e,n,v in identities if e=='crates.io'}
             notices=row.get('signer_notices')
             if (not isinstance(notices,dict) or set(notices)!={'index_sha256','registry_packages','notice_files','notice_bytes','notice_gaps','distribution_approved'}
-                    or notices['distribution_approved'] is not False or not HASH.fullmatch(str(notices['index_sha256']))
+                    or notices['distribution_approved'] is not False or type(notices['index_sha256']) is not str
+                    or not HASH.fullmatch(notices['index_sha256'])
                     or any(type(notices[k]) is not int or not 0<notices[k]<=limit for k,limit in
                            (('registry_packages',MAX_PACKAGES),('notice_files',1000),('notice_bytes',8*1024*1024)))
                     or not isinstance(notices['notice_gaps'],list) or len(notices['notice_gaps'])>notices['registry_packages']
@@ -201,7 +203,8 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
     elif 'signer_native_source' in row or 'signer_notices' in row:
         raise ValueError('Unexpected signer evidence on non-signer image')
     osv = row.get('osv')
-    if (not isinstance(osv, dict) or osv.get('complete') is not True
+    if (not isinstance(osv, dict) or set(osv)!={'complete','checked','total','matches'}
+            or osv.get('complete') is not True
             or type(osv.get('checked')) is not int or type(osv.get('total')) is not int
             or osv['checked'] != len(packages) or osv['total'] != len(packages)
             or not isinstance(osv.get('matches'), list)):

@@ -72,6 +72,25 @@ class ReleaseEvidenceTests(unittest.TestCase):
             with self.subTest(fault=fault),self.assertRaises(ValueError):
                 gate.validate(altered,'recorder',REVISION)
 
+    def test_complete_inventory_rejects_error_and_pagination_fields(self):
+        for fault in ({'error':{'code':429}},{'next_page_token':'more'},{'failed':True}):
+            row=report('recorder');row['osv'].update(fault)
+            with self.subTest(fault=fault),self.assertRaises(ValueError):
+                gate.validate(row,'recorder',REVISION)
+
+    def test_signer_hash_fields_require_exact_string_types(self):
+        row=report('signer')
+        for name,version,native in (('rquickjs-sys','0.15.0','0.18.0'),('aws-lc-sys','0.47.0','5.12.0')):
+            row['public_package_versions'].append(['crates.io',name,version])
+            row.setdefault('signer_native_source',{})[name]={'crate_version':version,'native_version':native,'crate_sha256':'a'*64,'source_header_sha256':'b'*64}
+        row['osv'].update(checked=3,total=3)
+        row['signer_notices']={'index_sha256':'c'*64,'registry_packages':2,'notice_files':2,'notice_bytes':10,'notice_gaps':[],'distribution_approved':False}
+        gate.validate(row,'signer',REVISION,require_signer_native=True)
+        for field,key in (('builder_file_sha256','/src/Cargo.lock'),('signer_notices','index_sha256')):
+            altered=copy.deepcopy(row);altered[field][key]=int('1'*64)
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                gate.validate(altered,'signer',REVISION,require_signer_native=True)
+
     def test_same_observations_different_label_image_ids(self):
         result = self.compare()
         self.assertEqual(result['reviewed_inventory_sha256'], self.digest)
