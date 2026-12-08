@@ -36,11 +36,14 @@ def validate_stream(value):
         if urlsplit(url).scheme != "https" or approved_url(url) != url:
             return None
         clean = {}
+        seen = set()
         for key, val in headers.items():
             if (not isinstance(key, str) or key.lower() not in _ALLOWED_HEADERS
+                    or key.lower() in seen
                     or not isinstance(val, str) or len(val) > 16384):
                 return None
             requests.utils.check_header_validity((key, val))
+            seen.add(key.lower())
             clean[key] = val
         result = {"type": "http", "method": "GET", "url": url, "headers": clean, "body": None}
         return result if len(json.dumps(result).encode()) <= MAX_PAYLOAD else None

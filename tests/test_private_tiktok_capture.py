@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from capture_evidence import EVIDENCE_NAME, read_open_evidence
-from tiktok_capture import capture, _write_media
+from tiktok_capture import capture, _write_media, validate_stream
 
 
 class PrivateTikTokEvidenceTests(unittest.TestCase):
@@ -27,6 +27,28 @@ class PrivateTikTokEvidenceTests(unittest.TestCase):
     def run_capture(self):
         with patch('tiktok_capture.requests.Session',return_value=self.session):
             capture(self.stream,self.output,'http://egress:3128',ownership_nonce=self.nonce)
+
+    def test_ambiguous_case_insensitive_headers_rejected_before_network(self):
+        self.stream['headers']={'Cookie':'first','cookie':'second'}
+        self.assertIsNone(validate_stream(self.stream))
+        with self.assertRaisesRegex(ValueError,'Invalid capture handoff'):
+            self.run_capture()
+        self.session.get.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_partial_stream_preserved_and_transport_closed_on_disconnect(self):
+        header=b'FLV\x01\x05\x00\x00\x00\x09'
+        chunk=b'x'*8192
+        def chunks():
+            yield header
+            for _ in range(512): yield chunk
+            raise OSError('disconnect')
+        self.response.iter_content.return_value=chunks()
+        with self.assertRaisesRegex(OSError,'disconnect'):
+            self.run_capture()
+        self.assertEqual(self.output.read_bytes(),header+chunk*512)
+        self.session.__exit__.assert_called_once()
+        self.session.get.return_value.__exit__.assert_called_once()
 
     def test_child_proves_inode_before_continuing_media_stream(self):
         def chunks():

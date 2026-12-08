@@ -345,68 +345,74 @@ def record(url: str, output: Path, proxy: str = "", cookies_file: str = "", qual
     output.parent.mkdir(parents=True, exist_ok=True)
 
     session = Streamlink()
-    if cookies_file:
-        jar = MozillaCookieJar(cookies_file)
-        jar.load(ignore_discard=True, ignore_expires=True)
-        # Netscape 0 denotes a session cookie; MozillaCookieJar otherwise
-        # interprets it as an expired Unix timestamp.
-        for cookie in list(jar):
-            if cookie.expires == 0:
-                cookie.expires = None
-                cookie.discard = True
-            elif cookie.is_expired():
-                jar.clear(cookie.domain, cookie.path, cookie.name)
-        session.http.cookies.update(jar)
-    session.http.mount("https://", TLS12Adapter())
-    session.set_option("http-headers", {
-        "User-Agent": BIGO_USER_AGENT,
-        "Referer": "https://www.bigo.tv/",
-        "Origin": "https://www.bigo.tv",
-    })
-    session.set_option("stream-segment-attempts", 5)
-    session.set_option("stream-segment-timeout", 20.0)
-    session.set_option("stream-timeout", 45.0)
-    session.set_option("hls-live-edge", 3)
-    if proxy:
-        session.set_option("http-proxy", proxy)
-
-    urls = [url]
-    for alternative in alternate_urls[:2]:
-        parsed = urlparse(alternative)
-        if parsed.scheme in ("http", "https") and parsed.hostname and parsed.username is None and parsed.password is None:
-            urls.append(alternative)
-    reader = _open_best_source(session, urls, quality)
-
-    total = 0
-    last_report = time.monotonic()
     try:
-        # Exclusive creation also protects against a race after the preflight.
-        # Never truncate an existing capture, including a symlink target.
-        with output.open("xb", buffering=0) as destination:
-            if ownership_nonce:
-                write_open_evidence(output, destination.fileno(), ownership_nonce)
-            # The parent accepts this exact marker only after exclusive open.
-            # It never contains the path, URL, cookies or other credentials.
-            print("[BIGO] capture-opened", flush=True)
-            while True:
-                chunk = reader.read(256 * 1024)
-                if not chunk:
-                    break
-                _write_chunk(destination, chunk)
-                total += len(chunk)
+        if cookies_file:
+            jar = MozillaCookieJar(cookies_file)
+            jar.load(ignore_discard=True, ignore_expires=True)
+            # Netscape 0 denotes a session cookie; MozillaCookieJar otherwise
+            # interprets it as an expired Unix timestamp.
+            for cookie in list(jar):
+                if cookie.expires == 0:
+                    cookie.expires = None
+                    cookie.discard = True
+                elif cookie.is_expired():
+                    jar.clear(cookie.domain, cookie.path, cookie.name)
+            session.http.cookies.update(jar)
+        session.http.mount("https://", TLS12Adapter())
+        session.set_option("http-headers", {
+            "User-Agent": BIGO_USER_AGENT,
+            "Referer": "https://www.bigo.tv/",
+            "Origin": "https://www.bigo.tv",
+        })
+        session.set_option("stream-segment-attempts", 5)
+        session.set_option("stream-segment-timeout", 20.0)
+        session.set_option("stream-timeout", 45.0)
+        session.set_option("hls-live-edge", 3)
+        if proxy:
+            session.set_option("http-proxy", proxy)
 
-                now = time.monotonic()
-                if now - last_report >= 5:
-                    print(f"[BIGO] downloaded {total} bytes", flush=True)
-                    last_report = now
+        urls = [url]
+        for alternative in alternate_urls[:2]:
+            parsed = urlparse(alternative)
+            if parsed.scheme in ("http", "https") and parsed.hostname and parsed.username is None and parsed.password is None:
+                urls.append(alternative)
+        reader = _open_best_source(session, urls, quality)
+
+        total = 0
+        last_report = time.monotonic()
+        try:
+            # Exclusive creation also protects against a race after the preflight.
+            # Never truncate an existing capture, including a symlink target.
+            with output.open("xb", buffering=0) as destination:
+                if ownership_nonce:
+                    write_open_evidence(output, destination.fileno(), ownership_nonce)
+                # The parent accepts this exact marker only after exclusive open.
+                # It never contains the path, URL, cookies or other credentials.
+                print("[BIGO] capture-opened", flush=True)
+                while True:
+                    chunk = reader.read(256 * 1024)
+                    if not chunk:
+                        break
+                    _write_chunk(destination, chunk)
+                    total += len(chunk)
+
+                    now = time.monotonic()
+                    if now - last_report >= 5:
+                        print(f"[BIGO] downloaded {total} bytes", flush=True)
+                        last_report = now
+        finally:
+            try:
+                reader.close()
+            except Exception:
+                pass
+
+        print(f"[BIGO] finished with {total} bytes", flush=True)
+        return 0 if total > 0 else 1
     finally:
         try:
-            reader.close()
+            session.http.close()
         except Exception:
             pass
-
-    print(f"[BIGO] finished with {total} bytes", flush=True)
-    return 0 if total > 0 else 1
 
 
 class _SafeStreamlinkDiagnostics(logging.Handler):

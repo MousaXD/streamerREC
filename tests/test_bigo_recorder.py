@@ -31,6 +31,29 @@ class DummyResponse:
 
 
 class BigoRecorderTests(unittest.TestCase):
+    def test_session_closed_on_startup_failure_and_fresh_capture_after_disconnect(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with patch('bigo_recorder.Streamlink') as session,patch('bigo_recorder._open_best_source',side_effect=OSError('startup')):
+                with self.assertRaisesRegex(OSError,'startup'):
+                    record('https://example.invalid/live',root/'startup.ts')
+                session.return_value.http.close.assert_called_once()
+                self.assertFalse((root/'startup.ts').exists())
+            chunk=b'\x47'*65536
+            for name,tail in [('partial',OSError('disconnect')),('fresh',b'')]:
+                reader=Mock()
+                reader.read.side_effect=[chunk]*64+[tail]
+                with patch('bigo_recorder.Streamlink') as session,patch('bigo_recorder._open_best_source',return_value=reader),redirect_stdout(io.StringIO()):
+                    if name=='partial':
+                        with self.assertRaisesRegex(OSError,'disconnect'):
+                            record('https://example.invalid/live',root/(name+'.ts'))
+                    else:
+                        self.assertEqual(record('https://example.invalid/live',root/(name+'.ts')),0)
+                    reader.close.assert_called_once()
+                    session.return_value.http.close.assert_called_once()
+                self.assertEqual((root/(name+'.ts')).read_bytes(),chunk*64)
+            self.assertEqual((root/'partial.ts').read_bytes(),chunk*64)
+
     def test_short_writes_are_completed_or_fail_explicitly(self):
         writer=Mock()
         writer.write.side_effect=[2,3]
