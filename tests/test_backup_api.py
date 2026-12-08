@@ -49,13 +49,92 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
                 await main._backup_one(self.rec,'gdrive:fixture','evict')
         self.assertTrue(self.media.exists())
 
+    async def test_eviction_revoked_during_durable_publication_retains_local(self):
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        for quick in (False,True):
+            with self.subTest(quick=quick):
+                if not self.media.exists():
+                    self.media.write_bytes(b'fixture media')
+                    self.ref['signature']=main._backup_signature(self.media)
+                    self.result['signature']=self.ref['signature']
+                self.rec.pop('local_removed_at',None)
+                self.rec.pop('backup_checksum_required',None)
+                self.rec.pop('backup_error',None)
+                if quick:
+                    dest,ref,job=self.quick_removal_fixture()
+                    responses={'check_local':{'verified':True},'check_fast':{'ref':ref,'proof_identity':ticket}}
+                else:
+                    dest,job='gdrive:fixture',None
+                    responses={'sync':self.result,'verify':{'verified':True,'proof_identity':ticket}}
+                revoked=False; pings=[]
+                original=main._save_state_sync
+                def save(*args,**kwargs):
+                    nonlocal revoked
+                    result=original(*args,**kwargs)
+                    if pings:revoked=True
+                    return result
+                async def call(op,**kw):
+                    if op!='ping':return responses[op]
+                    pings.append(op)
+                    return {'proof_identity':{**ticket,'epoch':4} if revoked else ticket}
+                with patch.object(main,'call_backup',side_effect=call),patch.object(main,'_save_state_sync',side_effect=save):
+                    with self.assertRaisesRegex(RuntimeError,'proof'):
+                        await main._backup_one(self.rec,dest,'evict',eviction_job=job)
+                self.assertTrue(self.media.exists())
+                self.assertEqual(len(pings),2)
+                state=state_store.load(main.STATE_FILE)['recordings']['r1']
+                self.assertTrue(state.get('backup_error') or state.get('backup_checksum_required'))
+
+    async def test_cancelled_eviction_after_publication_persists_unresolved_proof(self):
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        pings=0;entered=asyncio.Event()
+        async def call(op,**kw):
+            nonlocal pings
+            if op=='sync':return self.result
+            if op=='verify':return {'verified':True,'proof_identity':ticket}
+            self.assertEqual(op,'ping')
+            pings+=1
+            if pings==1:return {'proof_identity':ticket}
+            entered.set();await asyncio.Future()
+        with patch.object(main,'call_backup',side_effect=call):
+            task=asyncio.create_task(main._backup_one(self.rec,'gdrive:fixture','evict'))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+            finally:
+                if not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
+        self.assertTrue(self.media.exists())
+        state=state_store.load(main.STATE_FILE)['recordings']['r1']
+        self.assertTrue(state['backup_checksum_required'])
+        self.assertIn('proof',state['backup_error'])
+
+    async def test_post_publication_revocation_does_not_invalidate_replacement_receipt(self):
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        pings=0;replacement={**self.ref,'verified_at':999}
+        async def call(op,**kw):
+            nonlocal pings
+            if op=='sync':return self.result
+            if op=='verify':return {'verified':True,'proof_identity':ticket}
+            self.assertEqual(op,'ping')
+            pings+=1
+            if pings==1:return {'proof_identity':ticket}
+            self.rec['backup']=replacement
+            return {'proof_identity':{**ticket,'epoch':4}}
+        with patch.object(main,'call_backup',side_effect=call):
+            with self.assertRaisesRegex(RuntimeError,'proof'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertTrue(self.media.exists())
+        self.assertIs(self.rec['backup'],replacement)
+        self.assertNotIn('backup_error',self.rec)
+
     async def test_full_eviction_accepts_current_worker_proof(self):
         ticket={'schema':1,'instance':'1'*32,'epoch':3}
-        with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True,'proof_identity':ticket},{'proof_identity':ticket}])) as call:
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True,'proof_identity':ticket},{'proof_identity':ticket},{'proof_identity':ticket}])) as call:
             await main._backup_one(self.rec,'gdrive:fixture','evict')
         self.assertFalse(self.media.exists())
         self.assertNotIn('backup_checksum_required',self.rec)
-        self.assertEqual([c.args[0] for c in call.await_args_list],['sync','verify','ping'])
+        self.assertEqual([c.args[0] for c in call.await_args_list],['sync','verify','ping','ping'])
 
     async def test_explicit_check_does_not_publish_mixed_worker_proofs(self):
         self.rec['backup']=self.ref
@@ -173,6 +252,30 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(Path(recovered['filepath']).exists())
         self.assertTrue(self.media.exists())
 
+    async def test_catalog_recovery_rechecks_worker_before_index_publication(self):
+        root,ref,job=self.quick_removal_fixture(nested=True)
+        job.update(quick_recover=True,catalog_legacy=True,catalog_target=main._catalog_location(True))
+        ref={k:v for k,v in ref.items() if k not in ('verified_at','signature')}
+        ref['media']=ref['media'].replace('/r1/','/r2/')
+        ref['metadata']=ref['media'].rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        payload={'ref':ref,'recording':{**self.meta,'id':'r2'},'proof_identity':ticket}
+        for changed in ({**ticket,'epoch':4},{**ticket,'instance':'2'*32},None):
+            main.recordings.pop('r2',None)
+            async def call(op,**kw):
+                if op=='catalog_record_fast':return payload
+                self.assertEqual(op,'ping')
+                if not kw.get('proof_identity'):return {'catalog_record_fast_protocol':1}
+                return {'proof_identity':changed} if changed is not None else {}
+            with self.subTest(changed=changed),patch.object(main,'call_backup',side_effect=call):
+                with self.assertRaisesRegex(RuntimeError,'proof'):
+                    await main._recover_one(ref['metadata'],job)
+                self.assertNotIn('r2',main.recordings)
+        main.recordings.pop('r2',None)
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'catalog_record_fast_protocol':1},payload,{'proof_identity':ticket}])):
+            self.assertEqual(await main._recover_one(ref['metadata'],job),0)
+        self.assertEqual(main.recordings['r2']['backup'],ref)
+
     async def test_catalog_recovery_rejects_mode_drift_and_wrong_receipt(self):
         root,ref,job=self.quick_removal_fixture()
         job.update(quick_recover=True,catalog_legacy=False,catalog_target=main._catalog_location())
@@ -237,6 +340,18 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.media.exists())
         self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],updated)
         self.assertEqual(self.rec['viewer_samples'],[{'seconds':1,'viewers':9}])
+
+    async def test_quick_removal_accepts_current_worker_proof_after_publication(self):
+        root,ref,job=self.quick_removal_fixture()
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        updated={**ref,'quick_checked_at':999}
+        replies=[{'verified':True},{'ref':updated,'proof_identity':ticket},
+                 {'proof_identity':ticket},{'proof_identity':ticket}]
+        with patch.object(main,'call_backup',AsyncMock(side_effect=replies)) as call:
+            await main._backup_one(self.rec,root,'evict',eviction_job=job)
+        self.assertEqual([c.args[0] for c in call.await_args_list],['check_local','check_fast','ping','ping'])
+        self.assertFalse(self.media.exists())
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],updated)
 
     async def test_quick_removal_failure_and_changed_policy_retain_local(self):
         root,ref,job=self.quick_removal_fixture()
@@ -819,6 +934,24 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError,'reserve exhausted'):await main._backup_one(self.rec,'gdrive:fixture','restore')
         self.assertEqual([c.args for c in space.call_args_list],[(2*self.ref['bytes'],),(self.ref['bytes'],),()])
         self.assertEqual(ops,['restore','discard_stage']);self.assertFalse(self.media.exists());self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
+
+    async def test_restore_revoked_after_preparation_retains_unpublished_output(self):
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir();ops=[]
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        async def call(op,**kw):
+            ops.append(op)
+            if op=='ping':return {'proof_identity':{**ticket,'epoch':4}}
+            p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True,'proof_identity':ticket}
+            self.assertEqual(op,'discard_stage');p.unlink();return {}
+        with patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'),patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',side_effect=call):
+            with self.assertRaisesRegex(RuntimeError,'proof'):
+                await main._backup_one(self.rec,'gdrive:fixture','restore')
+        self.assertFalse(self.media.exists())
+        self.assertEqual(ops,['restore','ping','discard_stage'])
+        self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
+        self.assertFalse(list(stage.iterdir()))
 
     async def test_paused_restore_does_not_publish_after_local_copy(self):
         payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref

@@ -5178,6 +5178,24 @@ async def _require_worker_proof(identity):
             raise RuntimeError("Backup worker proof revoked or worker restarted")
 
 
+async def _require_published_eviction_proof(rec, receipt, expected, identity, *, full):
+    """Sample again after durable publication, before destructive local unlink."""
+    if identity is None:
+        return
+    try:
+        await _require_worker_proof(identity)
+    except BaseException:
+        # A failed/cancelled final sample cannot leave the just-published
+        # proof looking usable. Do not invalidate a replacement receipt.
+        if (recordings.get(rec.get("id")) is rec and rec.get("backup") is receipt
+                and receipt == expected):
+            rec["backup_error"] = "Backup worker proof unavailable after receipt publication; check again"
+            if full:
+                rec["backup_checksum_required"] = True
+            _save_state_sync(durable=True)
+        raise
+
+
 async def _backup_preview(rec, request):
     import copy
     ref = rec.get("backup")
@@ -5596,7 +5614,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
         proof_started = time.monotonic()
         proof_result = await call_backup("check_fast", timeout=120, ref=initial_ref, proof_identity=True)
         updated = proof_result.get("ref")
-        await _require_worker_proof(_worker_proof_identity(proof_result))
+        identity = _worker_proof_identity(proof_result)
+        await _require_worker_proof(identity)
         _check_eviction_policy(rec, eviction_job)
         if (recordings.get(rid) is not rec or not _quick_removal_ready(rec)
                 or not same_local() or _backup_metadata(rec) != metadata
@@ -5610,6 +5629,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
         publish(updated)
         if not _state_export_current:
             raise RuntimeError("JSON rollback export unavailable; local media retained")
+        await _require_published_eviction_proof(rec, updated, expected_updated, identity, full=False)
         _check_eviction_policy(rec, eviction_job)
         if (recordings.get(rid) is not rec or rec.get("backup") is not updated or updated != expected_updated
                 or not config_current() or time.monotonic()-proof_started >= 120
@@ -5646,14 +5666,17 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
         stage_owned = False
         prepared = None
         try:
-            result = await call_backup("restore", timeout=7500, ref=expected_ref, token=token)
+            result = await call_backup("restore", timeout=7500, ref=expected_ref, token=token, proof_identity=True)
             if not isinstance(result, dict) or result.get("restored") is not True:
                 raise RuntimeError("Host worker did not confirm restore publication")
             stage_owned = True
+            identity = _worker_proof_identity(result)
             check_restore_owner()
             if not _space_available(ref["bytes"]):
                 raise RuntimeError("Not enough space above recording reserve for restore output")
             prepared = await _prepare_restore_async(BACKUP_SOCKET.parent / "staging" / (token + ".media"), target, expected_ref)
+            check_restore_owner()
+            await _require_worker_proof(identity)
             check_restore_owner()
             if not _space_available():
                 raise RuntimeError("Recording reserve exhausted during restore copy; output not published")
@@ -5793,6 +5816,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
             _commit_receipt_state(rec,lambda:rec.pop("backup_checksum_required",None))
             if not _state_export_current:
                 raise RuntimeError("JSON rollback export unavailable; local media retained")
+            await _require_published_eviction_proof(rec, primary, expected_primary, identity, full=True)
             check_receipts()
             _check_eviction_policy(rec,eviction_job)
             if time.monotonic()-proof_started >= 300:
@@ -5927,7 +5951,7 @@ async def _recover_one(metadata, job):
         if not _catalog_fast_supported(await call_backup("ping", timeout=2)):
             raise RuntimeError("Update the host worker for quick catalog recovery; no video checksum was started")
         check_running()
-    payload=await call_backup("catalog_record_fast" if quick else "catalog_record",timeout=400,destination=target["destination"],metadata=metadata,destination_identity=target["identity"])
+    payload=await call_backup("catalog_record_fast" if quick else "catalog_record",timeout=400,destination=target["destination"],metadata=metadata,destination_identity=target["identity"],proof_identity=True)
     check_running()
     try:
         ref=payload["ref"]
@@ -5940,6 +5964,8 @@ async def _recover_one(metadata, job):
             raise ValueError("Catalog recording identity changed")
     except (ValueError,KeyError,TypeError) as exc:
         raise RuntimeError("Backup contains invalid or unsupported metadata") from exc
+    await _require_worker_proof(_worker_proof_identity(payload))
+    check_running()
     rid=rec["id"]
     if rid in recordings:
         return 0

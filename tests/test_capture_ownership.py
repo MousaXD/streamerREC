@@ -533,6 +533,31 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned original')
         self.assertFalse(main._recording_finalizing(rec['id'],rec))
 
+    async def test_cancelled_remux_does_not_clear_replacement_channel_owner(self):
+        rec=self.record('cancel-replaced-owner')
+        entered=asyncio.Event()
+        async def spawn(*cmd,**kwargs):
+            self.output(cmd).write_bytes(b'owned original')
+            return FixtureProcess()
+        async def remux(*args,**kwargs):
+            entered.set();await asyncio.Future()
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn),patch.object(main,'_space_available',return_value=True),patch.object(main,'_remux_owned_capture',side_effect=remux):
+            task=asyncio.create_task(main.run_recording(rec['id']))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                replacement={**self.channels[rec['id']],'recording_id':'new-attempt','is_live':True}
+                self.channels[rec['id']]=replacement
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+                self.assertIs(self.channels[rec['id']],replacement)
+                self.assertEqual(replacement['recording_id'],'new-attempt')
+                self.assertTrue(replacement['is_live'])
+            finally:
+                if not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
+        self.assertNotIn('pid',rec)
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned original')
+        self.assertFalse(main._recording_finalizing(rec['id'],rec))
+
     async def test_remux_rechecks_space_without_discarding_source(self):
         workspace=self.media_root/'workspace';workspace.mkdir()
         original=workspace/'fixture.ts';original.write_bytes(b'owned')

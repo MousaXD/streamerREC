@@ -72,3 +72,27 @@ improvement claim. No provider durability, encryption, or cloud-deletion
 authorization follows from a proof identity. Production rollout and rollback
 must separately reconcile pending proofs and independently verify loaded
 worker identity; no new diagnostic operation is sent to a legacy worker.
+
+
+### Publication and recovery fences
+
+Current workers also supply opted-in identities for restore and catalog
+record recovery. The application checks the identity after local restore
+preparation but before final-link publication, and after catalog validation
+but before recovered-index publication. Recheck the original job, receipt
+and owner after the awaited sample. Legacy workers that omit the opt-in
+field preserve their historical behavior; malformed identities do not
+fall back to legacy.
+
+Full and quick eviction recheck the same identity after durable receipt
+publication and successful rollback export, before unlinking local media.
+A failed or cancelled sample retains local media and invalidates the
+matching just-published receipt (also reinstates the full checksum marker
+for full eviction), with a durable save attempt. A replaced receipt is
+not overwritten by this cleanup. Cancellation propagates after the save
+attempt. The additional check does not atomically lock the worker or mount;
+a crash before the final sample may leave the earlier receipt committed,
+but has not yet removed local media. Failed invalidation persistence
+requires operator reconciliation, not automatic reliance on old proofs.
+The existing legacy all-absent compatibility limitation remains. No
+claim of cloud durability or authorization to delete cloud objects follows.
