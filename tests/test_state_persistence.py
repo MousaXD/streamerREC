@@ -17,6 +17,67 @@ class TransactionalRecoveryTests(unittest.TestCase):
         self.path = Path(directory.name) / 'state.json'
         self.snapshot = {'channels': {}, 'settings': {}, 'recordings': {'r': {'id': 'r'}}}
 
+    def test_application_owner_excludes_child_and_releases_on_abrupt_exit(self):
+        import subprocess,sys
+        script = """
+import os,sys
+from pathlib import Path
+from state_store import application_owner
+try:
+    with application_owner(Path(sys.argv[1])):
+        os._exit(73)
+except RuntimeError:
+    os._exit(74)
+"""
+        def child():
+            return subprocess.run([sys.executable,'-B','-c',script,str(self.path)],
+                                  timeout=5,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        with state_store.application_owner(self.path) as check:
+            check()
+            blocked=child()
+            self.assertEqual(blocked.returncode,74,blocked.stderr.decode(errors='replace'))
+        released=child()
+        self.assertEqual(released.returncode,73,released.stderr.decode(errors='replace'))
+        # Abrupt process exit must release the OS lock, not the lock name.
+        with state_store.application_owner(self.path) as check:check()
+        self.assertTrue(self.path.with_suffix('.sqlite3.owner').is_file())
+
+    @unittest.skipUnless(main.os.name=='posix','POSIX replaced lock name fixture')
+    def test_application_owner_rejects_replaced_lock_inode(self):
+        lock=self.path.with_suffix('.sqlite3.owner')
+        with state_store.application_owner(self.path) as check:
+            lock.rename(self.path.with_suffix('.original-owner'))
+            lock.write_bytes(b'foreign')
+            with self.assertRaisesRegex(RuntimeError,'changed'):check()
+        self.assertEqual(lock.read_bytes(),b'foreign')
+
+    def test_newer_rollback_removal_witness_prevents_startup_overwrite(self):
+        import copy
+        review=dict(schema=1,attempt='1'*32,mode='full',phase='pending',path=str(self.path.parent/'sample.mp4'),
+                    file=[1,2,13,4,5],parent=[1,7],receipt_sha256='2'*64,worker=None,started=1000)
+        pending=copy.deepcopy(self.snapshot)
+        pending['recordings']['r']['backup_removal']=review
+        prepared=copy.deepcopy(pending)
+        prepared['recordings']['r']['backup_removal']={**review,'phase':'prepared','worker':{'schema':1,'instance':'3'*32,'epoch':0}}
+        state_store.save(self.path,pending)
+        self.path.write_text(json.dumps(prepared))
+        old=self.path.read_bytes()
+        with patch.object(main,'STATE_FILE',self.path),patch.object(main,'recordings',{}),patch.object(main,'channels',{}),patch.object(main,'_state_load_failed',False):
+            with self.assertRaisesRegex(RuntimeError,'Metadata database'):
+                main._load_state()
+            self.assertTrue(main._state_load_failed)
+            self.assertEqual(main.recordings,{})
+        self.assertEqual(self.path.read_bytes(),old)
+        self.assertEqual(state_store.load(self.path),pending)
+        # Normal crash ordering is the reverse: SQLite is ahead of export.
+        state_store.save(self.path,prepared)
+        self.path.write_text(json.dumps(pending))
+        state_store.require_removal_continuity(self.path,state_store.load(self.path))
+        # A missing recording/witness in an older DB cannot erase the export.
+        state_store.save(self.path,self.snapshot)
+        with self.assertRaisesRegex(ValueError,'Conflicting'):
+            state_store.require_removal_continuity(self.path,state_store.load(self.path))
+
     def test_migration_does_not_replace_a_concurrently_saved_snapshot(self):
         self.path.write_text(json.dumps(self.snapshot))
         newer = {**self.snapshot, 'recordings': {'new': {'id': 'new'}}}
@@ -93,6 +154,24 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def test_owned_save_refuses_stale_snapshot_after_competing_commit(self):
+        with state_store.application_owner(self.path) as owner:
+            with patch.object(main, '_state_owner_check', owner), patch.object(main, '_state_owner_revision', None):
+                self.assertTrue(main._save_state_sync(durable=True))
+                snapshot, revision = state_store.load(self.path, with_revision=True)
+                self.assertEqual(revision, main._state_owner_revision)
+                snapshot['recordings']['r']['backup_error'] = 'external invalidation'
+                state_store.save(self.path, snapshot, expected_revision=revision)
+                self.record['backup_error'] = 'stale writer'
+                self.assertFalse(main._save_state_sync(durable=True))
+                self.assertTrue(main._state_load_failed)
+                self.assertFalse(main._state_export_current)
+                self.assertEqual(state_store.load(self.path)['recordings']['r']['backup_error'], 'external invalidation')
+                with self.assertRaises(state_store.SnapshotConflict):
+                    state_store.save(self.path, snapshot, expected_revision=revision)
+        with self.assertRaises(state_store.OwnerConflict):
+            owner()
+
     def sample(self, seconds):
         self.record["viewer_samples"].append({
             "seconds": seconds, "viewers": 42, "observed_at": 100 + seconds,
@@ -133,6 +212,29 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(main._save_state_sync(durable=True))
         self.assertTrue(main._state_export_current)
         self.assertEqual(json.loads(self.path.read_text()), state_store.load(self.path))
+
+    async def test_export_replaced_after_rename_never_reports_current(self):
+        replace=Path.replace
+        def substitute(path,target):
+            result=replace(path,target)
+            if Path(target)==self.path:
+                other=self.path.with_name('external.json')
+                other.write_bytes(self.path.read_bytes())
+                replace(other,self.path)
+            return result
+        with patch.object(Path,'replace',autospec=True,side_effect=substitute):
+            self.assertTrue(main._save_state_sync(durable=True))
+        self.assertFalse(main._state_export_current)
+        self.assertIsNone(main._state_export_proof)
+        self.assertEqual(state_store.load(self.path)['recordings']['r'],self.record)
+
+    async def test_second_lifespan_refuses_before_loading_or_sweeping(self):
+        with state_store.application_owner(self.path):
+            with patch.object(main,'_load_state') as load,patch.object(main,'_sweep_orphan_recorders') as sweep:
+                with self.assertRaisesRegex(RuntimeError,'Another application owns'):
+                    async with main.lifespan(main.app):
+                        self.fail('second owner entered lifespan')
+            load.assert_not_called();sweep.assert_not_called()
 
     async def test_sqlite_failure_does_not_replace_export(self):
         self.assertTrue(main._save_state_sync())

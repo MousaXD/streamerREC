@@ -137,3 +137,57 @@ writers and reconcile persisted markers and loaded worker identity before
 rollout/rollback. The old all-absent worker mode is weaker. The scope of
 local-removal authorization is unchanged; no cloud deletion or independent
 cloud-durability claim follows.
+
+### Interrupted removal continuity and application ownership
+
+The private recording index now retains one bounded latest removal witness,
+`backup_removal`, alongside the existing unresolved error/checksum markers.
+The witness commits the attempt, mode, canonical pathname, local file and
+parent identities, primary/mirror receipt-set digest, and final worker
+identity (or the explicitly legacy absent identity). Pending admission and
+prepared removal are unresolved; neither is a reusable deletion grant.
+Before unlink the application compares the prepared witness, committed
+SQLite revision and recording fields, rollback export identity, worker
+sample and elapsed deadline. A different revision/export stops the removal.
+The final observation remains sampled: an external writer can still race
+the last stat and unlink.
+
+A full pending attempt may retry with the original present identity and a
+new proof; prepared or quick-interrupted attempts require explicit
+verification or restore. Checks record reconciled_present or
+reconciled_absent without pretending that absence proves an unlink.
+Restore of the exact absent recording records restored. Changed or
+reappeared paths require manual review; no automatic adoption of a new
+inode, symlinked descendant or replacement directory. Automatic sync and
+backup playback do not clear unresolved evidence. Status reports only the
+review observation, not its private path or inode fields. The latest
+witness is retained, not an append-only forensic history. A later fresh
+removal can replace a settled witness.
+
+The application takes a persistent local advisory owner lock before
+loading state or sweeping orphan recorders. A cooperating second process
+cannot start over the same metadata. Never remove the lock file to recover
+from contention. The lock is released by process exit; its identity and
+the parent are rechecked. Owner-scoped SQLite writes compare the previously
+loaded/committed revision under the write transaction. A competing commit
+or invalid owner disables further state saves and admission rather than
+allowing stale cleanup to overwrite it. Export publication checks its
+own staging and final file identity; a successful database commit is not
+by itself a successful export. Startup checks the export for conflicting
+or newer removal witnesses before applying database state. A normal
+SQLite-ahead publication window is permitted; an ambiguous disagreement
+requires operator reconciliation, not import of a potentially stale
+receipt. The startup check scans metadata only, parsing the export when
+a witness is present (additional time and memory on large indexes).
+
+These fences are for cooperating current applications on trusted local
+storage. They are not distributed fencing, do not protect against a
+malicious same-user owner replacing lock names, cannot prevent a legacy
+binary bypassing the lock, and cannot detect rollback of both state
+representations to matching older copies. Windows uses its local advisory
+lock and historical pathname-based removal, not POSIX directory-fsync
+semantics. Preserve both state representations and quiesce all writers
+before any owner-approved rollback; older releases only understand the
+existing error/checksum markers. The receipt/worker protocol remains
+compatible. No fresh cloud durability, provider authentication, independent
+authority or deletion authorization follows from any of these observations.

@@ -109,6 +109,18 @@ _LOGIN_COOLDOWN = 30  # seconds lockout
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _state_owner_check
+    with state_store.application_owner(STATE_FILE) as require_owner:
+        _state_owner_check = require_owner
+        try:
+            async with _owned_lifespan(app):
+                yield
+        finally:
+            _state_owner_check = None
+
+
+@asynccontextmanager
+async def _owned_lifespan(app: FastAPI):
     global _capture_shutdown
     _capture_shutdown = False
     _load_state()
@@ -124,42 +136,44 @@ async def lifespan(app: FastAPI):
     signer_health_task = asyncio.create_task(_signer_health_monitor())
     duration_task = asyncio.create_task(_library_duration_worker())
     backup_monitor_task = asyncio.create_task(_backup_monitor())
-    yield
-    # Reject admission before awaiting unrelated background shutdown work.
-    _capture_shutdown = True
-    backup_monitor_task.cancel()
-    if _transcription_task and not _transcription_task.done():
-        _transcription_task.cancel()
-        await asyncio.gather(_transcription_task,return_exceptions=True)
-    if _backup_task and not _backup_task.done():
-        _backup_task.cancel()
-        await asyncio.gather(_backup_task, return_exceptions=True)
-    await asyncio.gather(backup_monitor_task, return_exceptions=True)
-    viewer_task.cancel()
-    euler_task.cancel()
-    signer_task.cancel()
-    signer_health_task.cancel()
-    duration_task.cancel()
-    await asyncio.gather(viewer_task, euler_task, signer_task, signer_health_task, duration_task, return_exceptions=True)
-    task.cancel()
     try:
-        await asyncio.wait_for(task, timeout=5)
-    except (asyncio.CancelledError, asyncio.TimeoutError):
-        pass
-    # Drain any active recordings so we don't leave zombie yt-dlp children behind
-    for rec in list(recordings.values()):
-        if rec.get("status") in ("recording", "starting"):
-            # The startup task may be awaiting a provider or process spawn.
-            # Mark intent, but only that task may retire its ownership pointer.
-            _stop_rec(rec, force=False)
-    # Capture status changes before remux and publication finish.
-    deadline = time.monotonic() + 25
-    while time.monotonic() < deadline and (_finalizing_ids or any(
-        r.get("status") in ("recording", "starting") for r in recordings.values()
-    )):
-        await asyncio.sleep(0.25)
-    _save_state_sync()
-    logger.info("StreamRec shutting down")
+        yield
+    finally:
+        # Reject admission before awaiting unrelated background shutdown work.
+        _capture_shutdown = True
+        backup_monitor_task.cancel()
+        if _transcription_task and not _transcription_task.done():
+            _transcription_task.cancel()
+            await asyncio.gather(_transcription_task,return_exceptions=True)
+        if _backup_task and not _backup_task.done():
+            _backup_task.cancel()
+            await asyncio.gather(_backup_task, return_exceptions=True)
+        await asyncio.gather(backup_monitor_task, return_exceptions=True)
+        viewer_task.cancel()
+        euler_task.cancel()
+        signer_task.cancel()
+        signer_health_task.cancel()
+        duration_task.cancel()
+        await asyncio.gather(viewer_task, euler_task, signer_task, signer_health_task, duration_task, return_exceptions=True)
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+        # Drain any active recordings so we don't leave zombie yt-dlp children behind
+        for rec in list(recordings.values()):
+            if rec.get("status") in ("recording", "starting"):
+                # The startup task may be awaiting a provider or process spawn.
+                # Mark intent, but only that task may retire its ownership pointer.
+                _stop_rec(rec, force=False)
+        # Capture status changes before remux and publication finish.
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline and (_finalizing_ids or any(
+            r.get("status") in ("recording", "starting") for r in recordings.values()
+        )):
+            await asyncio.sleep(0.25)
+        _save_state_sync()
+        logger.info("StreamRec shutting down")
 
 
 async def _supervised_monitor():
@@ -832,6 +846,8 @@ def _kill_proc(pid: int, force: bool = False) -> None:
 # ── State persistence ─────────────────────────────────────────────────────────
 
 _state_load_failed = False
+_state_owner_check = None
+_state_owner_revision = None
 _maintenance_state = {"enabled": False, "generation": 0}
 _MAINTENANCE_KEY = "_maintenance_drain"
 _SIGNER_BLOCK_KEY = "_signer_block"
@@ -886,10 +902,13 @@ def _export_state_json(data, *, durable, saved=None):
     # A private, unique temporary file avoids following an existing .tmp
     # symlink and leaves the previous compatibility export intact on failure.
     tmp = None
+    created = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_FILE.parent,
                                          prefix=".state-export-", delete=False) as out:
             tmp = Path(out.name)
+            info = os.fstat(out.fileno())
+            created = (info.st_dev,info.st_ino)
             if saved is None:
                 _write_state_json(out, data)
             else:
@@ -900,6 +919,10 @@ def _export_state_json(data, *, durable, saved=None):
         # Capture the identity of our own completed temporary file, not
         # arbitrary bytes subsequently found at the published pathname.
         written = tmp.lstat()
+        if (not stat.S_ISREG(written.st_mode) or (written.st_dev,written.st_ino) != created):
+            raise OSError("JSON rollback staging identity changed")
+        if _state_owner_check is not None:
+            _state_owner_check()
         tmp.replace(STATE_FILE)
         if durable and not IS_WINDOWS:
             fd = os.open(str(STATE_FILE.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -907,16 +930,24 @@ def _export_state_json(data, *, durable, saved=None):
                 os.fsync(fd)
             finally:
                 os.close(fd)
-        identity = _state_export_identity() if not IS_WINDOWS else None
-        if identity is not None and identity[1:5] == (written.st_dev, written.st_ino, written.st_size, written.st_mtime_ns):
-            return identity
+        identity = _state_export_identity()
+        if identity is None or identity[1:5] != (written.st_dev, written.st_ino, written.st_size, written.st_mtime_ns):
+            raise OSError("JSON rollback export identity changed")
+        if saved is not None:
+            state_store.require_snapshot_revision(STATE_FILE,saved=saved)
+        return identity
     finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+        if tmp is not None and created is not None:
+            try:
+                remaining = tmp.lstat()
+                if (remaining.st_dev,remaining.st_ino) == created:
+                    tmp.unlink()
+            except FileNotFoundError:
+                pass
 
 def _save_state_sync(*, durable=False, signer_append=None):
     """Return whether the authoritative SQLite snapshot committed."""
-    global _state_export_current, _state_export_proof
+    global _state_export_current, _state_export_proof, _state_owner_revision, _state_load_failed
     # A redundant, non-durable debounce may reuse only the same export
     # produced by this process. Always flush durable callers, and do not
     # infer a clean snapshot merely from the dirty flag or a file timestamp.
@@ -941,6 +972,10 @@ def _save_state_sync(*, durable=False, signer_append=None):
         if rec.get("status") in ("completed", "error", "archived", "recording", "starting"):
             saved_recordings[rid] = {k: v for k, v in rec.items() if k not in ("pid", "_viewer_probe_at", "_verified_room_observation")}
     try:
+        owner_args = {}
+        if _state_owner_check is not None:
+            _state_owner_check()
+            owner_args["expected_revision"] = _state_owner_revision
         saved_settings = dict(settings)
         if _signer_block is not None:
             saved_settings[_SIGNER_BLOCK_KEY] = _signer_block
@@ -949,13 +984,17 @@ def _save_state_sync(*, durable=False, signer_append=None):
         data = {"channels": saved_channels, "settings": saved_settings, "recordings": saved_recordings}
         if signer_append is None:
             if proof is not None and _state_export_identity() == proof[1]:
-                saved = state_store.save(STATE_FILE, data, reuse_revision=proof[0])
+                saved = state_store.save(STATE_FILE, data, reuse_revision=proof[0], **owner_args)
             else:
                 proof = None
-                saved = state_store.save(STATE_FILE, data)
+                saved = state_store.save(STATE_FILE, data, **owner_args)
         else:
-            saved = state_store.save(STATE_FILE, data, signer_append=signer_append)
+            saved = state_store.save(STATE_FILE, data, signer_append=signer_append, **owner_args)
+        if _state_owner_check is not None:
+            _state_owner_revision = saved
     except Exception as e:
+        if isinstance(e,(state_store.SnapshotConflict,state_store.OwnerConflict)):
+            _state_load_failed = True
         logger.warning("Failed to commit SQLite state: %s", e)
         return False
     try:
@@ -967,12 +1006,16 @@ def _save_state_sync(*, durable=False, signer_append=None):
             # concurrently own the application's live state.
             state_store.require_snapshot_revision(STATE_FILE, saved=saved)
             identity = proof[1]
-        if identity is not None:
-            _state_export_proof = (saved, identity)
+        if identity is None:
+            raise OSError("JSON rollback export identity unavailable")
+        _state_export_proof = (saved, identity)
         _state_export_current = True
     except Exception as e:
         # SQLite is already committed. Returning False would cause callers to
         # roll back memory only, diverging from the authoritative database.
+        if isinstance(e,(state_store.SnapshotConflict,state_store.OwnerConflict)):
+            _state_load_failed = True
+            logger.error("Metadata ownership changed after commit; further saves disabled pending reconciliation")
         logger.warning("SQLite state committed, but JSON rollback export may be stale; retry on next save: %s", e)
     return True
 
@@ -988,9 +1031,12 @@ def _save_state():
 
 
 def _load_state():
-    global settings, _state_load_failed, _maintenance_state, _signer_block
+    global settings, _state_load_failed, _maintenance_state, _signer_block, _state_owner_revision
     try:
-        data = state_store.load(STATE_FILE)
+        if _state_owner_check is not None:
+            data, _state_owner_revision = state_store.load(STATE_FILE,with_revision=True)
+        else:
+            data = state_store.load(STATE_FILE)
         maintenance = (data or {}).get("settings", {}).get(_MAINTENANCE_KEY, {"enabled": False, "generation": 0})
         if (not isinstance(maintenance, dict) or set(maintenance) != {"enabled", "generation"}
                 or type(maintenance["enabled"]) is not bool or type(maintenance["generation"]) is not int
@@ -999,6 +1045,7 @@ def _load_state():
         _maintenance_state = dict(maintenance)
         if data is None:
             return
+        state_store.require_removal_continuity(STATE_FILE,data)
         # Internal admission state is not editable through settings or import.
         # Legacy per-recording refusals also constitute evidence to stop.
         block = data.get("settings", {}).get(_SIGNER_BLOCK_KEY)
@@ -3549,7 +3596,7 @@ def _prune_channel_recordings(ch_id: str):
     kept = 0
     changed = False
     for rid, r in ch_recs:
-        if r.get("is_favorite") or r.get("backup") or "capture_recovery_review" in r or "capture_stage_review" in r or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
+        if r.get("is_favorite") or r.get("backup") or "backup_removal" in r or "capture_recovery_review" in r or "capture_stage_review" in r or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
             continue  # Backup-managed media and metadata require explicit removal.
         kept += 1
         if kept > max_s:
@@ -3575,7 +3622,7 @@ async def _run_retention_cleanup():
     for rec_id, rec in list(recordings.items()):
         if rec.get("status") not in ("completed", "error"):
             continue
-        if rec.get("is_favorite") or rec.get("backup") or "capture_recovery_review" in rec or "capture_stage_review" in rec or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
+        if rec.get("is_favorite") or rec.get("backup") or "backup_removal" in rec or "capture_recovery_review" in rec or "capture_stage_review" in rec or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
             continue  # Never prune backup-managed metadata or unsynced media.
         if rec.get("created_at", time.time()) > cutoff:
             continue
@@ -4480,6 +4527,7 @@ def _public_recording(rec: dict) -> dict:
     r = dict(rec)
     for key in ("log", "pid", "_viewer_probe_at", "_verified_room_observation", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review", "capture_stage_review", "backup_checksum_required"):
         r.pop(key, None)
+    r.pop("backup_removal",None)
     r["viewer_refusal"] = _public_viewer_refusal(rec)
     if rec.get("storage_stop"):
         r["capture_interruption"] = "storage"
@@ -4771,7 +4819,7 @@ def _store_receipt(rec, ref, primary=False):
         rec["backup_copies"]=[c for c in copies if key(c)!=key(old_primary)]+[ref]
 
 
-def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "backup_error", "backup_checksum_required")):
+def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "backup_error", "backup_checksum_required","backup_removal")):
     """Publish only a committed SQLite receipt; preserve missing fields on failure."""
     previous = {key:rec[key] for key in fields if key in rec}
     try:
@@ -4838,8 +4886,10 @@ async def _sync_mirrors(rec, primary, *, targets=None):
     expected = deepcopy(primary)
     copies = deepcopy(rec.get("backup_copies", []))
     metadata = deepcopy(_backup_metadata(rec))
+    review = deepcopy(rec.get("backup_removal"))
     def check_owner():
         if (recordings.get(rec.get("id")) is not rec or not _backup_eligible(rec)
+                or rec.get("backup_removal") != review
                 or rec.get("backup") is not primary or primary != expected
                 or rec.get("backup_copies", []) != copies or _mirror_targets() != config
                 or _backup_metadata(rec) != metadata):
@@ -4849,6 +4899,14 @@ async def _sync_mirrors(rec, primary, *, targets=None):
                 and candidate.get("destination_identity") == target.get("identity")
                 and all(candidate.get(k) == expected.get(k) for k in
                         ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes")))
+    def store_mirror(candidate):
+        nonlocal review
+        if _removal_unresolved(rec) and _removal_observation(rec,review) != "present":
+            raise RuntimeError("Local removal admission changed during mirror synchronization")
+        _store_receipt(rec,candidate)
+        if _removal_unresolved(rec):
+            review = {**review,"receipt_sha256":_removal_digest(rec)}
+            rec["backup_removal"] = review
     for target in targets:
         if target["destination"] == expected["destination"]:
             continue
@@ -4858,8 +4916,8 @@ async def _sync_mirrors(rec, primary, *, targets=None):
             result = await call_backup("verify", timeout=240, ref=deepcopy(ref))
             check_owner()
             if result.get("verified") is True:
-                _commit_receipt_state(rec,lambda: _store_receipt(rec, {**ref, "verified_at":time.time(),
-                                                                       "verification_method":"checksum"}))
+                _commit_receipt_state(rec,lambda: store_mirror({**ref, "verified_at":time.time(),
+                                                               "verification_method":"checksum"}))
                 copies = deepcopy(rec.get("backup_copies", []))
                 continue
         result = await call_backup("replicate", timeout=14800, ref=deepcopy(expected),
@@ -4870,7 +4928,7 @@ async def _sync_mirrors(rec, primary, *, targets=None):
             raise RuntimeError("Secondary backup identity differs from verified primary")
         if not _receipt_proof_mode(candidate,False):
             raise RuntimeError("Secondary backup did not confirm checksum verification")
-        _commit_receipt_state(rec,lambda: _store_receipt(rec,candidate))
+        _commit_receipt_state(rec,lambda: store_mirror(candidate))
         copies = deepcopy(rec.get("backup_copies", []))
 
 
@@ -4890,9 +4948,12 @@ def _backup_record_status(rec, *, ignore_working=False, local_path=_UNOBSERVED_M
     ref = rec.get("backup")
     if not ignore_working and rec.get("id") in _backup_busy:
         return "working"
-    if rec.get("backup_error") or rec.get("backup_checksum_required"):
+    if rec.get("backup_error") or rec.get("backup_checksum_required") or _removal_unresolved(rec):
         return "unverified"
     local = _library_media_path(rec) if local_path is _UNOBSERVED_MEDIA else local_path
+    review = rec.get("backup_removal")
+    if local and isinstance(review,dict) and review.get("phase") in ("completed","reconciled_absent"):
+        return "unverified"
     if ref:
         if settings.get("backup_destination"):
             location = _backup_receipt_location(ref)
@@ -4929,6 +4990,7 @@ def _quick_removal_ready(rec, *, pending=False):
             return False
         rec = dict(rec)
         rec.pop("backup_error")
+        rec.pop("backup_removal",None)
     return _quick_removal_evidence(rec, local, _backup_record_status(rec, ignore_working=True, local_path=local))
 
 
@@ -4978,6 +5040,8 @@ def _backup_playback_policy(rec, *, local_path=_UNOBSERVED_MEDIA):
     local = _library_media_path(rec) if local_path is _UNOBSERVED_MEDIA else local_path
     if rec.get("backup_checksum_required"):
         return None, "Full checksum verification required before backup playback or quick removal."
+    if _removal_unresolved(rec):
+        return None, "Interrupted local removal requires explicit backup check or restore."
     if (local or rec.get("backup_error") or rec.get("id") in _backup_busy or _private_capture_indexed(rec)
             or not isinstance(ref.get("destination"), str)
             or type(ref.get("bytes")) is not int or ref["bytes"] <= 0):
@@ -5531,17 +5595,124 @@ def _check_eviction_policy(rec, job):
             raise EvictionPolicyChanged("Cleanup space target reached or unavailable; local media retained")
 
 
-def _complete_local_eviction(rec, local, expected_identity):
+def _removal_unresolved(rec):
+    review = rec.get("backup_removal")
+    return "backup_removal" in rec and (not state_store.valid_removal_review(review)
+        or review["phase"] not in state_store.REMOVAL_TERMINAL)
+
+
+def _removal_path(rec):
+    # Allow the configured root's own alias, not symlinked descendants.
+    path = Path(rec["filepath"]).absolute()
+    root = RECORDINGS_DIR.absolute()
+    if HARDENED:
+        if path.is_relative_to(root):
+            path = root.resolve() / path.relative_to(root)
+        if _media_path(str(path)) != path:
+            raise RuntimeError("Local removal pathname changed or is not canonical")
+    elif path.resolve() != path:
+        raise RuntimeError("Local removal pathname changed or is not canonical")
+    return path
+
+
+def _removal_digest(rec):
+    import hashlib
+    raw = json.dumps([rec.get("backup"),rec.get("backup_copies",[])],
+                     sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _removal_observation(rec, review, *, historical=False):
+    """Only observe the exact indexed name; absence is not proof of deletion."""
+    try:
+        if not state_store.valid_removal_review(review):
+            return "changed"
+        if not historical and review["phase"] not in state_store.REMOVAL_ACTIVE:
+            return "changed"
+        path = _removal_path(rec)
+        parent = path.parent.lstat()
+        if (str(path) != review["path"] or not stat.S_ISDIR(parent.st_mode)
+                or [parent.st_dev,parent.st_ino] != review["parent"]
+                or (not historical and _removal_digest(rec) != review["receipt_sha256"])):
+            return "changed"
+        try:
+            current = _local_media_identity(path)
+        except FileNotFoundError:
+            return "absent"
+        return "present" if list(current) == review["file"] else "changed"
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError,OverflowError):
+        return "changed"
+
+
+def _removal_status(rec, local):
+    review = rec.get("backup_removal")
+    if _removal_unresolved(rec):
+        return _removal_observation(rec,review)
+    if local and isinstance(review,dict) and review.get("phase") in ("completed","reconciled_absent"):
+        return "changed"
+    return None
+
+
+def _new_removal_review(rec, local, identity, *, quick):
+    import uuid
+    path = _removal_path(rec)
+    if path != local.absolute() or _local_media_identity(path) != identity:
+        raise RuntimeError("Local recording changed before removal admission")
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode):
+        raise RuntimeError("Local removal parent changed")
+    return dict(schema=1,attempt=uuid.uuid4().hex,mode="quick" if quick else "full",
+                phase="pending",path=str(path),file=list(identity),parent=[parent.st_dev,parent.st_ino],
+                receipt_sha256=_removal_digest(rec),worker=None,started=time.time())
+
+
+def _require_removal_export(rec, expected_export):
+    global _state_load_failed, _state_export_current, _state_export_proof
+    if (_state_load_failed or not _state_export_current or _state_export_proof is None
+            or _state_export_proof != expected_export
+            or _state_export_identity() != _state_export_proof[1]):
+        raise RuntimeError("JSON rollback export unavailable or changed; local media retained")
+    if _state_owner_check is not None:
+        _state_owner_check()
+    names = ("backup_removal","backup","backup_checksum_required","backup_error","backup_copies","filepath","local_removed_at")
+    fields = {k:rec[k] for k in names if k in rec}
+    proof = _state_export_proof
+    try:
+        state_store.require_recording_snapshot(STATE_FILE,rec["id"],fields,saved=proof[0],field_names=names)
+    except (OSError,ValueError,sqlite3.Error) as exc:
+        if isinstance(exc,state_store.SnapshotConflict):
+            # Do not let job-error cleanup overwrite an independently
+            # committed revocation with this process's stale full snapshot.
+            _state_load_failed = True
+            _state_export_current = False
+            _state_export_proof = None
+        raise RuntimeError("Committed removal evidence changed; local media retained") from None
+    if _state_export_identity() != proof[1]:
+        raise RuntimeError("JSON rollback export changed; local media retained")
+    if _state_owner_check is not None:
+        _state_owner_check()
+
+
+def _complete_local_eviction(rec, local, expected_identity, *, deadline, expected_review, expected_export):
     """Keep the committed unresolved marker until the removal is durable.
 
     POSIX parent pinning narrows pathname replacement races; trusted local
     directory ownership is still required (stat/unlink is not atomic).
     """
-    if _local_media_identity(local) != expected_identity:
+    review = rec.get("backup_removal")
+    if (not isinstance(review,dict) or review != expected_review or review.get("phase") != "prepared"
+            or _removal_observation(rec,review) != "present"
+            or _local_media_identity(local) != expected_identity):
         raise RuntimeError("Local recording changed before removal")
+    _require_removal_export(rec,expected_export)
+    def require_time():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Backup proof expired before local removal")
     if os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
         parent = local.parent.lstat()
-        parent_identity = (parent.st_dev, parent.st_ino)
+        parent_identity = tuple(review["parent"])
+        if (parent.st_dev,parent.st_ino) != parent_identity:
+            raise RuntimeError("Local removal parent changed")
         fd = os.open(local.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             def parent_current():
@@ -5552,6 +5723,7 @@ def _complete_local_eviction(rec, local, expected_identity):
             if (not parent_current() or not stat.S_ISREG(info.st_mode)
                     or _restore_file_identity(info) != expected_identity):
                 raise RuntimeError("Local recording changed before removal")
+            require_time()
             os.unlink(local.name, dir_fd=fd)
             os.fsync(fd)
             if not parent_current():
@@ -5567,17 +5739,21 @@ def _complete_local_eviction(rec, local, expected_identity):
     else:
         # Preserve historical Windows/local path support. No claim of
         # directory fsync durability on platforms without this interface.
+        require_time()
         local.unlink()
     def finish():
         rec["local_removed_at"] = time.time()
+        rec["backup_removal"] = {**review,"phase":"completed"}
         rec.pop("backup_checksum_required", None)
         rec.pop("backup_error", None)
-    _commit_receipt_state(rec, finish, fields=("local_removed_at", "backup_checksum_required", "backup_error"))
+    _commit_receipt_state(rec, finish, fields=("local_removed_at", "backup_checksum_required", "backup_error","backup_removal"))
     if not _state_export_current:
         raise RuntimeError("Local removal committed; JSON rollback export requires reconciliation")
 
 
 async def _backup_one(rec, destination, action, *, eviction_job=None, operation_job=None):
+    if _state_load_failed:
+        raise RuntimeError("Metadata ownership requires reconciliation")
     rid = rec.get("id")
     if rid in _backup_operations:
         raise RuntimeError("Backup operation already owns this recording")
@@ -5603,11 +5779,61 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
     local = _library_media_path(rec)
     local_identity = _local_media_identity(local) if local else None
     ref = rec.get("backup")
+    # A finished removal may not be silently repurposed for an externally
+    # recreated pathname. A verified restore records a separate outcome.
+    historical_review = rec.get("backup_removal")
+    if (state_store.valid_removal_review(historical_review)
+            and historical_review["phase"] in ("completed","reconciled_absent")
+            and _removal_observation(rec,historical_review,historical=True) != "absent"):
+        raise RuntimeError("Local recording reappeared or parent changed after removal; manual review required")
+    if action == "evict" and local is None:
+        raise RuntimeError("No local recording to remove")
     quick_mode = _fast_mounted_backup_enabled()
     if quick_mode and rec.get("backup_checksum_required") and action in ("check","sync","evict"):
         raise RuntimeError("Full checksum verification required; disable bandwidth-saving mode and check again")
+    if action == "evict" and (quick_mode or (eviction_job or {}).get("quick_remove")):
+        if not quick_mode or not eviction_job or not eviction_job.get("quick_remove"):
+            raise RuntimeError("Explicit mounted removal confirmation required; local recording retained")
     initial_ref = deepcopy(ref)
     initial_copies = deepcopy(rec.get("backup_copies", []))
+    prior_review = deepcopy(rec.get("backup_removal")) if _removal_unresolved(rec) else None
+    review_observation = None
+    if _removal_unresolved(rec):
+        review_observation = _removal_observation(rec,prior_review)
+        if review_observation == "changed":
+            raise RuntimeError("Interrupted local removal identity changed; manual review required")
+        if quick_mode and prior_review["mode"] == "full" and action in ("check","sync","evict"):
+            raise RuntimeError("Full checksum verification required for interrupted full removal")
+        if action == "sync" or (action == "evict" and
+                (prior_review["phase"] != "pending" or review_observation != "present")):
+            raise RuntimeError("Interrupted local removal requires explicit backup check or restore")
+        if action == "restore" and review_observation != "absent":
+            raise RuntimeError("Interrupted local removal original still present")
+    removal_review = None
+    if action == "evict" and local:
+        if prior_review is not None:
+            # Full pause/retry remains supported, but never replaces the
+            # original unresolved attempt with a new identity.
+            if prior_review["mode"] != "full" or quick_mode:
+                raise RuntimeError("Interrupted local removal requires explicit backup check")
+            removal_review = prior_review
+        else:
+            removal_review = _new_removal_review(rec,local,local_identity,quick=quick_mode)
+
+    def check_review():
+        if prior_review is not None and (rec.get("backup_removal") != prior_review
+                or _removal_observation(rec,prior_review) != review_observation):
+            raise RuntimeError("Interrupted local removal evidence changed; manual review required")
+
+    def reconcile_review():
+        if prior_review is not None:
+            rec["backup_removal"] = {**prior_review,"phase":"reconciled_"+review_observation}
+
+    def prepare_removal(identity):
+        if (rec.get("backup_removal") != removal_review
+                or _removal_observation(rec,removal_review) != "present"):
+            raise RuntimeError("Local removal admission changed")
+        rec["backup_removal"] = {**removal_review,"phase":"prepared","worker":identity}
     initial_config = deepcopy((settings.get("backup_destination"),settings.get("backup_destination_identity"),
                                settings.get("backup_legacy_nested_destination"),_mirror_targets(),quick_mode))
 
@@ -5625,6 +5851,10 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             rec.pop("backup_error",None)
             if candidate.get("verification_method","checksum")=="checksum":
                 rec.pop("backup_checksum_required",None)
+            if action == "check":
+                reconcile_review()
+        if action == "check":
+            check_review()
         _commit_receipt_state(rec,update)
 
     def initial_receipts_current():
@@ -5634,11 +5864,14 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
     def same_local():
         try:
             return (_library_media_path(rec) == local and
-                    (not local or _local_media_identity(local) == local_identity))
+                    (not local or _local_media_identity(local) == local_identity)) and (
+                        removal_review is None or _removal_observation(rec,removal_review) == "present")
         except (OSError, RuntimeError):
             return False
 
     if quick_mode and action == "check":
+        if prior_review is not None and review_observation == "absent":
+            raise RuntimeError("Full checksum verification required for interrupted absent recording")
         if not ref:
             return
         location = deepcopy(_backup_receipt_location(ref))
@@ -5660,8 +5893,14 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                 ("destination","destination_identity","media","md5","bytes","metadata","metadata_md5","metadata_bytes","signature"))
                 or (candidate.get("remote_mtime_ns") is not None and updated["remote_mtime_ns"]!=candidate["remote_mtime_ns"])):
             raise RuntimeError("Backup receipt changed during check")
-        if local and not await _check_local_receipt(local, initial_ref, metadata):
-            raise RuntimeError("Local media differs or could not be verified; sync required")
+        if local:
+            checked = await call_backup("check_local",timeout=7500,
+                source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())),
+                ref=initial_ref,metadata=metadata,proof_identity=True)
+            if checked.get("verified") is not True:
+                raise RuntimeError("Local media differs or could not be verified; sync required")
+            if _worker_proof_identity(checked) != identity:
+                raise RuntimeError("Backup worker proof changed during verification")
         await _require_worker_proof(identity)
         check_owner()
         publish(updated)
@@ -5669,8 +5908,6 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
     if action == "evict" and (quick_mode or (eviction_job or {}).get("quick_remove")):
         # Only explicitly authorized manual jobs may use this weaker check.
         # Never fall through to the full-check removal path after a mode change.
-        if not quick_mode or not eviction_job or not eviction_job.get("quick_remove"):
-            raise RuntimeError("Explicit mounted removal confirmation required; local recording retained")
         _check_eviction_policy(rec, eviction_job)
         if not _quick_removal_ready(rec):
             raise EvictionPolicyChanged("Current quick-checked backup and unchanged local file required; local media retained", stop=False)
@@ -5679,6 +5916,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         # Admit the entire destructive operation before even the local
         # check, so a lost negative response cannot resurrect old evidence.
         rec["backup_error"] = _EVICTION_PENDING
+        rec["backup_removal"] = removal_review
         if not _save_state_sync(durable=True):
             raise RuntimeError("Could not persist local removal admission")
         if not _state_export_current:
@@ -5712,16 +5950,25 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         if time.monotonic()-proof_started >= 120:
             raise RuntimeError("Backup proof expired; local media retained")
         expected_updated = deepcopy(updated)
-        _commit_receipt_state(rec,lambda:_store_receipt(rec,updated,primary=True))
+        def publish_pending():
+            nonlocal removal_review
+            _store_receipt(rec,updated,primary=True)
+            removal_review = {**removal_review,"receipt_sha256":_removal_digest(rec)}
+            rec["backup_removal"] = removal_review
+            prepare_removal(identity)
+        _commit_receipt_state(rec,publish_pending)
         if not _state_export_current:
             raise RuntimeError("JSON rollback export unavailable; local media retained")
+        prepared_review = deepcopy(rec["backup_removal"])
+        prepared_export = _state_export_proof
         await _require_published_eviction_proof(rec, updated, expected_updated, identity, full=False)
         _check_eviction_policy(rec, eviction_job)
         if (recordings.get(rid) is not rec or rec.get("backup") is not updated or updated != expected_updated
                 or not config_current() or time.monotonic()-proof_started >= 120
                 or not _quick_removal_ready(rec,pending=True) or not same_local() or _backup_metadata(rec) != metadata):
             raise EvictionPolicyChanged("Recording changed before removal; local media retained", stop=False)
-        _complete_local_eviction(rec,local,local_identity)
+        _complete_local_eviction(rec,local,local_identity,deadline=proof_started+120,
+                                 expected_review=prepared_review,expected_export=prepared_export)
         return
     if action == "evict":
         _check_eviction_policy(rec, eviction_job)
@@ -5764,8 +6011,19 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             check_restore_owner()
             if not _space_available():
                 raise RuntimeError("Recording reserve exhausted during restore copy; output not published")
+            check_review()
+            if (state_store.valid_removal_review(historical_review)
+                    and historical_review["phase"] in ("completed","reconciled_absent")
+                    and (rec.get("backup_removal") != historical_review
+                         or _removal_observation(rec,historical_review,historical=True) != "absent")):
+                raise RuntimeError("Local removal identity changed during restore")
             _publish_prepared_restore(prepared, target)
-            previous_fields = {key: rec[key] for key in ("local_removed_at", "backup_error") if key in rec}
+            previous_fields = {key: rec[key] for key in ("local_removed_at", "backup_error","backup_checksum_required","backup_removal") if key in rec}
+            if prior_review is not None:
+                rec["backup_removal"] = {**prior_review,"phase":"restored"}
+                rec.pop("backup_checksum_required",None)
+            elif isinstance(historical_review,dict) and historical_review.get("phase") in ("completed","reconciled_absent"):
+                rec["backup_removal"] = {**historical_review,"phase":"restored"}
             ref["signature"] = _backup_signature(target)
             rec.pop("local_removed_at", None)
             rec.pop("backup_error", None)
@@ -5775,7 +6033,9 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                 # Do not leave uncommitted receipt changes looking durable in
                 # memory. A later library read can observe the local file.
                 ref.clear(); ref.update(expected_ref)
-                rec.update(previous_fields)
+                for key in ("local_removed_at","backup_error","backup_checksum_required","backup_removal"):
+                    if key in previous_fields: rec[key] = previous_fields[key]
+                    else: rec.pop(key,None)
                 raise RuntimeError("Restored media retained; metadata commit failed")
         finally:
             if prepared is not None:
@@ -5820,6 +6080,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         # An existing receipt must not survive a crashed or failed
         # revalidation as an apparently settled authorization.
         if action == "evict" and ref:
+            rec["backup_removal"] = removal_review
             rec["backup_checksum_required"] = True
             if not _save_state_sync(durable=True):
                 raise RuntimeError("Could not persist local removal admission")
@@ -5848,17 +6109,21 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             raise RuntimeError("Backup returned unrelated receipt; local media retained")
         # Freeze original ownership and receipt in the same durable update.
         def update():
+            nonlocal removal_review
             for key in ("account_display_name", "account_username"):
                 if not rec.get(key): rec[key] = metadata[key]
             _store_receipt(rec,candidate,primary=True)
             rec.pop("backup_error",None)
             if action=="evict":
+                removal_review = {**removal_review,"receipt_sha256":_removal_digest(rec)}
+                rec["backup_removal"] = removal_review
                 rec["backup_checksum_required"] = True
             elif not fast:
                 rec.pop("backup_checksum_required",None)
-        _commit_receipt_state(rec,update,fields=("backup","backup_copies","backup_error","backup_checksum_required","account_display_name","account_username"))
+        _commit_receipt_state(rec,update,fields=("backup","backup_copies","backup_error","backup_checksum_required","backup_removal","account_display_name","account_username"))
         if action == "evict":
             await _sync_mirrors(rec, rec["backup"], targets=eviction_targets)
+            removal_review = rec["backup_removal"]
         else:
             await _sync_mirrors(rec,rec["backup"])
         if action != "evict" and not _save_state_sync(durable=True):
@@ -5907,12 +6172,12 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                 raise RuntimeError("Recording metadata changed; sync again before removing the local file")
             if time.monotonic()-proof_started >= 300:
                 raise RuntimeError("Backup proof window expired; local media retained")
-            # Persist the final proof set with the unresolved marker intact.
-            # Clearing it is exclusively a post-unlink completion operation.
-            if not _save_state_sync(durable=True):
-                raise RuntimeError("Could not persist backup receipt")
+            # Keep the exact attempt and final proof observation through unlink.
+            _commit_receipt_state(rec,lambda:prepare_removal(identity))
             if not _state_export_current:
                 raise RuntimeError("JSON rollback export unavailable; local media retained")
+            prepared_review = deepcopy(rec["backup_removal"])
+            prepared_export = _state_export_proof
             await _require_published_eviction_proof(rec, primary, expected_primary, identity, full=True)
             check_receipts()
             _check_eviction_policy(rec,eviction_job)
@@ -5920,7 +6185,8 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                 raise RuntimeError("Backup proof window expired; local media retained")
             if rec.get("backup_checksum_required") is not True or not same_local() or _backup_metadata(rec)!=metadata:
                 raise RuntimeError("Recording changed before removal; local media retained")
-            _complete_local_eviction(rec,local,local_identity)
+            _complete_local_eviction(rec,local,local_identity,deadline=proof_started+300,
+                                     expected_review=prepared_review,expected_export=prepared_export)
         return
     if ref:
         if action == "sync" and not local:
@@ -6013,7 +6279,9 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         check_owner()
         # Replace rather than mutate existing receipts. Playback in flight
         # must observe the replacement, and a failed commit restores old proof.
+        check_review()
         def update():
+            reconcile_review()
             for target in checked_targets:
                 mirror = _mirror_receipt(rec,target)
                 _store_receipt(rec,{**mirror,"verified_at":time.time(),"verification_method":"checksum"})
@@ -6032,6 +6300,8 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
 
 async def _recover_one(metadata, job):
     def check_running():
+        if _state_load_failed:
+            raise RuntimeError("Metadata ownership requires reconciliation")
         if job.get("state","running") != "running":
             raise EvictionPolicyChanged("Catalog recovery paused or cancelled")
         return _catalog_job_location(job)
@@ -6356,7 +6626,7 @@ def _backup_interval_elapsed():
 
 
 def _automatic_backup_ready(*, ignore_interval=False):
-    if _maintenance_enabled():
+    if _state_load_failed or _maintenance_enabled():
         return False
     # The displayed job is only one of potentially several unfinished jobs.
     # Do not bypass a pending review by completing/cancelling a newer job.
@@ -6404,7 +6674,7 @@ async def _backup_monitor():
                 # every historical file on the frequent discovery tick.
                 if not periodic and (rec.get("backup") or rec.get("backup_error")):
                     continue
-                if not _backup_eligible(rec) or _private_capture_indexed(rec):
+                if not _backup_eligible(rec) or _private_capture_indexed(rec) or _removal_unresolved(rec):
                     continue
                 status = _backup_record_status(rec)
                 if status == "pending" or (periodic and status not in ("verified", "backup_only", "working") and (status != "quick_checked" or not _fast_mounted_backup_enabled())):
@@ -6446,7 +6716,8 @@ async def backup_status():
                      "account": meta.get("account_display_name"), "username": meta.get("account_username"),
                      "bytes": rec.get("bytes", 0), "status": status, "local_available": bool(local),
                      "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite")),
-                     "publication_required": _private_capture_indexed(rec), "quick_removal_ready": ready})
+                     "publication_required": _private_capture_indexed(rec), "quick_removal_ready": ready,
+                     "removal_review": _removal_status(rec,local)})
         if status in counts:
             counts[status] += 1
     return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
@@ -7377,7 +7648,7 @@ async def delete_recording(rec_id: str):
         raise HTTPException(404, "Not found")
     if "capture_recovery_review" in rec or "capture_stage_review" in rec:
         raise HTTPException(409, "Capture requires manual review; the recording index is protected")
-    if rec_id in _backup_busy or rec.get("backup") or settings.get("backup_destination"):
+    if rec_id in _backup_busy or rec.get("backup") or "backup_removal" in rec or settings.get("backup_destination"):
         raise HTTPException(409, "Use verified local removal in Backup; the recording index is protected")
     if rec.get("status") in ("starting", "recording") or _recording_finalizing(rec_id, rec):
         raise HTTPException(409, "Stop recording and wait for finalization before deleting")

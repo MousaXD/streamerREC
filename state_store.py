@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import stat
 import time
 import re
 import math
@@ -13,6 +14,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 MAX_SIGNER_EVENTS = 250_000
+_UNSPECIFIED_REVISION = object()
+
+
+class SnapshotConflict(ValueError):
+    """A previously observed authoritative snapshot no longer owns the state."""
+
+
+class OwnerConflict(RuntimeError):
+    """The application owner lock is no longer valid."""
+
 
 # Cache only exact, immutable SQLite recording payloads, never a mutable
 # recording object or a dirty-state inference. The compatibility export is
@@ -81,6 +92,63 @@ def connect(state_file):
         raise
     finally:
         db.close()
+
+@contextmanager
+def application_owner(state_file):
+    """One cooperating application per local metadata directory.
+
+    Hold an OS advisory lock from before load/recovery through shutdown.
+    Never unlink the lock pathname: waiters must contend on the same inode.
+    This is not a distributed lock or protection from an older binary.
+    """
+    path = Path(state_file).absolute().with_suffix('.sqlite3.owner')
+    parent = path.parent.stat()
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    if path.is_symlink():
+        raise OSError('Unsafe metadata owner lock')
+    fd = os.open(path, flags, 0o600)
+    try:
+        opened = os.fstat(fd)
+        held = False
+        def check_name():
+            try:
+                named = path.lstat()
+                current = path.parent.stat()
+                live = os.fstat(fd)
+                if (not stat.S_ISREG(named.st_mode) or named.st_nlink != 1
+                        or (named.st_dev,named.st_ino) != (opened.st_dev,opened.st_ino)
+                        or (live.st_dev,live.st_ino) != (opened.st_dev,opened.st_ino)
+                        or (current.st_dev,current.st_ino) != (parent.st_dev,parent.st_ino)):
+                    raise OwnerConflict('Metadata owner lock changed')
+            except OSError:
+                raise OwnerConflict('Metadata owner lock unavailable') from None
+        def require_owner():
+            if not held:
+                raise OwnerConflict('Metadata owner lock no longer held')
+            check_name()
+        check_name()
+        if os.name == 'nt':
+            import msvcrt
+            os.lseek(fd,0,os.SEEK_SET)
+            try:
+                msvcrt.locking(fd,msvcrt.LK_NBLCK,1)
+            except OSError:
+                raise RuntimeError('Another application owns this metadata directory') from None
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError('Another application owns this metadata directory') from None
+        held = True
+        require_owner()
+        try:
+            yield require_owner
+        finally:
+            held = False
+    finally:
+        os.close(fd)
+
 
 def _save_snapshot(db, data, *, reuse_revision=None):
     before_changes = db.total_changes
@@ -160,10 +228,15 @@ def _append_signer_events(db, data, append):
                (rid,room,start,revision,expected))
 
 
-def save(state_file, data, *, signer_append=None, reuse_revision=None):
+def save(state_file, data, *, signer_append=None, reuse_revision=None,
+         expected_revision=_UNSPECIFIED_REVISION):
     with connect(state_file) as db:
         # Acquire the writer lock before reading the previous snapshot IDs.
         db.execute('BEGIN IMMEDIATE')
+        if expected_revision is not _UNSPECIFIED_REVISION:
+            current = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
+            if current != (None if expected_revision is None else (expected_revision,)):
+                raise SnapshotConflict('Snapshot revision changed before save')
         saved = _save_snapshot(db, data, reuse_revision=reuse_revision if signer_append is None else None)
         if signer_append is not None:
             _append_signer_events(db,data,signer_append)
@@ -185,7 +258,7 @@ def _committed_snapshot(state_file, saved):
     try:
         db.execute('BEGIN')
         if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
-            raise ValueError('Snapshot revision changed before export')
+            raise SnapshotConflict('Snapshot revision changed before export')
         yield db
     finally:
         db.close()
@@ -195,6 +268,17 @@ def require_snapshot_revision(state_file, *, saved):
     """Same revision guard for reuse of an existing compatibility export."""
     with _committed_snapshot(state_file,saved):
         pass
+
+
+def require_recording_snapshot(state_file, rid, fields, *, saved, field_names):
+    """Check the exact committed removal boundary without loading the library."""
+    with _committed_snapshot(state_file,saved) as db:
+        row = db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id=?", (rid,)).fetchone()
+        if row is None:
+            raise SnapshotConflict('Removal recording missing from committed snapshot')
+        rec = json.loads(row[0])
+        if {k:rec[k] for k in field_names if k in rec} != fields:
+            raise SnapshotConflict('Removal evidence changed in committed snapshot')
 
 
 def write_snapshot_json(state_file, out, *, saved):
@@ -278,29 +362,129 @@ def _read_legacy(path):
         raise ValueError('Invalid legacy index entity')
     return {k: data.get(k, {}) for k in ('channels','settings','recordings')}
 
-def load(state_file):
+def load(state_file, *, with_revision=False):
     path = Path(state_file)
     legacy = None
+    def result(data,revision=None):
+        return (data,revision) if with_revision else data
     if not path.with_suffix('.sqlite3').exists():
-        if not path.exists(): return None
+        if not path.exists(): return result(None)
         # Validate before creating a database for an invalid legacy index.
         legacy = _read_legacy(path)
     with connect(path) as db:
         # Check the revision and migrate under the same lock: a concurrent
         # writer may have committed a snapshot since the existence check.
         db.execute('BEGIN IMMEDIATE')
-        if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone():
+        revision = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
+        if revision:
             data = {k:{} for k in ('channels','settings','recordings')}
             for kind,key,payload in db.execute('SELECT kind,id,payload FROM entities'):
                 data[kind][key] = json.loads(payload)
-            return data
+            return result(data,revision[0])
         # A job journal may exist before the first state save. Apply the same
         # validation and defaults as migration into a brand new database.
         if legacy is None:
-            if not path.exists(): return None
+            if not path.exists(): return result(None)
             legacy = _read_legacy(path)
-        _save_snapshot(db, legacy)
-        return legacy
+        revision = _save_snapshot(db, legacy)
+        return result(legacy,revision)
+
+REMOVAL_ACTIVE = ('pending','prepared')
+REMOVAL_TERMINAL = ('completed','reconciled_present','reconciled_absent','restored')
+
+
+def valid_removal_review(review):
+    """Validate the bounded local observation, not its authorization."""
+    try:
+        if (not isinstance(review,dict) or set(review) != {'schema','attempt','mode','phase','path',
+                'file','parent','receipt_sha256','worker','started'}
+                or type(review['schema']) is not int or review['schema'] != 1
+                or review['mode'] not in ('full','quick')
+                or review['phase'] not in REMOVAL_ACTIVE+REMOVAL_TERMINAL
+                or not isinstance(review['attempt'],str) or not re.fullmatch(r'[0-9a-f]{32}',review['attempt'])
+                or not isinstance(review['receipt_sha256'],str) or not re.fullmatch(r'[0-9a-f]{64}',review['receipt_sha256'])
+                or not isinstance(review['file'],list) or len(review['file']) != 5
+                or not isinstance(review['parent'],list) or len(review['parent']) != 2
+                or any(type(x) is not int for x in review['file']+review['parent'])
+                or not isinstance(review['path'],str) or not 0<len(review['path'])<=32768
+                or type(review['started']) not in (int,float) or not math.isfinite(review['started'])):
+            return False
+        worker=review['worker']
+        return worker is None or (isinstance(worker,dict) and set(worker)=={'schema','instance','epoch'}
+            and type(worker['schema']) is int and worker['schema']==1
+            and isinstance(worker['instance'],str) and re.fullmatch(r'[0-9a-f]{32}',worker['instance']) is not None
+            and type(worker['epoch']) is int and worker['epoch']>=0)
+    except (TypeError,ValueError,OverflowError):
+        return False
+
+
+def require_removal_continuity(state_file, data):
+    """Refuse to overwrite a newer/conflicting removal witness on startup.
+
+    SQLite remains authoritative. The rollback export is a second local
+    observation, not an authority from which to silently import receipts.
+    Legacy files without removal witnesses retain their existing behavior.
+    """
+    path = Path(state_file)
+    if not path.exists():
+        return
+    # Scan metadata only, with bounded scratch; parse the export only when
+    # it contains the new field. A valid current export is ASCII JSON.
+    needle = b'"backup_removal"'
+    tail = b''
+    if path.is_symlink():
+        raise OSError('Unsafe rollback export path')
+    fd = os.open(path,os.O_RDONLY | getattr(os,'O_NOFOLLOW',0) | getattr(os,'O_NONBLOCK',0) | getattr(os,'O_BINARY',0))
+    with os.fdopen(fd,'rb') as stream:
+        before=os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError('Unsafe rollback export path')
+        left=before.st_size
+        exported=None
+        while left:
+            chunk=stream.read(min(65536,left))
+            if not chunk:
+                raise OSError('Rollback export truncated')
+            left-=len(chunk)
+            window=tail+chunk
+            if needle in window:
+                stream.seek(0)
+                data_export=json.loads(stream.read(before.st_size+1))
+                exported=data_export['recordings']
+                if not isinstance(exported,dict):
+                    raise ValueError('Invalid local removal rollback export')
+                break
+            tail=window[-len(needle):]
+        identity=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if identity(before)!=identity(os.fstat(stream.fileno())) or identity(before)!=identity(path.lstat()):
+            raise OSError('Rollback export changed during continuity check')
+    if exported is None:
+        return
+    active = REMOVAL_ACTIVE
+    terminal = REMOVAL_TERMINAL
+    for rid, rec in exported.items():
+        if 'backup_removal' not in rec:
+            continue
+        old = rec['backup_removal']
+        current = data['recordings'].get(rid,{}).get('backup_removal')
+        if not valid_removal_review(old) or not valid_removal_review(current):
+            raise ValueError('Conflicting local removal rollback evidence')
+        if old.get('attempt') != current.get('attempt'):
+            # Expected only if a fresh unresolved admission committed to
+            # SQLite before replacing an older terminal JSON witness.
+            if old['phase'] in terminal and current['phase'] in active:
+                continue
+            raise ValueError('Conflicting local removal rollback attempt')
+        if any(old.get(k) != current.get(k) for k in ('schema','mode','path','file','parent','started')):
+            raise ValueError('Conflicting local removal rollback identity')
+        if ((old['phase'] == 'prepared' and current['phase'] == 'pending')
+                or (old['phase'] in terminal and current['phase'] in active)
+                or (old['phase'] in terminal and current['phase'] in terminal and old != current
+                    and not (old['phase'] in ('completed','reconciled_absent') and current=={**old,'phase':'restored'}))):
+            raise ValueError('Local removal rollback state may be newer than SQLite')
+        if old['phase'] == current['phase'] == 'prepared' and old != current:
+            raise ValueError('Conflicting prepared local removal evidence')
+
 
 def write_job(state_file, job):
     with connect(state_file) as db:
