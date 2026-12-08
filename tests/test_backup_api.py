@@ -2480,6 +2480,180 @@ raise AssertionError('crash point not reached')
                 self.assertNotIn('r1',data['recordings'])
                 self.assertEqual(len(checkpoint.chain),3)
 
+    async def test_removal_witness_quarantines_reused_local_path(self):
+        self.rec['backup']=self.ref
+        review=main._new_removal_review(self.rec,self.media,main._local_media_identity(self.media),quick=False)
+        self.media.rename(self.root/'original.mp4')
+        self.media.write_bytes(b'foreign media')
+        for phase in ('pending','prepared','completed','reconciled_absent','reconciled_present'):
+            with self.subTest(phase=phase):
+                self.rec['backup_removal']={**review,'phase':phase}
+                self.assertIsNone(main._library_media_path(self.rec))
+                for endpoint in (main.download_recording,main.preview_recording):
+                    with self.assertRaises(main.HTTPException) as exc:
+                        await endpoint('r1',SimpleNamespace(headers={}))
+                    self.assertEqual(exc.exception.status_code,409)
+                with patch.object(main,'_space_available',return_value=False) as space:
+                    with self.assertRaises(main.HTTPException) as exc:
+                        await main.cut_recording('r1',main.CutRecordingRequest(start_time=0,end_time=1))
+                    self.assertEqual(exc.exception.status_code,409)
+                    space.assert_not_called()
+        self.assertEqual(self.media.read_bytes(),b'foreign media')
+
+    async def test_buffered_local_read_refuses_record_replacement_before_delivery(self):
+        response=await main.download_recording('r1',SimpleNamespace(headers={}))
+        original=main._owned_media_io
+        async def io(fn,*args,**kwargs):
+            result=await original(fn,*args,**kwargs)
+            if isinstance(result,bytes):
+                main.recordings['r1']={**self.rec,'backup_error':main._RECOVERY_PENDING}
+            return result
+        with patch.object(main,'_owned_media_io',side_effect=io):
+            try:
+                with self.assertRaises((RuntimeError,OSError)):
+                    await anext(response.body_iterator)
+            finally:await response.body_iterator.aclose()
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    async def test_unmanaged_admission_refuses_replaced_prior_export(self):
+        main.settings['backup_destination']=''
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint):
+                self.assertTrue(main._save_state_sync(durable=True))
+                before=state_store.load(main.STATE_FILE)
+                replacement={**before,'recordings':{**before['recordings'],'other':{'id':'other','filepath':str(self.media)}}}
+                clone=self.root/'clone.json';clone.write_text(json.dumps(replacement));clone.replace(main.STATE_FILE)
+                raw=main.STATE_FILE.read_bytes()
+                with self.assertRaises(main.HTTPException):await main.delete_recording('r1')
+                self.assertTrue(self.media.exists())
+                self.assertEqual(main.STATE_FILE.read_bytes(),raw)
+                self.assertEqual(state_store.load(main.STATE_FILE),before)
+
+    @unittest.skipUnless(main.sys.platform.startswith('linux'),'Linux rename boundary')
+    async def test_removal_preserves_foreign_inode_swapped_at_namespace_operation(self):
+        import os
+        original_unlink=os.unlink
+        original_move=getattr(main,'_move_removal_name',None)
+        parent=self.root.stat()
+        for ordinary in (True,False):
+            with self.subTest(ordinary=ordinary):
+                self.rec.pop('backup_error',None);self.rec.pop('backup_removal',None)
+                self.rec.pop('backup_checksum_required',None);self.rec.pop('backup',None)
+                self.media.write_bytes(b'fixture media')
+                main.recordings['r1']=self.rec
+                main.settings['backup_destination']='' if ordinary else 'gdrive:fixture'
+                displaced=self.root/('displaced-'+str(ordinary)+'.mp4')
+                swapped=[]
+                def swap():
+                    self.media.rename(displaced);self.media.write_bytes(b'foreign media');swapped.append(True)
+                def unlink(path,*args,**kwargs):
+                    fd=kwargs.get('dir_fd')
+                    if path==self.media.name and fd is not None and os.fstat(fd).st_ino==parent.st_ino and not swapped:swap()
+                    return original_unlink(path,*args,**kwargs)
+                def move(*args,**kwargs):
+                    swap()
+                    return original_move(*args,**kwargs)
+                with patch.object(main.os,'unlink',side_effect=unlink),patch.object(main,'_move_removal_name',side_effect=move,create=True), \
+                     patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+                    if ordinary:
+                        with self.assertRaises(main.HTTPException):await main.delete_recording('r1')
+                    else:
+                        self.ref['signature']=main._backup_signature(self.media);self.result['signature']=self.ref['signature']
+                        with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','evict')
+                self.assertTrue(swapped)
+                self.assertEqual(displaced.read_bytes(),b'fixture media')
+                candidates=list(self.root.glob('.streamrec-removal-*/test.mp4'))
+                self.assertEqual(len(candidates),1)
+                self.assertEqual(candidates[0].read_bytes(),b'foreign media')
+                saved=state_store.load(main.STATE_FILE)['recordings']['r1']
+                self.assertTrue(saved.get('backup_error') or saved.get('backup_checksum_required'))
+                if not ordinary:self.assertEqual(main._removal_observation(self.rec,saved['backup_removal']),'changed')
+                # Fixture-only cleanup; no automatic adoption of the staged name.
+                candidates[0].unlink();candidates[0].parent.rmdir()
+
+    async def test_retention_yields_and_honors_policy_change_between_durable_deletions(self):
+        main.settings.update(backup_destination='',retention_days=1)
+        for i in range(3):
+            rid=f'old{i}';path=self.root/(rid+'.mp4');path.write_bytes(b'fixture')
+            main.recordings[rid]={**self.rec,'id':rid,'filepath':str(path),'filename':path.name,'bytes':7}
+        finished=asyncio.Event()
+        original=main._remove_unmanaged_media
+        def remove(rec):
+            original(rec)
+            finished.set()
+        async def change_policy():
+            await finished.wait()
+            main.settings['retention_days']=0
+        task=asyncio.create_task(change_policy())
+        try:
+            with patch.object(main,'_remove_unmanaged_media',side_effect=remove):
+                await main._run_retention_cleanup()
+            await task
+        finally:
+            if not task.done():task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+        self.assertEqual(set(main.recordings),{'old0','old1','old2'})
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings'].keys(),main.recordings.keys())
+
+    @unittest.skipUnless(main.sys.platform.startswith('linux'),'Linux removal staging')
+    async def test_staged_removal_crash_refuses_reconciliation_across_restarts(self):
+        import subprocess,sys
+        script="""
+import asyncio,os,sys,json
+from pathlib import Path
+from unittest.mock import patch
+import main,state_store
+root=Path(sys.argv[1]);phase=sys.argv[2];media=root/'fixture.mp4'
+main.RECORDINGS_DIR=root;main.STATE_FILE=root/'state.json';main.HARDENED=True
+main.recordings={};main.channels={};main.settings={'backup_destination':'gdrive:fixture'}
+main._state_load_failed=False
+with state_store.application_owner(main.STATE_FILE) as owner:
+    main._state_owner_check=owner;main._state_removal_checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+    if phase=='restart':
+        main._load_state();rec=main.recordings['r1']
+        assert rec['backup_removal']['phase']=='prepared'
+        assert main._removal_observation(rec,rec['backup_removal'])=='changed'
+        assert main._library_media_path(rec) is None
+        async def forbidden(*args,**kw):raise AssertionError('unexpected worker operation')
+        with patch.object(main,'call_backup',side_effect=forbidden):
+            for action in ('check','restore','evict','sync'):
+                try:asyncio.run(main._backup_one(rec,'gdrive:fixture',action))
+                except RuntimeError:pass
+                else:raise AssertionError('staged removal adopted')
+        sys.exit(0)
+    rec={'id':'r1','status':'completed','filepath':str(media),'bytes':7,'filename':media.name,'created_at':100}
+    rec['backup']={'fixture':True}
+    main.recordings={'r1':rec}
+    ident=main._local_media_identity(media)
+    review={**main._new_removal_review(rec,media,ident,quick=False),'phase':'prepared'}
+    rec['backup_removal']=review;rec['backup_checksum_required']=True
+    assert main._save_state_sync(durable=True)
+    move=main._move_removal_name
+    def crash(*args):
+        move(*args)
+        os._exit(73)
+    with patch.object(main,'_move_removal_name',side_effect=crash):
+        main._complete_local_eviction(rec,media,ident,deadline=main.time.monotonic()+5,expected_review=review,expected_export=main._state_export_proof)
+raise AssertionError('crash point not reached')
+"""
+        root=self.root/'stage-crash';root.mkdir()
+        media=root/'fixture.mp4';media.write_bytes(b'fixture')
+        result=subprocess.run([sys.executable,'-B','-c',script,str(root),'crash'],timeout=10,capture_output=True)
+        self.assertEqual(result.returncode,73,result.stderr.decode(errors='replace')[-2000:])
+        staged=list(root.glob('.streamrec-removal-*/fixture.mp4'))
+        self.assertEqual(len(staged),1)
+        self.assertFalse(media.exists())
+        self.assertEqual(staged[0].read_bytes(),b'fixture')
+        for recreated in (False,True):
+            if recreated:media.write_bytes(b'foreign')
+            result=subprocess.run([sys.executable,'-B','-c',script,str(root),'restart'],timeout=10,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace')[-2000:])
+            self.assertEqual(staged[0].read_bytes(),b'fixture')
+            if recreated:self.assertEqual(media.read_bytes(),b'foreign')
+            else:self.assertFalse(media.exists())
+
     async def test_unmanaged_delete_requires_durable_pending_before_unlink(self):
         main.settings['backup_destination']=''
         with state_store.application_owner(main.STATE_FILE) as owner:

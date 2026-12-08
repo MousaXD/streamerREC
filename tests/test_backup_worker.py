@@ -763,6 +763,17 @@ class FastMountedPlaybackTests(unittest.TestCase):
                                     'destination_identity':self.ref['destination_identity'],
                                     'metadata':self.ref['metadata'],**changes})
 
+    def test_removal_stage_is_never_a_worker_source(self):
+        import hashlib,os
+        public=self.source/'fixture.mp4';public.write_bytes(b'fixture')
+        stage=self.source/('.streamrec-removal-'+hashlib.sha256(os.fsencode(public.name)).hexdigest()[:32])
+        stage.mkdir();private=stage/public.name;private.write_bytes(b'foreign')
+        for path in (public,private):
+            with self.subTest(path=path.name),self.assertRaises(ValueError):
+                self.worker.source(str(path.relative_to(self.source)))
+        self.assertEqual(private.read_bytes(),b'foreign')
+        self.assertEqual(public.read_bytes(),b'fixture')
+
     def test_catalog_fast_only_opens_metadata_and_returns_quick_receipt(self):
         import hashlib
         metadata=self.meta.read_bytes()

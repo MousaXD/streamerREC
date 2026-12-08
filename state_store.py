@@ -797,6 +797,7 @@ class RemovalCheckpoint:
         expected=self.projections[sequence-1]
         if (removal_projection(data)!=expected and removal_projection(data,version=1)!=expected):
             raise SnapshotConflict('Removal checkpoint differs from metadata; manual review required')
+        self.check()
 
     def verify_export(self,data):
         """An export may lag, but must be the exact projection at its own tip."""

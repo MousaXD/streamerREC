@@ -454,6 +454,15 @@ class BackupWorker:
         path=self.root/relative
         if path.resolve()!=path or not path.is_relative_to(self.root) or '..' in Path(relative).parts or Path(relative).parts[0] in ('cookies','avatars') or path.suffix.lower() not in MEDIA_SUFFIXES:
             raise ValueError('Invalid recording path')
+        if any(part.startswith('.streamrec-removal-') for part in Path(relative).parts):
+            raise ValueError('Removal staging is not a recording source')
+        stage=path.parent/('.streamrec-removal-'+hashlib.sha256(os.fsencode(path.name)).hexdigest()[:32])
+        try:
+            stage.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError('Local removal stage requires reconciliation')
         if not path.is_file() or path.stat().st_size<=0: raise ValueError('Local media missing')
         return path
 

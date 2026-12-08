@@ -661,7 +661,8 @@ def _media_path(name: str) -> Path:
     root = RECORDINGS_DIR.resolve()
     if not path.is_relative_to(root) or path == root:
         raise ValueError("Path is outside recordings")
-    if path.relative_to(root).parts[0] in {"cookies", "avatars"}:
+    if (path.relative_to(root).parts[0] in {"cookies", "avatars"}
+            or any(part.startswith(".streamrec-removal-") for part in path.relative_to(root).parts)):
         raise ValueError("Not a recording")
     if path.suffix.lower() not in MEDIA_SUFFIXES:
         raise ValueError("Not a media file")
@@ -3658,11 +3659,117 @@ _UNMANAGED_DELETE_FIELDS = ("backup","backup_copies","backup_error","backup_chec
 _UNMANAGED_DELETE_PENDING = "Unmanaged local deletion pending or interrupted; manual review required"
 
 
+def _removal_stage_name(path):
+    # Parent-local basename commitment is identical across recorder and
+    # worker bind-mount aliases. It is not a secret or a deletion grant.
+    return ".streamrec-removal-"+hashlib.sha256(os.fsencode(path.name)).hexdigest()[:32]
+
+
+def _removal_stage_present(path):
+    try:
+        (path.parent/_removal_stage_name(path)).lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _move_removal_name(parent_fd,name,stage_fd):
+    """Linux atomic no-replace rename; unsupported filesystems fail closed."""
+    import ctypes
+    import errno
+    libc=ctypes.CDLL(None,use_errno=True)
+    rename=getattr(libc,"renameat2",None)
+    if rename is None:
+        raise OSError(errno.ENOSYS,"No-replace local removal unavailable")
+    rename.argtypes=(ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint)
+    rename.restype=ctypes.c_int
+    raw=os.fsencode(name)
+    if rename(parent_fd,raw,stage_fd,raw,1)!=0:
+        raise OSError(ctypes.get_errno(),"No-replace local removal failed")
+
+
+def _unlink_verified_name(path,parent_fd,expected,parent_id,require_current):
+    """Stage the public name before irreversible unlink on Linux.
+
+    The private directory is fsynced before moving. Never adopt, remove or
+    automatically restore an unexpected staged object. A crash/failed check
+    leaves a recognizable ambiguous directory. This is not atomic conditional
+    unlink against an arbitrary same-UID writer inside the private directory.
+    """
+    if not sys.platform.startswith("linux"):
+        require_current()
+        os.unlink(path.name,dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        return
+    def parent_current():
+        named=path.parent.lstat();opened=os.fstat(parent_fd)
+        if (named.st_dev,named.st_ino)!=parent_id or (opened.st_dev,opened.st_ino)!=parent_id:
+            raise RuntimeError("Local removal parent changed")
+    stage=_removal_stage_name(path)
+    media_fd=os.open(path.name,os.O_PATH|os.O_NOFOLLOW,dir_fd=parent_fd)
+    stage_fd=None
+    try:
+        original=os.fstat(media_fd)
+        if not stat.S_ISREG(original.st_mode) or original.st_nlink!=1 or _restore_file_identity(original)!=expected:
+            raise RuntimeError("Local recording changed before removal staging")
+        parent_current();require_current()
+        os.mkdir(stage,0o700,dir_fd=parent_fd)
+        stage_fd=os.open(stage,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent_fd)
+        directory=os.fstat(stage_fd)
+        directory_id=(directory.st_dev,directory.st_ino)
+        def stage_current():
+            parent_current()
+            named=os.stat(stage,dir_fd=parent_fd,follow_symlinks=False)
+            if (not stat.S_ISDIR(named.st_mode) or (named.st_dev,named.st_ino)!=directory_id
+                    or named.st_uid!=os.getuid() or named.st_mode&0o077):
+                raise RuntimeError("Local removal staging directory changed")
+        stage_current()
+        os.fsync(stage_fd);os.fsync(parent_fd)
+        require_current();stage_current()
+        latest=os.stat(path.name,dir_fd=parent_fd,follow_symlinks=False)
+        if latest.st_nlink!=1 or _restore_file_identity(latest)!=expected or _restore_file_identity(os.fstat(media_fd))!=expected:
+            raise RuntimeError("Local recording changed before removal staging")
+        _move_removal_name(parent_fd,path.name,stage_fd)
+        # Rename legitimately changes ctime. Require the original open inode,
+        # unchanged size/mtime and the exact current descriptor stamp.
+        def staged_identity():
+            named=os.stat(path.name,dir_fd=stage_fd,follow_symlinks=False)
+            opened=os.fstat(media_fd)
+            if (not stat.S_ISREG(named.st_mode) or named.st_nlink!=1
+                    or _restore_file_identity(named)[:4]!=expected[:4]
+                    or _restore_file_identity(named)!=_restore_file_identity(opened)):
+                raise RuntimeError("Local removal staged a different inode; reconciliation required")
+            return _restore_file_identity(opened)
+        stage_current()
+        moved=staged_identity()
+        os.fsync(stage_fd);os.fsync(parent_fd)
+        require_current();stage_current()
+        if os.path.lexists(path) or staged_identity()!=moved:
+            raise RuntimeError("Local removal pathname changed; reconciliation required")
+        os.unlink(path.name,dir_fd=stage_fd)
+        if os.fstat(media_fd).st_nlink!=0:
+            raise RuntimeError("Local removal inode still linked; reconciliation required")
+        os.fsync(stage_fd)
+        stage_current()
+        if os.path.lexists(path):
+            raise RuntimeError("Local recording path reappeared; reconciliation required")
+        os.rmdir(stage,dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        parent_current()
+        if os.path.lexists(path) or _removal_stage_present(path):
+            raise RuntimeError("Local removal namespace changed; reconciliation required")
+    finally:
+        if stage_fd is not None:os.close(stage_fd)
+        os.close(media_fd)
+
+
 def _unmanaged_file_observation(rec):
     if not rec.get("filepath"):
         return None
     path=_removal_path(rec)
     _require_exclusive_removal_name(rec)
+    if _removal_stage_present(path):
+        raise RuntimeError("Local removal stage requires reconciliation")
     try:
         info=path.lstat()
     except FileNotFoundError:
@@ -3691,8 +3798,9 @@ def _remove_unmanaged_media(rec):
                 _UNMANAGED_DELETE_FIELDS,_removal_path_key() if rec.get("filepath") else None)
     owned=_state_owner_check is not None
     policy=deepcopy(_removal_policy_snapshot()) if owned else None
+    previous=_state_export_proof
     _commit_receipt_state(rec,lambda:rec.update(backup_error=_UNMANAGED_DELETE_PENDING),
-        recording_precondition=precondition() if owned else None,backup_policy=policy)
+        recording_precondition=precondition() if owned else None,backup_policy=policy,previous_export=previous)
     proof=_state_export_proof
     if not _metadata_owner_current() or not _state_export_current or proof is None:
         raise RuntimeError("Deletion admission requires rollback export reconciliation")
@@ -3760,8 +3868,10 @@ def _unlink_admitted_unmanaged_media(rec,observed,proof):
                 if ((named.st_dev,named.st_ino)!=parent_id or latest.st_nlink!=1
                         or _restore_file_identity(latest)!=expected or not stat.S_ISREG(latest.st_mode)):
                     raise RuntimeError("Recording pathname changed")
-                os.unlink(path.name,dir_fd=fd)
-                os.fsync(fd)
+                def require_current():
+                    if not _metadata_owner_current() or _state_export_identity()!=proof[1]:
+                        raise RuntimeError("Deletion evidence changed; reconciliation required")
+                _unlink_verified_name(path,fd,expected,parent_id,require_current)
                 named=path.parent.lstat()
                 if (named.st_dev,named.st_ino)!=parent_id or os.path.lexists(path):
                     raise RuntimeError("Recording removal requires reconciliation")
@@ -3806,25 +3916,41 @@ def _prune_channel_recordings(ch_id: str):
 
 
 
+_RETENTION_SLICE_ATTEMPTS = 8
+_RETENTION_SLICE_SECONDS = 1.0
+
+
 async def _run_retention_cleanup():
-    """Delete recordings older than retention_days (shielding favorites)."""
+    """Run a cooperative retention slice; True means eligible work remains."""
     if not _metadata_owner_current() or _maintenance_enabled():
         return
     days = int(settings.get("retention_days", 0))
     if days <= 0:
         return
     cutoff = time.time() - (days * 86400)
+    started = time.monotonic()
+    attempts = 0
     for rec_id, rec in list(recordings.items()):
-        if rec.get("status") not in ("completed", "error"):
+        if recordings.get(rec_id) is not rec or rec.get("status") not in ("completed", "error"):
             continue
         if rec.get("is_favorite") or _unmanaged_removal_protected(rec) or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
             continue  # Never prune backup-managed metadata or unsynced media.
         if rec.get("created_at", time.time()) > cutoff:
             continue
+        if (not _metadata_owner_current() or _maintenance_enabled()
+                or int(settings.get("retention_days", 0)) != days
+                or settings.get("backup_destination")):
+            return False
+        if attempts >= _RETENTION_SLICE_ATTEMPTS or (attempts and time.monotonic()-started >= _RETENTION_SLICE_SECONDS):
+            return True
+        attempts += 1
         try:
             _remove_unmanaged_media(rec)
         except (OSError,ValueError,RuntimeError,TypeError,sqlite3.Error):
-            continue
+            pass
+        # No transaction or deletion lease is held across this yield.
+        await asyncio.sleep(0)
+    return False
 
 async def _check_one_channel(ch_id: str) -> None:
     """Check a single channel's live state and auto-record if needed.
@@ -4090,7 +4216,8 @@ async def monitor_loop():
                 if now - last_retention >= 3600:
                     last_retention = now
                     try:
-                        await _run_retention_cleanup()
+                        if await _run_retention_cleanup() is True:
+                            last_retention = now - 3540  # retry bounded work in one minute
                     except Exception:
                         # A retention failure must not terminate live monitoring.
                         logger.exception("Retention cleanup failed")
@@ -4654,6 +4781,8 @@ def _library_media_path(rec: dict) -> Optional[Path]:
         return None
     try:
         path = _media_path(fp) if HARDENED else Path(fp)
+        if _removal_stage_present(path) or any(part.startswith(".streamrec-removal-") for part in path.parts):
+            return None
         info = path.stat()
         return path if stat.S_ISREG(info.st_mode) and info.st_size > 0 else None
     except (ValueError, OSError, TypeError):
@@ -4881,12 +5010,32 @@ _RECOVERY_PENDING = "Catalog recovery pending or interrupted; check again"
 
 
 def _local_path_requires_review(rec):
-    return rec.get("backup_error") in (_RECOVERY_PENDING,_UNMANAGED_DELETE_PENDING)
+    if rec.get("backup_error") in (_RECOVERY_PENDING,_UNMANAGED_DELETE_PENDING):
+        return True
+    if "backup_removal" not in rec:
+        return False
+    review=rec["backup_removal"]
+    if not state_store.valid_removal_review(review):
+        return True
+    if review["phase"]=="restored":
+        # Historical restored witnesses record the pre-removal inode.
+        return False
+    observed=_removal_observation(rec,review,historical=review["phase"] in state_store.REMOVAL_TERMINAL)
+    if review["phase"] in ("completed","reconciled_absent"):
+        return observed!="absent"
+    return observed=="changed"
 
 
 def _require_local_path_reviewed(rec):
     if _local_path_requires_review(rec):
         raise HTTPException(409,"Local pathname requires reconciliation")
+    if rec.get("filepath"):
+        try:
+            path=Path(rec["filepath"]).resolve()
+            if _removal_stage_present(path) or any(part.startswith(".streamrec-removal-") for part in path.parts):
+                raise HTTPException(409,"Local removal stage requires reconciliation")
+        except (OSError,ValueError,TypeError):
+            raise HTTPException(409,"Local pathname requires reconciliation") from None
 _backup_progress = {"running": False, "action": None, "done": 0, "total": 0, "last_finished": None, "error": None}
 _backup_job = None
 
@@ -5042,6 +5191,8 @@ def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "ba
                 exclusive_path=exclusive_path or _removal_unresolved(rec))
         if backup_policy is None:
             backup_policy=deepcopy(_removal_policy_snapshot())
+    if previous_export is None and _state_export_current and _state_export_proof is not None:
+        previous_export=_state_export_proof
     previous = {key:rec[key] for key in fields if key in rec}
     try:
         update()
@@ -5193,7 +5344,7 @@ _UNOBSERVED_MEDIA = object()
 
 
 def _backup_record_status(rec, *, ignore_working=False, local_path=_UNOBSERVED_MEDIA, metadata=None):
-    if _private_capture_indexed(rec):
+    if _private_capture_indexed(rec) or _local_path_requires_review(rec):
         return "unverified"
     ref = rec.get("backup")
     if not ignore_working and rec.get("id") in _backup_busy:
@@ -5290,6 +5441,8 @@ def _backup_playback_policy(rec, *, local_path=_UNOBSERVED_MEDIA):
         return None, "Metadata ownership requires reconciliation."
     ref = rec.get("backup") or {}
     local = _library_media_path(rec) if local_path is _UNOBSERVED_MEDIA else local_path
+    if _local_path_requires_review(rec):
+        return None, "Local pathname requires reconciliation."
     if rec.get("backup_checksum_required"):
         return None, "Full checksum verification required before backup playback or quick removal."
     if _removal_unresolved(rec):
@@ -5373,15 +5526,20 @@ async def _owned_media_io(fn, *args, abandon_result=None):
         raise
 
 
-async def _iter_local_media(path, expected, parts, *, stable, closing=b""):
+async def _iter_local_media(path, expected, parts, *, stable, closing=b"", require_current=None):
     # Open in the iterator, not at response construction: a never-started
     # response cannot leak a descriptor. Shield ownership transfer and cleanup.
     fd, opened = await _owned_media_io(_open_local_media, path, expected, stable,
                                        abandon_result=lambda result: os.close(result[0]))
     try:
+        if require_current is not None:require_current()
         def read(count):
             data = os.read(fd, count)
             info = os.fstat(fd)
+            named = path.lstat()
+            if ((named.st_dev,named.st_ino)!=(info.st_dev,info.st_ino)
+                    or _removal_stage_present(path)):
+                raise OSError("Recording pathname changed during playback")
             # Compare ctime only on the same descriptor (Windows stat/fstat
             # expose different legacy ctime semantics).
             if not data or (stable and (info.st_size, info.st_mtime_ns, info.st_ctime_ns) !=
@@ -5390,15 +5548,19 @@ async def _iter_local_media(path, expected, parts, *, stable, closing=b""):
             return data
         for start, end, prefix, suffix in parts:
             await _owned_media_io(os.lseek, fd, start, os.SEEK_SET)
+            if require_current is not None:require_current()
             if prefix:
                 yield prefix
             remaining = end - start + 1
             while remaining:
                 data = await _owned_media_io(read, min(PREVIEW_READ_CHUNK, remaining))
                 remaining -= len(data)
+                if require_current is not None:require_current()
                 yield data
+            if require_current is not None:require_current()
             if suffix:
                 yield suffix
+        if require_current is not None:require_current()
         if closing:
             yield closing
     finally:
@@ -5427,7 +5589,20 @@ def _download_ranges(header, size):
     return merged
 
 
-def _local_media_response(path, info, request, *, filename=None, media_type=None, stable=True, download=False):
+def _local_delivery_guard(rec):
+    rid=rec.get("id")
+    pathname=rec.get("filepath")
+    from copy import deepcopy
+    review=deepcopy(rec.get("backup_removal"))
+    error=rec.get("backup_error")
+    def current():
+        if (recordings.get(rid) is not rec or rec.get("filepath")!=pathname
+                or rec.get("backup_removal")!=review or rec.get("backup_error")!=error):
+            raise OSError("Recording ownership changed before delivery")
+    return current
+
+
+def _local_media_response(path, info, request, *, filename=None, media_type=None, stable=True, download=False, require_current=None):
     # Use Starlette's metadata/Content-Disposition formatting, not its
     # pathname-based sending implementation.
     metadata = FileResponse(path, stat_result=info, filename=filename, media_type=media_type)
@@ -5456,7 +5631,7 @@ def _local_media_response(path, info, request, *, filename=None, media_type=None
         if header is not None:
             headers["content-range"] = f"bytes {start}-{end}/{info.st_size}"
     headers["content-length"] = str(sum(end-start+1+len(prefix)+len(suffix) for start,end,prefix,suffix in parts)+len(closing))
-    return _ClosingMediaResponse(_iter_local_media(path, info, parts, stable=stable, closing=closing),
+    return _ClosingMediaResponse(_iter_local_media(path, info, parts, stable=stable, closing=closing, require_current=require_current),
                                  status_code=206 if header is not None else 200,
                                  media_type=metadata.media_type, headers=headers)
 
@@ -5972,6 +6147,8 @@ def _removal_observation(rec, review, *, historical=False):
         if not historical and review["phase"] not in state_store.REMOVAL_ACTIVE:
             return "changed"
         path = _removal_path(rec)
+        if _removal_stage_present(path):
+            return "changed"
         parent = path.parent.lstat()
         if (str(path) != review["path"] or not stat.S_ISDIR(parent.st_mode)
                 or [parent.st_dev,parent.st_ino] != review["parent"]
@@ -6001,6 +6178,8 @@ def _new_removal_review(rec, local, identity, *, quick):
     import uuid
     path = _removal_path(rec)
     _require_exclusive_removal_name(rec)
+    if _removal_stage_present(path):
+        raise RuntimeError("Local removal stage requires reconciliation")
     if path.lstat().st_nlink != 1:
         raise RuntimeError("Recording pathname is not a private regular file")
     if path != local.absolute() or _local_media_identity(path) != identity:
@@ -6133,8 +6312,11 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
                 if (not stat.S_ISREG(latest.st_mode) or latest.st_nlink!=1 or _restore_file_identity(latest) != expected_identity):
                     raise RuntimeError("Local recording changed before removal")
                 require_time()
-                os.unlink(local.name, dir_fd=fd)
-                os.fsync(fd)
+                def require_current():
+                    require_time()
+                    if not _metadata_owner_current() or _state_export_identity()!=expected_export[1]:
+                        raise RuntimeError("Local removal evidence changed; reconciliation required")
+                _unlink_verified_name(local,fd,expected_identity,parent_identity,require_current)
                 if not parent_current():
                     raise RuntimeError("Local removal parent changed; reconciliation required")
                 try:
@@ -6174,6 +6356,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
     if not _metadata_owner_current():
         raise RuntimeError("Metadata ownership requires reconciliation")
     rid = rec.get("id")
+    if _local_path_requires_review(rec) and not (rec.get("backup_error")==_RECOVERY_PENDING and action=="check"):
+        raise RuntimeError("Local pathname identity changed or reappeared; reconciliation required")
     if rid in _backup_operations:
         raise RuntimeError("Backup operation already owns this recording")
     _backup_operations.add(rid)
@@ -6976,7 +7160,7 @@ async def _run_backup(job):
                 error = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; reconciliation required"
                 if (job["action"] not in ("sync","check") and rec is not None
                         and recordings.get(rid) is rec and rid not in _backup_operations
-                        and rec.get("backup_error")!=_RECOVERY_PENDING):
+                        and not _local_path_requires_review(rec)):
                     try:
                         _commit_receipt_state(rec,lambda:rec.update(backup_error=error),
                                               exclusive_path=job["action"] in ("evict","restore"))
@@ -8228,7 +8412,7 @@ async def download_recording(rec_id: str, request: Request):
     except (ValueError, OSError, TypeError):
         raise HTTPException(404, "File not found") from None
     return _local_media_response(path, info, request, filename=rec.get("filename") or f"{rec_id}.mp4",
-                                 stable=rec.get("status") in FINISHED, download=True)
+                                 stable=rec.get("status") in FINISHED, download=True, require_current=_local_delivery_guard(rec))
 
 
 @app.delete("/api/recordings/{rec_id}")
@@ -8374,7 +8558,7 @@ async def preview_recording(rec_id: str, request: Request):
     )
 
     return _local_media_response(file_path, info, request, media_type=content_type,
-                                 stable=rec.get("status") in FINISHED)
+                                 stable=rec.get("status") in FINISHED, require_current=_local_delivery_guard(rec))
 
 
 class RecordingLabelsRequest(BaseModel):

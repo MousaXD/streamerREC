@@ -355,6 +355,20 @@ with application_owner(p):
             state_store.save(self.path,data)
         self.assertEqual(path.read_bytes(),before)
 
+    def test_checkpoint_verification_refuses_replacement_during_projection(self):
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        original=state_store.removal_projection
+        raw=checkpoint.path.read_bytes()
+        def project(*args,**kwargs):
+            result=original(*args,**kwargs)
+            clone=checkpoint.path.with_suffix('.clone')
+            clone.write_bytes(raw);clone.chmod(0o600);clone.replace(checkpoint.path)
+            return result
+        with patch.object(state_store,'removal_projection',side_effect=project):
+            with self.assertRaises(state_store.SnapshotConflict):
+                checkpoint.verify(self.snapshot)
+
     def test_checkpoint_noop_refuses_changed_name_during_projection(self):
         checkpoint=state_store.RemovalCheckpoint(self.path)
         checkpoint.advance(self.snapshot)
