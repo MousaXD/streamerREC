@@ -124,6 +124,93 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         self.assertFalse(ledger.exists())
         self.assertIn('challenge',session.issue(ledger,self.receipt,'a'*64,'b'*64,now=1000,scope_path=scope_path))
 
+    @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL CLI needed for independent signature fixture')
+    def test_reviewed_mapping_and_independent_final_claim_with_real_signatures(self):
+        root=self.receipt.parent;scope_path=root/'scope-v3.json';ledger=root/'sessions.sqlite3'
+        pins=[];keys={}
+        def openssl(*args):
+            subprocess.run(['openssl',*map(str,args)],check=True,timeout=5,
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for role in ('manifest','observation'):
+            private=root/(role+'.pem');public=root/(role+'.der');sig=root/(role+'.sig')
+            openssl('genpkey','-algorithm','ED25519','-out',private)
+            openssl('pkey','-in',private,'-pubout','-outform','DER','-out',public)
+            pins.append(hashlib.sha256(public.read_bytes()).hexdigest())
+            keys.update({role+'_key':public,role+'_signature':sig})
+        plan=copy.deepcopy(self.plan)
+        plan['objects'].append({**plan['objects'][2],'id':'video2','name':'video2.c9r'})
+        plan['mapping']=[{'role':'media','plaintext_sha256':'d'*64,'plaintext_bytes':10,'object_ids':['video','video2']},
+                         {'role':'metadata','plaintext_sha256':'e'*64,'plaintext_bytes':20,'object_ids':['sidecar']}]
+        plan['ancillary_mapping']=[{'logical_id':'directory-metadata','plaintext_sha256':'f'*64,
+                                    'plaintext_bytes':4,'object_ids':['dirid']}]
+        # Compute the verifier's expected mapping independently; order within
+        # a ciphertext group is significant, row order is not.
+        encoded=json.dumps({'mapping':sorted(plan['mapping'],key=lambda r:r['role']),
+                            'ancillary_mapping':plan['ancillary_mapping']},sort_keys=True,
+                           ensure_ascii=True,separators=(',',':')).encode('ascii')
+        mapping_hash=hashlib.sha256(b'StreamRec scoped encryption mapping v1\0'+encoded).hexdigest()
+        scope={'schema':3,'provider':'google_drive_v3','namespace_id':'fixture_namespace',
+               'root_id':'vault','collector_principal':'fixture_collector',
+               'mapping_profile_sha256':'c'*64,'receipt_sha256':plan['receipt_sha256'],
+               'plaintext_sha256':{'media':'d'*64,'metadata':'e'*64},
+               'object_set_sha256':evidence.object_set_commitment(plan['objects']),
+               'collector_key_sha256':pins[1],'mapping_sha256':mapping_hash}
+        scope_digest=self.write(scope_path,scope)
+        plan.update(schema=2,scope_sha256=scope_digest,namespace_id=scope['namespace_id'],
+                    mapping_profile_sha256=scope['mapping_profile_sha256'])
+        receipt,receipt_digest=evidence.read(self.receipt)
+        def validate(p,s=scope):
+            return evidence.validate_manifest(receipt,receipt_digest,p,scope=s,scope_digest=scope_digest)
+        self.assertEqual(len(validate(plan)),6)
+        self.assertEqual(len(validate({**plan,'mapping':list(reversed(plan['mapping']))})),6)
+        for fault in ('reorder','omit','plaintext','size','duplicate','wrong_role','unknown','label'):
+            changed=copy.deepcopy(plan);ancillary=changed['ancillary_mapping']
+            if fault=='reorder':changed['mapping'][0]['object_ids'].reverse()
+            elif fault=='omit':ancillary.clear()
+            elif fault=='plaintext':ancillary[0]['plaintext_sha256']='0'*64
+            elif fault=='size':ancillary[0]['plaintext_bytes']=5
+            elif fault=='duplicate':ancillary[0]['object_ids'].append('dirid')
+            elif fault=='wrong_role':ancillary[0]['object_ids']=['video']
+            elif fault=='unknown':ancillary[0]['object_ids']=['unknown']
+            else:ancillary[0]['logical_id']='unreviewed'
+            with self.subTest(fault=fault),self.assertRaises(ValueError):validate(changed)
+        # Even a new trusted mapping hash cannot omit a declared ancillary
+        # object or assign a folder/media/metadata ID to an ancillary group.
+        for ids in ([],['vault']):
+            changed=copy.deepcopy(plan)
+            changed['ancillary_mapping']=[] if not ids else [{**plan['ancillary_mapping'][0],'object_ids':ids}]
+            changed_scope={**scope,'mapping_sha256':evidence.mapping_commitment(changed['mapping'],changed['ancillary_mapping'])}
+            with self.assertRaises(ValueError):validate(changed,changed_scope)
+        with self.assertRaises(ValueError):session.issue(ledger,self.receipt,*pins,now=1000,scope_path=scope_path)
+        self.assertFalse(ledger.exists())
+        issued=session.issue(ledger,self.receipt,*pins,now=1000,ttl=60,scope_path=scope_path,require_independent_claim=True)
+        challenge=issued['challenge'];snapshot=ledger.read_bytes()
+        md=self.write(self.manifest,plan)
+        observed={'schema':2,'scope_sha256':scope_digest,'manifest_sha256':md,
+                  'namespace_id':scope['namespace_id'],'collector_principal':scope['collector_principal'],
+                  'collection_method':'drive_v3_files_get','started_at':1005,'observed_at':1010,
+                  'files':[dict(evidence.object_fields(row),requested_id=row['id'],http_status=200,observed_at=1007)
+                           for row in plan['objects']]}
+        self.write(self.observation,observed)
+        for role,path in (('manifest',self.manifest),('observation',self.observation)):
+            message=root/'message';message.write_bytes(evidence.signature_message(role,challenge,hashlib.sha256(path.read_bytes()).hexdigest()))
+            openssl('pkeyutl','-sign','-inkey',root/(role+'.pem'),'-rawin','-in',message,'-out',keys[role+'_signature'])
+        authority=root/'claims.sqlite3'
+        with sqlite3.connect(authority) as db:db.execute('CREATE TABLE claims(challenge TEXT PRIMARY KEY)')
+        def claim(value,commitment,manifest_pin,observation_pin,issued_at,expires,*,timeout):
+            self.assertEqual((value,manifest_pin,observation_pin,issued_at,expires),(challenge,*pins,1000,1060))
+            self.assertEqual(commitment,'v3:'+evidence.scoped_receipt_commitment(receipt_digest,scope_digest)[3:])
+            self.assertTrue(0<timeout<=5)
+            with sqlite3.connect(authority,timeout=timeout) as db:
+                return db.execute('INSERT OR IGNORE INTO claims VALUES (?)',(value,)).rowcount==1
+        def consume():
+            return session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,
+                                   now=1020,scope_path=scope_path,claim_final=claim,**keys)
+        self.assertEqual(consume(),{'comparison':'matched_scoped_authenticated_statements','objects':6,
+                                   'cloud_durability':'unknown','deletion_authorized':False})
+        ledger.write_bytes(snapshot)
+        with self.assertRaises(ValueError):consume()
+
     def test_missing_or_changed_ciphertext_metadata(self):
         for fault in ('missing', 'duplicate', 'checksum', 'revision', 'size', 'trashed', 'parent', 'name', 'no_checksum'):
             with self.subTest(fault=fault), self.assertRaises(ValueError):

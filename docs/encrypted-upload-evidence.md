@@ -351,3 +351,35 @@ signing keys, or deletion authorization is supplied. A blocking adapter or
 filesystem operation is not forcibly interrupted by elapsed-time checks;
 late results cannot be accepted. Legacy session modes remain supported and
 do not acquire the new guarantee merely by using the updated verifier.
+
+### Optional independently reviewed encryption mapping (scope schema 3)
+
+Scope schema 3 retains the scope-2 object-set and collector-key commitments
+and additionally requires `mapping_sha256`. The schema-2 manifest includes
+an explicit `ancillary_mapping` array (empty only when the reviewed object
+set contains no ancillary objects). Each entry has exactly `logical_id`,
+`plaintext_sha256`, `plaintext_bytes`, and `object_ids`. Logical IDs are
+unique stable labels selected by the independent mapping reviewer; do not
+include private paths or credentials. Every declared ancillary object ID
+must appear exactly once, and no folder or media/metadata ID may appear in
+that array. Plaintext byte counts are nonnegative integers and SHA-256 is
+lowercase hex. A ciphertext group's object ID order is preserved.
+
+The digest is SHA-256 of the ASCII domain `StreamRec scoped encryption
+mapping v1` (on one line), a NUL, and canonical ASCII JSON containing
+`mapping` (sorted by role) and `ancillary_mapping` (sorted by logical ID),
+sorted JSON keys and compact separators. The ID arrays retain their order.
+This binds exact grouping, order and declared plaintext commitments, not
+just a set of ciphertext identities. The independent reviewer must obtain
+the expected mapping separately from the uploader's manifest.
+
+Ledger issue/consume with this scope requires the existing opt-in independent
+final-verification claim. Scope 1 and 2 remain compatible and do not imply
+this additional mapping check. Library comparison alone is not a replay
+authority. Synthetic tests use actual detached Ed25519 signatures and a
+separate SQLite final-claim fixture; rolling back only the local ledger
+cannot replay that fixture. This does not prove that an encryption adapter
+actually produced the reviewed plaintext-to-ciphertext mapping, that a
+provider authenticated its responses, or that independently protected key
+custody, nonrollbackable authority storage or cloud durability exist.
+Deletion authorization remains false.

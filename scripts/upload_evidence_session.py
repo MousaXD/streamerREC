@@ -91,14 +91,16 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
     if scope_path is not None:
         scope, scope_digest = evidence.read(scope_path)
         evidence.validate_scope(scope,receipt_digest)
-        if scope['schema']==2:
+        if scope['schema']>=2:
             evidence.require(scope['collector_key_sha256']==observation_fingerprint)
+        if scope['schema']==3:
+            evidence.require(require_independent_claim)
         commitment = evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
     if require_independent_claim:
         # Opt-in mode requires the independently reviewed full object set
         # and pin. Tag the existing ledger commitment, not a new DB schema.
         # Older verifier code cannot interpret this as an ordinary receipt.
-        evidence.require(scope_path is not None and scope['schema']==2)
+        evidence.require(scope_path is not None and scope['schema']>=2)
         commitment='v3:'+commitment[3:]
     challenge = secrets.token_hex(32)
     with ledger(path, create=True) as db:
@@ -159,8 +161,10 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
         evidence.validate_scope(scope,receipt_digest)
         commitment=evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
         if independent:
-            evidence.require(scope['schema']==2 and scope['collector_key_sha256']==observation_pin)
+            evidence.require(scope['schema']>=2 and scope['collector_key_sha256']==observation_pin)
             commitment='v3:'+commitment[3:]
+        else:
+            evidence.require(scope['schema']!=3)
         evidence.require(receipt == commitment)
         receipt = receipt_digest
         scoped = {'scope':scope,'scope_digest':scope_digest}

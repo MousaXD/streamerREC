@@ -78,16 +78,20 @@ def timestamp(value):
 
 def validate_scope(scope, receipt_digest):
     """Verifier-owned context, not a claim obtained from either producer."""
-    require(isinstance(scope, dict) and type(scope.get('schema')) is int and scope['schema'] in (1,2))
+    require(isinstance(scope, dict) and type(scope.get('schema')) is int and scope['schema'] in (1,2,3))
     fields = {
         'schema', 'provider', 'namespace_id', 'root_id', 'collector_principal',
         'mapping_profile_sha256', 'receipt_sha256', 'plaintext_sha256'}
-    if scope['schema'] == 2:
+    if scope['schema'] >= 2:
         fields |= {'object_set_sha256','collector_key_sha256'}
+    if scope['schema']==3:
+        fields.add('mapping_sha256')
     require(set(scope)==fields)
-    if scope['schema'] == 2:
+    if scope['schema'] >= 2:
         require(all(isinstance(scope[k],str) and SHA.fullmatch(scope[k]) is not None
                     for k in ('object_set_sha256','collector_key_sha256')))
+    if scope['schema']==3:
+        require(isinstance(scope['mapping_sha256'],str) and SHA.fullmatch(scope['mapping_sha256']) is not None)
     require(scope['provider'] == 'google_drive_v3'
             and all(valid_id(scope[k]) for k in ('namespace_id','root_id','collector_principal'))
             and scope['receipt_sha256'] == receipt_digest
@@ -104,6 +108,34 @@ def scoped_receipt_commitment(receipt_digest, scope_digest):
     # and fails closed. No schema migration or silent fallback to v1.
     return 'v2:' + hashlib.sha256(b'StreamRec scoped evidence v2\0' + bytes.fromhex(receipt_digest)
                                   + bytes.fromhex(scope_digest)).hexdigest()
+
+
+def mapping_commitment(mapping, ancillary):
+    """Commit reviewed plaintext groups and ordered ciphertext object IDs."""
+    require(isinstance(mapping,list) and len(mapping)==2
+            and isinstance(ancillary,list) and len(ancillary)<=MAX_OBJECTS)
+    roles=set()
+    logical=set()
+    used=set()
+    for rows,field,seen in ((mapping,'role',roles),(ancillary,'logical_id',logical)):
+        for row in rows:
+            require(isinstance(row,dict) and set(row)=={field,'plaintext_sha256','plaintext_bytes','object_ids'})
+            label=row[field]
+            require(valid_id(label) and label not in seen)
+            seen.add(label)
+            require(isinstance(row['plaintext_sha256'],str) and SHA.fullmatch(row['plaintext_sha256']) is not None
+                    and type(row['plaintext_bytes']) is int and 0<=row['plaintext_bytes']<2**63)
+            ids=row['object_ids']
+            require(isinstance(ids,list) and 0<len(ids)<=MAX_OBJECTS)
+            for oid in ids:
+                require(valid_id(oid) and oid not in used and len(used)<MAX_OBJECTS)
+                used.add(oid)
+    require(roles=={'media','metadata'})
+    raw=json.dumps({'mapping':sorted(mapping,key=lambda r:r['role']),
+                    'ancillary_mapping':sorted(ancillary,key=lambda r:r['logical_id'])},
+                   ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii')
+    require(len(raw)<=MAX_BYTES)
+    return hashlib.sha256(b'StreamRec scoped encryption mapping v1\0'+raw).hexdigest()
 
 
 def validate_mapping(receipt, manifest, expected, scope, scope_digest):
@@ -127,6 +159,11 @@ def validate_mapping(receipt, manifest, expected, scope, scope_digest):
         ids = row['object_ids']
         require(isinstance(ids,list) and 0 < len(ids) <= MAX_OBJECTS and all(valid_id(i) for i in ids))
         require(len(set(ids)) == len(ids) and set(ids) == {i for i in expected if roles[i] == role})
+    if scope['schema']==3:
+        ancillary=manifest.get('ancillary_mapping')
+        require(hmac.compare_digest(scope['mapping_sha256'],mapping_commitment(mapping,ancillary)))
+        require({oid for row in ancillary for oid in row['object_ids']}
+                == {oid for oid,role in roles.items() if role=='ancillary'})
 
 
 def validate_collection(manifest, observation, scope, scope_digest, *, not_before):
@@ -250,7 +287,7 @@ def validate_manifest(receipt, receipt_digest, manifest, *, scope=None, scope_di
     if scope is not None:
         validate_scope(scope,receipt_digest)
         validate_mapping(receipt,manifest,expected,scope,scope_digest)
-        if scope['schema']==2:
+        if scope['schema']>=2:
             require(hmac.compare_digest(scope['object_set_sha256'],object_set_commitment(rows)))
     return expected
 
@@ -340,7 +377,7 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
     require(first != second)
     if scope is not None:
         validate_scope(scope,receipt_digest)
-        if scope['schema']==2:
+        if scope['schema']>=2:
             require(hmac.compare_digest(scope['collector_key_sha256'],observation_fingerprint))
     verify_signature(first, read_bytes(manifest_signature, 64),
                      signature_message('manifest', challenge, manifest_digest), timeout=budget())

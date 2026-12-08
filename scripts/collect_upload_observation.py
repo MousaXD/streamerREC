@@ -129,7 +129,7 @@ def collect_authenticated(receipt_path, manifest_path, scope_path, *, collector_
     window=_collection_window(kwargs['issued'],kwargs['expires'],clock,monotonic)
     scope,actual_scope=evidence.read(scope_path)
     evidence.require(actual_scope==kwargs['scope_digest'] and isinstance(scope,dict))
-    if scope.get('schema')==2:
+    if scope.get('schema') in (2,3):
         evidence.require(scope.get('collector_key_sha256')==collector_fingerprint)
     adapter=AuthenticatedCollectorAdapter(exchange=exchange,challenge=kwargs['challenge'],
         scope_digest=kwargs['scope_digest'],key=collector_key,fingerprint=collector_fingerprint,
