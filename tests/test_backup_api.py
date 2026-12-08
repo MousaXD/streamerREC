@@ -279,8 +279,11 @@ save=main._save_state_sync
 def commit(*args,**kwargs):
     if phase=='completion' and not media.exists():os._exit(74)
     return save(*args,**kwargs)
-with patch.object(main,'call_backup',side_effect=call),patch.object(main,'_save_state_sync',side_effect=commit):
-    asyncio.run(main._backup_one(rec,fixture['destination'],'evict',eviction_job=job))
+with main.state_store.application_owner(main.STATE_FILE) as owner:
+    main._state_owner_check=owner
+    main._state_removal_checkpoint=main.state_store.RemovalCheckpoint(main.STATE_FILE)
+    with patch.object(main,'call_backup',side_effect=call),patch.object(main,'_save_state_sync',side_effect=commit):
+        asyncio.run(main._backup_one(rec,fixture['destination'],'evict',eviction_job=job))
 raise AssertionError('crash point was not reached')
 """
         for quick in (False,True):
@@ -307,12 +310,75 @@ raise AssertionError('crash point was not reached')
                         self.assertEqual(saved['backup_removal']['phase'],'prepared')
                         self.assertEqual(saved['backup_removal']['mode'],'quick' if quick else 'full')
                         self.assertEqual(saved['backup_removal']['worker']['instance'],'1'*32)
-                    reconcile = "import asyncio,json,sys\nfrom pathlib import Path\nfrom unittest.mock import patch\nimport main,state_store\nroot=Path(sys.argv[1]);phase=sys.argv[2]\nmain.RECORDINGS_DIR=root;main.STATE_FILE=root/'state.json'\nmain.recordings={};main.channels={};main.settings=json.loads((root/'fixture.json').read_text())['settings']\nmain.HARDENED=True;main._state_load_failed=False\nmain._load_state();rec=main.recordings['r1']\nif phase=='reconciled':\n    assert rec['backup_removal']['phase'] in ('reconciled_present','reconciled_absent')\n    assert not main._removal_unresolved(rec)\n    sys.exit(0)\nassert rec['backup_removal']['phase']=='prepared'\nticket={'schema':1,'instance':'2'*32,'epoch':0}\nmain.settings['backup_fast_mounted_checks']=False\nasync def call(op,**kw):\n    assert op in ('verify','check_local','check_metadata','ping'),op\n    return {'verified':True,'proof_identity':ticket}\nwith patch.object(main,'call_backup',side_effect=call):\n    asyncio.run(main._backup_one(rec,main.settings['backup_destination'],'check'))\nassert rec['backup_removal']['phase']=='reconciled_'+('present' if (root/'test.mp4').exists() else 'absent')\nassert 'local_removed_at' not in rec\n"
+                    reconcile = """
+import asyncio,json,sys
+from pathlib import Path
+from unittest.mock import patch
+import main,state_store
+root=Path(sys.argv[1]);phase=sys.argv[2]
+main.RECORDINGS_DIR=root;main.STATE_FILE=root/'state.json'
+main.recordings={};main.channels={};main.settings=json.loads((root/'fixture.json').read_text())['settings']
+main.HARDENED=True;main._state_load_failed=False
+with state_store.application_owner(main.STATE_FILE) as owner:
+    main._state_owner_check=owner
+    main._state_removal_checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+    main._load_state();rec=main.recordings['r1']
+    if phase=='reconciled':
+        assert rec['backup_removal']['phase'] in ('reconciled_present','reconciled_absent')
+        assert not main._removal_unresolved(rec)
+        sys.exit(0)
+    assert rec['backup_removal']['phase']=='prepared'
+    ticket={'schema':1,'instance':'2'*32,'epoch':0}
+    main.settings['backup_fast_mounted_checks']=False
+    async def call(op,**kw):
+        assert op in ('verify','check_local','check_metadata','ping'),op
+        return {'verified':True,'proof_identity':ticket}
+    with patch.object(main,'call_backup',side_effect=call):
+        asyncio.run(main._backup_one(rec,main.settings['backup_destination'],'check'))
+    assert rec['backup_removal']['phase']=='reconciled_'+('present' if (root/'test.mp4').exists() else 'absent')
+    assert 'local_removed_at' not in rec
+"""
                     for restart in ('fresh','reconciled'):
                         child=subprocess.run([sys.executable,'-B','-c',reconcile,str(root),restart],
                                              timeout=10,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
                         self.assertEqual(child.returncode,0,child.stderr.decode(errors='replace')[-2000:])
                         self.assertEqual(media.exists(),phase=='sample')
+
+    @unittest.skipUnless(main.os.name=='posix','checkpoint inode substitution')
+    async def test_final_eviction_rejects_replaced_removal_checkpoint(self):
+        ticket={'schema':1,'instance':'1'*32,'epoch':3};pings=0
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            async def call(op,**kw):
+                nonlocal pings
+                if op=='sync':return self.result
+                if op=='verify':return {'verified':True,'proof_identity':ticket}
+                self.assertEqual(op,'ping');pings+=1
+                if pings==2:
+                    clone=self.root/'checkpoint-copy'
+                    clone.write_bytes(checkpoint.path.read_bytes());clone.chmod(0o600);clone.replace(checkpoint.path)
+                return {'proof_identity':ticket}
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'call_backup',side_effect=call):
+                with self.assertRaises(RuntimeError):
+                    await main._backup_one(self.rec,'gdrive:fixture','evict')
+                self.assertEqual(pings,2)
+                self.assertTrue(main._state_load_failed)
+                self.assertFalse(main._save_state_sync(durable=True))
+                self.assertIsNone(main._backup_playback_policy(self.rec)[0])
+                # Even if the in-memory receipt/index were lost, stale
+                # ownership must not permit unrelated destructive cleanup.
+                self.rec.pop('backup',None);self.rec.pop('backup_removal',None)
+                main.settings.update(backup_destination='',retention_days=1)
+                with self.assertRaises(main.HTTPException) as exc:
+                    await main.delete_recording('r1')
+                self.assertEqual(exc.exception.status_code,503)
+                await main._run_retention_cleanup()
+                self.assertTrue(self.media.exists())
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+        saved=state_store.load(main.STATE_FILE)
+        self.assertEqual(saved['recordings']['r1']['backup_removal']['phase'],'prepared')
+        state_store.RemovalCheckpoint(main.STATE_FILE).verify(saved)
 
     async def test_final_eviction_rejects_replaced_rollback_export(self):
         ticket={'schema':1,'instance':'1'*32,'epoch':3};pings=0

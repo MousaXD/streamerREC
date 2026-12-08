@@ -191,3 +191,41 @@ before any owner-approved rollback; older releases only understand the
 existing error/checksum markers. The receipt/worker protocol remains
 compatible. No fresh cloud durability, provider authentication, independent
 authority or deletion authorization follows from any of these observations.
+
+### Local checkpoint continuity and directory ownership
+
+The current application additionally locks the POSIX metadata directory
+itself, alongside the compatible owner filename. A replacement owner name
+cannot admit another cooperating process on that directory. The observed
+database inode is checked throughout ownership and around SQLite operations;
+new databases are created privately, and unsafe existing names, links or
+permissions are refused rather than changed through a potentially substituted
+pathname. Windows retains the filename-based lock and sampled identities.
+Neither mechanism excludes a hostile same-UID writer, directory replacement
+or an old binary that does not participate.
+
+The separate private local state.sqlite3.removals file contains a versioned
+header and at most 65,536 fixed 72-byte records (less than 4.8 MiB). Each
+record commits its sequence, previous chain digest and a canonical projection
+of the current removal witnesses, relevant errors, local paths and unresolved
+receipt sets. It is not a full metadata or recording archive. The application
+appends and fsyncs a changed projection before committing SQLite, and binds the
+current tip in the internal _removal_checkpoint setting. Unchanged projections
+do not append. An initial legacy baseline is permitted. A torn, substituted,
+exhausted or inconsistent journal, missing journal with surviving marker, or
+journal-ahead interruption requires manual review rather than silent reset.
+SQLite/export rollback to matching old copies is detected while the newer
+journal survives. Both metadata representations and the journal must be
+preserved for owner-approved recovery; do not truncate the journal to make
+startup succeed. The added scan is proportional to the library and serializes
+only removal projections, with a per-row limit; changed projections cost a
+durable write. Capacity exhaustion intentionally refuses further changes.
+
+The isolated tip()/require_anchor() interface checks an independently retained
+and authenticated chain-prefix commitment. It does not fetch or authenticate
+an external authority. An old anchor alone cannot establish the latest state;
+rollback of all local copies can evade local detection. No protected monotonic
+authority is installed. The additional owner/checkpoint observations also
+fence backup playback, jobs, catalog recovery, retention, direct deletion and
+moves, and narrow (not eliminate) the final stat/unlink race. No evidence
+here authorizes a deletion or an actual production rollback.

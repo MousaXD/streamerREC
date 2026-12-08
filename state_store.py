@@ -3,6 +3,8 @@ import json
 import os
 import sqlite3
 import stat
+import hashlib
+import struct
 import time
 import re
 import math
@@ -62,15 +64,43 @@ def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
 @contextmanager
-def connect(state_file):
+def connect(state_file, *, owner=None):
     path = Path(state_file).with_suffix('.sqlite3')
     # Do not follow a symlink to an unrelated database.
     if path.is_symlink():
         raise OSError('Unsafe database path')
-    db = sqlite3.connect(path, timeout=5)
+    # Do not hold/close an extra descriptor for an existing SQLite inode:
+    # POSIX process-scoped record locks can be released by any close. Create
+    # new files privately; reject unsafe existing names rather than chmod a
+    # possibly substituted pathname. SQLite opens by name, so this is sampled.
+    if owner is not None:
+        owner()
     try:
-        if os.name != 'nt':
-            os.chmod(path, 0o600)
+        opened = path.lstat()
+    except FileNotFoundError:
+        try:
+            fd = os.open(path,os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         getattr(os,'O_NOFOLLOW',0),0o600)
+        except FileExistsError:
+            opened = path.lstat()
+        else:
+            try:
+                opened = os.fstat(fd)
+            finally:
+                os.close(fd)
+    def check():
+        named = path.lstat()
+        if (not stat.S_ISREG(named.st_mode) or named.st_nlink!=1
+                or (os.name=='posix' and (named.st_uid!=os.getuid() or named.st_mode & 0o077))
+                or (opened.st_dev,opened.st_ino)!=(named.st_dev,named.st_ino)):
+            raise OwnerConflict('Unsafe or changed metadata database identity')
+        if owner is not None:
+            owner()
+    db = None
+    try:
+        check()
+        db = sqlite3.connect(path, timeout=5)
+        check()
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA journal_mode=DELETE')
         db.executescript("""
@@ -85,41 +115,77 @@ def connect(state_file):
             recording_id TEXT NOT NULL, seq INTEGER NOT NULL, event_key TEXT NOT NULL,
             payload TEXT NOT NULL, PRIMARY KEY(recording_id,seq), UNIQUE(recording_id,event_key));
         """)
+        check()
         yield db
+        check()
         db.commit()
+        check()
     except BaseException:
-        db.rollback()
+        if db is not None:
+            db.rollback()
         raise
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 @contextmanager
 def application_owner(state_file):
-    """One cooperating application per local metadata directory.
+    """Cooperating local owners: lock the directory and compatibility name.
 
-    Hold an OS advisory lock from before load/recovery through shutdown.
-    Never unlink the lock pathname: waiters must contend on the same inode.
-    This is not a distributed lock or protection from an older binary.
+    The POSIX directory lock survives replacement of the lock filename.
+    Neither lock excludes an uncooperative writer or directory replacement.
+    Pin the observed DB inode as well as the directory through the lifetime.
     """
     path = Path(state_file).absolute().with_suffix('.sqlite3.owner')
+    database = Path(state_file).absolute().with_suffix('.sqlite3')
     parent = path.parent.stat()
     flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    if path.is_symlink():
-        raise OSError('Unsafe metadata owner lock')
-    fd = os.open(path, flags, 0o600)
+    directory_fd = fd = None
+    database_identity = None
+    held = False
+    def identity(info):
+        return (info.st_dev,info.st_ino)
+    def lock_posix(handle):
+        import fcntl
+        try:
+            fcntl.flock(handle,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another application owns this metadata directory') from None
+    def check_database():
+        nonlocal database_identity
+        try:
+            named = database.lstat()
+        except FileNotFoundError:
+            if database_identity is not None:
+                raise OwnerConflict('Metadata database disappeared')
+            return
+        if not stat.S_ISREG(named.st_mode) or named.st_nlink != 1:
+            raise OwnerConflict('Unsafe metadata database identity')
+        if database_identity is None:
+            database_identity = identity(named)
+        elif database_identity != identity(named):
+            raise OwnerConflict('Metadata database identity changed')
     try:
+        if os.name == 'posix':
+            directory_fd = os.open(path.parent,os.O_RDONLY | os.O_DIRECTORY)
+            if identity(os.fstat(directory_fd)) != identity(parent):
+                raise OwnerConflict('Metadata directory changed')
+            lock_posix(directory_fd)
+        if path.is_symlink():
+            raise OSError('Unsafe metadata owner lock')
+        fd = os.open(path, flags, 0o600)
         opened = os.fstat(fd)
-        held = False
         def check_name():
             try:
                 named = path.lstat()
                 current = path.parent.stat()
                 live = os.fstat(fd)
                 if (not stat.S_ISREG(named.st_mode) or named.st_nlink != 1
-                        or (named.st_dev,named.st_ino) != (opened.st_dev,opened.st_ino)
-                        or (live.st_dev,live.st_ino) != (opened.st_dev,opened.st_ino)
-                        or (current.st_dev,current.st_ino) != (parent.st_dev,parent.st_ino)):
+                        or identity(named) != identity(opened)
+                        or identity(live) != identity(opened)
+                        or identity(current) != identity(parent)):
                     raise OwnerConflict('Metadata owner lock changed')
+                check_database()
             except OSError:
                 raise OwnerConflict('Metadata owner lock unavailable') from None
         def require_owner():
@@ -135,19 +201,16 @@ def application_owner(state_file):
             except OSError:
                 raise RuntimeError('Another application owns this metadata directory') from None
         else:
-            import fcntl
-            try:
-                fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError('Another application owns this metadata directory') from None
+            lock_posix(fd)
         held = True
         require_owner()
-        try:
-            yield require_owner
-        finally:
-            held = False
+        yield require_owner
     finally:
-        os.close(fd)
+        held = False
+        if fd is not None:
+            os.close(fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
 
 
 def _save_snapshot(db, data, *, reuse_revision=None):
@@ -229,8 +292,8 @@ def _append_signer_events(db, data, append):
 
 
 def save(state_file, data, *, signer_append=None, reuse_revision=None,
-         expected_revision=_UNSPECIFIED_REVISION):
-    with connect(state_file) as db:
+         expected_revision=_UNSPECIFIED_REVISION, owner=None):
+    with connect(state_file,owner=owner) as db:
         # Acquire the writer lock before reading the previous snapshot IDs.
         db.execute('BEGIN IMMEDIATE')
         if expected_revision is not _UNSPECIFIED_REVISION:
@@ -362,16 +425,18 @@ def _read_legacy(path):
         raise ValueError('Invalid legacy index entity')
     return {k: data.get(k, {}) for k in ('channels','settings','recordings')}
 
-def load(state_file, *, with_revision=False):
+def load(state_file, *, with_revision=False, owner=None, verify=None):
     path = Path(state_file)
     legacy = None
     def result(data,revision=None):
+        if verify is not None:
+            verify(data)
         return (data,revision) if with_revision else data
     if not path.with_suffix('.sqlite3').exists():
         if not path.exists(): return result(None)
         # Validate before creating a database for an invalid legacy index.
         legacy = _read_legacy(path)
-    with connect(path) as db:
+    with connect(path,owner=owner) as db:
         # Check the revision and migrate under the same lock: a concurrent
         # writer may have committed a snapshot since the existence check.
         db.execute('BEGIN IMMEDIATE')
@@ -386,6 +451,8 @@ def load(state_file, *, with_revision=False):
         if legacy is None:
             if not path.exists(): return result(None)
             legacy = _read_legacy(path)
+        if verify is not None:
+            verify(legacy)
         revision = _save_snapshot(db, legacy)
         return result(legacy,revision)
 
@@ -418,19 +485,207 @@ def valid_removal_review(review):
         return False
 
 
-def require_removal_continuity(state_file, data):
+# Bounded append-only *local* high-water, separate from both rollback stores.
+# Every entry commits the entire removal projection, not the full library.
+_REMOVAL_MAGIC = b'StreamRec local removal checkpoint v1\0'
+_REMOVAL_RECORD = struct.Struct('!Q32s32s')
+MAX_REMOVAL_CHECKPOINTS = 65536
+REMOVAL_CHECKPOINT_KEY = "_removal_checkpoint"
+
+
+def removal_projection(data):
+    digest = hashlib.sha256(b'StreamRec removal projection v1\0')
+    reviews=((rid,rec) for rid,rec in (data or {}).get('recordings',{}).items() if 'backup_removal' in rec)
+    for rid, rec in sorted(reviews):
+        review = rec['backup_removal']
+        if not valid_removal_review(review):
+            raise SnapshotConflict('Invalid local removal witness')
+        fields = ('backup_removal','backup_error','backup_checksum_required','local_removed_at','filepath')
+        if review['phase'] in REMOVAL_ACTIVE:
+            fields += ('backup','backup_copies')
+        raw = json.dumps([rid,{k:rec[k] for k in fields if k in rec}],sort_keys=True,
+                         separators=(',',':'),allow_nan=False).encode('ascii')
+        if len(raw)>256*1024:
+            raise SnapshotConflict('Local removal projection exceeds bound')
+        digest.update(struct.pack('!I',len(raw)))
+        digest.update(raw)
+    return digest.digest()
+
+
+class RemovalCheckpoint:
+    """Local crash/rollback tripwire, never an independent deletion grant.
+
+    Append the intended projection before the authoritative commit. A crash
+    leaving the journal ahead requires review; do not truncate or adopt it.
+    Keep an independently retained tip to detect rollback of this file too.
+    """
+    def __init__(self,state_file):
+        self.path = Path(state_file).absolute().with_suffix('.sqlite3.removals')
+        parent=self.path.parent.stat()
+        self.parent=(parent.st_dev,parent.st_ino)
+        self.stamp=None
+        self.chain=[]
+        self.projection=None
+        self.failed=False
+        try:
+            self.path.lstat()
+        except FileNotFoundError:
+            return
+        with self._open(os.O_RDONLY) as stream:
+            before=self._identity(os.fstat(stream.fileno()))
+            maximum=len(_REMOVAL_MAGIC)+MAX_REMOVAL_CHECKPOINTS*_REMOVAL_RECORD.size
+            if not len(_REMOVAL_MAGIC)<before[2]<=maximum:
+                raise SnapshotConflict('Invalid removal checkpoint length')
+            raw=stream.read(maximum+1)
+            if len(raw)!=before[2] or not raw.startswith(_REMOVAL_MAGIC):
+                raise SnapshotConflict('Invalid removal checkpoint header')
+            body=raw[len(_REMOVAL_MAGIC):]
+            if len(body)%_REMOVAL_RECORD.size:
+                raise SnapshotConflict('Incomplete removal checkpoint')
+            previous=bytes(32)
+            for offset in range(0,len(body),_REMOVAL_RECORD.size):
+                entry=body[offset:offset+_REMOVAL_RECORD.size]
+                sequence, predecessor, projection=_REMOVAL_RECORD.unpack(entry)
+                if sequence!=len(self.chain)+1 or predecessor!=previous:
+                    raise SnapshotConflict('Invalid removal checkpoint chain')
+                previous=hashlib.sha256(_REMOVAL_MAGIC+entry).digest()
+                self.chain.append(previous)
+                self.projection=projection
+            if before!=self._identity(os.fstat(stream.fileno())):
+                raise SnapshotConflict('Removal checkpoint changed during read')
+            self.stamp=before
+            self.check()
+
+    @staticmethod
+    def _identity(st):
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or
+                (os.name=='posix' and (st.st_uid!=os.getuid() or st.st_mode & 0o077))):
+            raise SnapshotConflict('Unsafe removal checkpoint file')
+        return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+    def _open(self, flags):
+        if self.path.is_symlink():
+            raise SnapshotConflict('Unsafe removal checkpoint path')
+        fd=os.open(self.path,flags | getattr(os,'O_NOFOLLOW',0) |
+                   getattr(os,'O_NONBLOCK',0) | getattr(os,'O_BINARY',0),0o600)
+        return os.fdopen(fd,'rb' if flags==os.O_RDONLY else 'r+b')
+
+    def check(self):
+        if self.failed:
+            raise SnapshotConflict('Removal checkpoint requires reconciliation')
+        parent=self.path.parent.stat()
+        if (parent.st_dev,parent.st_ino)!=self.parent:
+            raise SnapshotConflict('Removal checkpoint directory changed')
+        try:
+            current=self._identity(self.path.lstat())
+        except FileNotFoundError:
+            current=None
+        if current!=self.stamp:
+            raise SnapshotConflict('Removal checkpoint changed')
+
+    def verify(self,data):
+        self.check()
+        marker=(data or {}).get('settings',{}).get(REMOVAL_CHECKPOINT_KEY)
+        if marker is not None:
+            self.require_anchor(marker)
+            if marker!=self.tip():
+                raise SnapshotConflict('Metadata removal checkpoint is not the current tip')
+        elif len(self.chain)>1 or REMOVAL_CHECKPOINT_KEY in (data or {}).get('settings',{}):
+            raise SnapshotConflict('Metadata removal checkpoint missing')
+        if self.chain and removal_projection(data)!=self.projection:
+            raise SnapshotConflict('Removal checkpoint differs from metadata; manual review required')
+
+    def _bind(self,data):
+        # No marker is needed for an empty initial projection. Once removal
+        # history exists, the DB/export must reference the exact current tip.
+        if data is not None and (len(self.chain)>1 or any(
+                'backup_removal' in rec for rec in data['recordings'].values())):
+            data['settings'][REMOVAL_CHECKPOINT_KEY]=self.tip()
+
+    def tip(self):
+        self.check()
+        if not self.chain:
+            raise SnapshotConflict('Removal checkpoint not initialized')
+        return {'schema':1,'sequence':len(self.chain),'sha256':self.chain[-1].hex()}
+
+    def require_anchor(self,anchor):
+        """Require an independently retained, authenticated minimum tip.
+
+        No network or authority integration. The caller owns pin provenance,
+        monotonic storage and freshness; this is only a chain-prefix check.
+        """
+        self.check()
+        if (not isinstance(anchor,dict) or set(anchor)!={'schema','sequence','sha256'}
+                or type(anchor['schema']) is not int or anchor['schema']!=1
+                or type(anchor['sequence']) is not int or not 1<=anchor['sequence']<=len(self.chain)
+                or anchor['sha256']!=self.chain[anchor['sequence']-1].hex()):
+            raise SnapshotConflict('Independent removal checkpoint not in local chain')
+
+    def advance(self,data):
+        """Persist the next intent before metadata commit. Return whether appended."""
+        try:
+            self.check()
+            projected=removal_projection(data)
+            if self.chain and projected==self.projection:
+                self._bind(data)
+                return False
+            if len(self.chain)>=MAX_REMOVAL_CHECKPOINTS:
+                raise SnapshotConflict('Removal checkpoint capacity exhausted')
+            previous=self.chain[-1] if self.chain else bytes(32)
+            entry=_REMOVAL_RECORD.pack(len(self.chain)+1,previous,projected)
+            creating=not self.chain
+            flags=os.O_RDWR | os.O_APPEND | (os.O_CREAT | os.O_EXCL if creating else 0)
+            with self._open(flags) as stream:
+                before=self._identity(os.fstat(stream.fileno()))
+                if (creating and before[2]!=0) or (not creating and before!=self.stamp):
+                    raise SnapshotConflict('Removal checkpoint replaced before append')
+                if creating:
+                    stream.write(_REMOVAL_MAGIC)
+                stream.write(entry)
+                stream.flush()
+                os.fsync(stream.fileno())
+                after=self._identity(os.fstat(stream.fileno()))
+                if after[:2]!=before[:2] or after[2]!=before[2]+len(entry)+(len(_REMOVAL_MAGIC) if creating else 0):
+                    raise SnapshotConflict('Removal checkpoint changed during append')
+                stream.seek(-len(entry),os.SEEK_END)
+                if stream.read(len(entry))!=entry or self._identity(os.fstat(stream.fileno()))!=after:
+                    raise SnapshotConflict('Removal checkpoint append mismatch')
+                self.stamp=after
+            if creating and os.name=='posix':
+                fd=os.open(self.path.parent,os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    parent=os.fstat(fd)
+                    if (parent.st_dev,parent.st_ino)!=self.parent:
+                        raise SnapshotConflict('Removal checkpoint directory changed')
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            self.check()
+            self.chain.append(hashlib.sha256(_REMOVAL_MAGIC+entry).digest())
+            self.projection=projected
+            self._bind(data)
+            return True
+        except Exception as exc:
+            self.failed=True
+            raise SnapshotConflict('Removal checkpoint publication failed; manual review required') from exc
+
+
+def require_removal_continuity(state_file, data, *, checkpoint=None):
     """Refuse to overwrite a newer/conflicting removal witness on startup.
 
     SQLite remains authoritative. The rollback export is a second local
     observation, not an authority from which to silently import receipts.
     Legacy files without removal witnesses retain their existing behavior.
     """
+    for rec in data['recordings'].values():
+        if 'backup_removal' in rec and not valid_removal_review(rec['backup_removal']):
+            raise ValueError('Invalid local removal witness')
     path = Path(state_file)
     if not path.exists():
         return
     # Scan metadata only, with bounded scratch; parse the export only when
     # it contains the new field. A valid current export is ASCII JSON.
-    needle = b'"backup_removal"'
+    needles = (b'"backup_removal"', b'"_removal_checkpoint"')
     tail = b''
     if path.is_symlink():
         raise OSError('Unsafe rollback export path')
@@ -447,19 +702,40 @@ def require_removal_continuity(state_file, data):
                 raise OSError('Rollback export truncated')
             left-=len(chunk)
             window=tail+chunk
-            if needle in window:
+            if any(needle in window for needle in needles):
                 stream.seek(0)
-                data_export=json.loads(stream.read(before.st_size+1))
+                def unique(pairs):
+                    result={}
+                    for key,value in pairs:
+                        if key in result:
+                            raise ValueError('Duplicate rollback export field')
+                        result[key]=value
+                    return result
+                data_export=json.loads(stream.read(before.st_size+1),object_pairs_hook=unique)
                 exported=data_export['recordings']
                 if not isinstance(exported,dict):
                     raise ValueError('Invalid local removal rollback export')
                 break
-            tail=window[-len(needle):]
+            tail=window[-max(map(len,needles)):]
         identity=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
         if identity(before)!=identity(os.fstat(stream.fileno())) or identity(before)!=identity(path.lstat()):
             raise OSError('Rollback export changed during continuity check')
     if exported is None:
         return
+    export_settings=data_export.get('settings',{})
+    if not isinstance(export_settings,dict):
+        raise ValueError('Invalid rollback export settings')
+    if REMOVAL_CHECKPOINT_KEY in export_settings:
+        old_tip=export_settings[REMOVAL_CHECKPOINT_KEY]
+        new_tip=data.get('settings',{}).get(REMOVAL_CHECKPOINT_KEY)
+        if not isinstance(old_tip,dict) or not isinstance(new_tip,dict):
+            raise SnapshotConflict('Conflicting rollback checkpoint marker')
+        if checkpoint is not None:
+            checkpoint.require_anchor(old_tip)
+        if (type(old_tip.get('sequence')) is not int or type(new_tip.get('sequence')) is not int
+                or old_tip['sequence']>new_tip['sequence']
+                or (old_tip['sequence']==new_tip['sequence'] and old_tip!=new_tip)):
+            raise SnapshotConflict('Rollback export checkpoint is newer or conflicting')
     active = REMOVAL_ACTIVE
     terminal = REMOVAL_TERMINAL
     for rid, rec in exported.items():
@@ -486,8 +762,8 @@ def require_removal_continuity(state_file, data):
             raise ValueError('Conflicting prepared local removal evidence')
 
 
-def write_job(state_file, job):
-    with connect(state_file) as db:
+def write_job(state_file, job, *, owner=None):
+    with connect(state_file,owner=owner) as db:
         db.execute('INSERT OR REPLACE INTO jobs VALUES(?,?,?)',(job['id'],time.time(),_encode(job)))
         # Retain the latest 100 terminal jobs; unfinished jobs remain recoverable.
         db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE json_extract(payload,'$.state') IN ('completed','cancelled') ORDER BY updated DESC, id DESC LIMIT -1 OFFSET 100)")

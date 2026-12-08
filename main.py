@@ -109,13 +109,15 @@ _LOGIN_COOLDOWN = 30  # seconds lockout
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _state_owner_check
+    global _state_owner_check, _state_removal_checkpoint
     with state_store.application_owner(STATE_FILE) as require_owner:
         _state_owner_check = require_owner
         try:
+            _state_removal_checkpoint = state_store.RemovalCheckpoint(STATE_FILE)
             async with _owned_lifespan(app):
                 yield
         finally:
+            _state_removal_checkpoint = None
             _state_owner_check = None
 
 
@@ -848,6 +850,7 @@ def _kill_proc(pid: int, force: bool = False) -> None:
 _state_load_failed = False
 _state_owner_check = None
 _state_owner_revision = None
+_state_removal_checkpoint = None
 _maintenance_state = {"enabled": False, "generation": 0}
 _MAINTENANCE_KEY = "_maintenance_drain"
 _SIGNER_BLOCK_KEY = "_signer_block"
@@ -860,6 +863,8 @@ def _maintenance_enabled():
 
 
 def _require_new_work_allowed():
+    if not _metadata_owner_current():
+        raise HTTPException(503, "Metadata ownership requires reconciliation")
     if _maintenance_enabled():
         raise HTTPException(409, "Maintenance drain is enabled; new work is paused")
 _state_export_current = False
@@ -971,17 +976,21 @@ def _save_state_sync(*, durable=False, signer_append=None):
     for rid, rec in list(recordings.items()):
         if rec.get("status") in ("completed", "error", "archived", "recording", "starting"):
             saved_recordings[rid] = {k: v for k, v in rec.items() if k not in ("pid", "_viewer_probe_at", "_verified_room_observation")}
+    checkpoint_advanced = False
     try:
         owner_args = {}
         if _state_owner_check is not None:
             _state_owner_check()
             owner_args["expected_revision"] = _state_owner_revision
+            owner_args["owner"] = _state_owner_check
         saved_settings = dict(settings)
         if _signer_block is not None:
             saved_settings[_SIGNER_BLOCK_KEY] = _signer_block
         if _maintenance_state["generation"]:
             saved_settings[_MAINTENANCE_KEY] = dict(_maintenance_state)
         data = {"channels": saved_channels, "settings": saved_settings, "recordings": saved_recordings}
+        if _state_removal_checkpoint is not None:
+            checkpoint_advanced = _state_removal_checkpoint.advance(data)
         if signer_append is None:
             if proof is not None and _state_export_identity() == proof[1]:
                 saved = state_store.save(STATE_FILE, data, reuse_revision=proof[0], **owner_args)
@@ -993,7 +1002,7 @@ def _save_state_sync(*, durable=False, signer_append=None):
         if _state_owner_check is not None:
             _state_owner_revision = saved
     except Exception as e:
-        if isinstance(e,(state_store.SnapshotConflict,state_store.OwnerConflict)):
+        if checkpoint_advanced or isinstance(e,(state_store.SnapshotConflict,state_store.OwnerConflict)):
             _state_load_failed = True
         logger.warning("Failed to commit SQLite state: %s", e)
         return False
@@ -1006,6 +1015,8 @@ def _save_state_sync(*, durable=False, signer_append=None):
             # concurrently own the application's live state.
             state_store.require_snapshot_revision(STATE_FILE, saved=saved)
             identity = proof[1]
+        if _state_removal_checkpoint is not None:
+            _state_removal_checkpoint.verify(data)
         if identity is None:
             raise OSError("JSON rollback export identity unavailable")
         _state_export_proof = (saved, identity)
@@ -1034,7 +1045,8 @@ def _load_state():
     global settings, _state_load_failed, _maintenance_state, _signer_block, _state_owner_revision
     try:
         if _state_owner_check is not None:
-            data, _state_owner_revision = state_store.load(STATE_FILE,with_revision=True)
+            data, _state_owner_revision = state_store.load(STATE_FILE,with_revision=True,
+                owner=_state_owner_check,verify=_state_removal_checkpoint.verify if _state_removal_checkpoint else None)
         else:
             data = state_store.load(STATE_FILE)
         maintenance = (data or {}).get("settings", {}).get(_MAINTENANCE_KEY, {"enabled": False, "generation": 0})
@@ -1043,9 +1055,13 @@ def _load_state():
                 or not 0 <= maintenance["generation"] < 2**53 or (maintenance["enabled"] and not maintenance["generation"])):
             raise ValueError("Invalid maintenance drain state")
         _maintenance_state = dict(maintenance)
+        if data is not None:
+            state_store.require_removal_continuity(STATE_FILE,data,checkpoint=_state_removal_checkpoint)
+        if _state_removal_checkpoint is not None:
+            _state_removal_checkpoint.verify(data)
+            _state_removal_checkpoint.advance(data)
         if data is None:
             return
-        state_store.require_removal_continuity(STATE_FILE,data)
         # Internal admission state is not editable through settings or import.
         # Legacy per-recording refusals also constitute evidence to stop.
         block = data.get("settings", {}).get(_SIGNER_BLOCK_KEY)
@@ -3577,7 +3593,7 @@ async def _send_webhook(event: str, payload: dict):
 
 
 def _prune_channel_recordings(ch_id: str):
-    if _maintenance_enabled():
+    if not _metadata_owner_current() or _maintenance_enabled():
         return
     """Enforce max_streams per channel: keep the N newest recordings (never deleting favorites)."""
     ch = channels.get(ch_id)
@@ -3613,7 +3629,7 @@ def _prune_channel_recordings(ch_id: str):
 
 async def _run_retention_cleanup():
     """Delete recordings older than retention_days (shielding favorites)."""
-    if _maintenance_enabled():
+    if not _metadata_owner_current() or _maintenance_enabled():
         return
     days = int(settings.get("retention_days", 0))
     if days <= 0:
@@ -4688,9 +4704,15 @@ _backup_progress = {"running": False, "action": None, "done": 0, "total": 0, "la
 _backup_job = None
 
 
+def _write_backup_job(job):
+    if not _metadata_owner_current():
+        raise RuntimeError("Metadata ownership requires reconciliation")
+    state_store.write_job(STATE_FILE,job,owner=_state_owner_check)
+
+
 def _journal_backup():
     if _backup_job is not None:
-        state_store.write_job(STATE_FILE, _backup_job)
+        _write_backup_job(_backup_job)
 
 
 def _recover_backup_jobs():
@@ -4699,7 +4721,7 @@ def _recover_backup_jobs():
         if job.get("state") in ("running", "pausing", "cancelling"):
             job["state"] = "interrupted"
             job["error"] = "Application restarted; review and resume remaining files"
-            state_store.write_job(STATE_FILE, job)
+            _write_backup_job(job)
         if _backup_job is None and job.get("state") in ("paused", "interrupted"):
             _backup_job = job
             _backup_progress.update(running=False, action=job["action"], done=job["done"], total=len(job["ids"]), error=job.get("error"))
@@ -5036,6 +5058,8 @@ def _backup_metadata(rec):
 
 
 def _backup_playback_policy(rec, *, local_path=_UNOBSERVED_MEDIA):
+    if not _metadata_owner_current():
+        return None, "Metadata ownership requires reconciliation."
     ref = rec.get("backup") or {}
     local = _library_media_path(rec) if local_path is _UNOBSERVED_MEDIA else local_path
     if rec.get("backup_checksum_required"):
@@ -5666,9 +5690,26 @@ def _new_removal_review(rec, local, identity, *, quick):
                 receipt_sha256=_removal_digest(rec),worker=None,started=time.time())
 
 
+def _metadata_owner_current():
+    global _state_load_failed, _state_export_current, _state_export_proof
+    if _state_load_failed:
+        return False
+    try:
+        if _state_owner_check is not None:
+            _state_owner_check()
+        if _state_removal_checkpoint is not None:
+            _state_removal_checkpoint.check()
+        return True
+    except (OSError,state_store.OwnerConflict,state_store.SnapshotConflict):
+        _state_load_failed = True
+        _state_export_current = False
+        _state_export_proof = None
+        return False
+
+
 def _require_removal_export(rec, expected_export):
     global _state_load_failed, _state_export_current, _state_export_proof
-    if (_state_load_failed or not _state_export_current or _state_export_proof is None
+    if (not _metadata_owner_current() or not _state_export_current or _state_export_proof is None
             or _state_export_proof != expected_export
             or _state_export_identity() != _state_export_proof[1]):
         raise RuntimeError("JSON rollback export unavailable or changed; local media retained")
@@ -5689,8 +5730,8 @@ def _require_removal_export(rec, expected_export):
         raise RuntimeError("Committed removal evidence changed; local media retained") from None
     if _state_export_identity() != proof[1]:
         raise RuntimeError("JSON rollback export changed; local media retained")
-    if _state_owner_check is not None:
-        _state_owner_check()
+    if not _metadata_owner_current():
+        raise RuntimeError("Metadata ownership requires reconciliation")
 
 
 def _complete_local_eviction(rec, local, expected_identity, *, deadline, expected_review, expected_export):
@@ -5723,6 +5764,12 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
             if (not parent_current() or not stat.S_ISREG(info.st_mode)
                     or _restore_file_identity(info) != expected_identity):
                 raise RuntimeError("Local recording changed before removal")
+            if not _metadata_owner_current():
+                raise RuntimeError("Metadata ownership requires reconciliation")
+            require_time()
+            latest = os.stat(local.name, dir_fd=fd, follow_symlinks=False)
+            if (not stat.S_ISREG(latest.st_mode) or _restore_file_identity(latest) != expected_identity):
+                raise RuntimeError("Local recording changed before removal")
             require_time()
             os.unlink(local.name, dir_fd=fd)
             os.fsync(fd)
@@ -5739,6 +5786,8 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
     else:
         # Preserve historical Windows/local path support. No claim of
         # directory fsync durability on platforms without this interface.
+        if not _metadata_owner_current() or _removal_observation(rec,review) != "present":
+            raise RuntimeError("Local removal ownership changed")
         require_time()
         local.unlink()
     def finish():
@@ -5752,7 +5801,7 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
 
 
 async def _backup_one(rec, destination, action, *, eviction_job=None, operation_job=None):
-    if _state_load_failed:
+    if not _metadata_owner_current():
         raise RuntimeError("Metadata ownership requires reconciliation")
     rid = rec.get("id")
     if rid in _backup_operations:
@@ -6300,7 +6349,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
 
 async def _recover_one(metadata, job):
     def check_running():
-        if _state_load_failed:
+        if not _metadata_owner_current():
             raise RuntimeError("Metadata ownership requires reconciliation")
         if job.get("state","running") != "running":
             raise EvictionPolicyChanged("Catalog recovery paused or cancelled")
@@ -6550,7 +6599,7 @@ async def backup_job_control(job_id: str, req: BackupJobControl):
         raise HTTPException(404, "Backup job not found")
     if req.action == "cancel" and job["state"] in ("paused", "interrupted"):
         job["state"] = "cancelled"
-        state_store.write_job(STATE_FILE,job)
+        _write_backup_job(job)
         if _backup_job and _backup_job["id"] == job_id:
             _backup_job = job
         return {"job":_job_public(job)}
@@ -6626,7 +6675,7 @@ def _backup_interval_elapsed():
 
 
 def _automatic_backup_ready(*, ignore_interval=False):
-    if _state_load_failed or _maintenance_enabled():
+    if not _metadata_owner_current() or _maintenance_enabled():
         return False
     # The displayed job is only one of potentially several unfinished jobs.
     # Do not bypass a pending review by completing/cancelling a newer job.
@@ -7643,6 +7692,8 @@ async def download_recording(rec_id: str, request: Request):
 
 @app.delete("/api/recordings/{rec_id}")
 async def delete_recording(rec_id: str):
+    if not _metadata_owner_current():
+        raise HTTPException(503, "Metadata ownership requires reconciliation")
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
@@ -7664,12 +7715,14 @@ async def delete_recording(rec_id: str):
 
 @app.post("/api/recordings/{rec_id}/archive")
 async def archive_recording(rec_id: str):
+    if not _metadata_owner_current():
+        raise HTTPException(503, "Metadata ownership requires reconciliation")
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
     if _private_capture_indexed(rec):
         raise HTTPException(409, "Publish staged capture in Operations first")
-    if rec_id in _backup_busy or rec.get("backup") or _recording_finalizing(rec_id, rec):
+    if rec_id in _backup_busy or rec.get("backup") or "backup_removal" in rec or _recording_finalizing(rec_id, rec):
         raise HTTPException(409, "Backup-managed recordings cannot be moved; use Backup instead")
     if rec.get("status") not in ("completed", "error"):
         raise HTTPException(400, "Only completed recordings can be archived")
@@ -7698,12 +7751,14 @@ async def archive_recording(rec_id: str):
 
 @app.post("/api/recordings/{rec_id}/restore")
 async def restore_recording(rec_id: str):
+    if not _metadata_owner_current():
+        raise HTTPException(503, "Metadata ownership requires reconciliation")
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
     if _private_capture_indexed(rec):
         raise HTTPException(409, "Publish staged capture in Operations first")
-    if rec_id in _backup_busy or rec.get("backup") or _recording_finalizing(rec_id, rec):
+    if rec_id in _backup_busy or rec.get("backup") or "backup_removal" in rec or _recording_finalizing(rec_id, rec):
         raise HTTPException(409, "Backup-managed recordings cannot be moved; use Backup instead")
     if rec.get("status") != "archived":
         raise HTTPException(400, "Only archived recordings can be restored")

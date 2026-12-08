@@ -51,6 +51,149 @@ except RuntimeError:
             with self.assertRaisesRegex(RuntimeError,'changed'):check()
         self.assertEqual(lock.read_bytes(),b'foreign')
 
+    @unittest.skipUnless(main.os.name=='posix','POSIX directory lock and inode semantics')
+    def test_replaced_owner_name_cannot_admit_second_process(self):
+        import subprocess,sys
+        lock=self.path.with_suffix('.sqlite3.owner')
+        with state_store.application_owner(self.path):
+            lock.rename(self.path.with_suffix('.original-owner'))
+            lock.write_bytes(b'foreign')
+            with self.assertRaisesRegex(RuntimeError,'Another application owns'):
+                with state_store.application_owner(self.path):
+                    self.fail('replacement lock admitted a second owner')
+            child=subprocess.run([sys.executable,'-B','-c',
+                'from state_store import application_owner;import sys;\nwith application_owner(sys.argv[1]):pass',
+                str(self.path)],timeout=5,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            self.assertNotEqual(child.returncode,0)
+            self.assertIn(b'Another application owns',child.stderr)
+        self.assertEqual(lock.read_bytes(),b'foreign')
+
+    @unittest.skipUnless(main.os.name=='posix','POSIX database inode replacement')
+    def test_owner_rejects_same_revision_database_replacement(self):
+        state_store.save(self.path,self.snapshot)
+        db=self.path.with_suffix('.sqlite3')
+        with state_store.application_owner(self.path) as check:
+            check()
+            replacement=db.with_suffix('.copy')
+            replacement.write_bytes(db.read_bytes())
+            replacement.replace(db)
+            with self.assertRaises(state_store.OwnerConflict):
+                check()
+
+    def removal_fixture(self, phase='prepared'):
+        import copy
+        data=copy.deepcopy(self.snapshot)
+        data['recordings']['r'].update(
+            backup_removal=dict(schema=1,attempt='1'*32,mode='full',phase=phase,
+                path=str(self.path.parent/'sample.mp4'),file=[1,2,13,4,5],parent=[1,7],
+                receipt_sha256='2'*64,worker={'schema':1,'instance':'3'*32,'epoch':0},started=1000),
+            backup_checksum_required=True)
+        return data
+
+    def test_third_checkpoint_detects_matching_rollback_and_independent_prefix(self):
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        self.assertTrue(checkpoint.advance(self.snapshot))
+        baseline=checkpoint.tip()
+        old_journal=checkpoint.path.read_bytes()
+        state_store.save(self.path,self.snapshot)
+        self.path.write_text(json.dumps(self.snapshot))
+        old_db=self.path.with_suffix('.sqlite3').read_bytes()
+        old_export=self.path.read_bytes()
+        data=self.removal_fixture()
+        self.assertTrue(checkpoint.advance(data))
+        state_store.save(self.path,data)
+        self.path.write_text(json.dumps(data))
+        current=checkpoint.tip()
+        self.assertFalse(checkpoint.advance(data))
+        reopened=state_store.RemovalCheckpoint(self.path)
+        reopened.verify(data);reopened.require_anchor(baseline);reopened.require_anchor(current)
+        new_journal=reopened.path.read_bytes()
+        reopened.path.unlink()
+        # A surviving DB tip cannot silently bootstrap a missing journal.
+        with self.assertRaises(state_store.SnapshotConflict):
+            state_store.load(self.path,verify=state_store.RemovalCheckpoint(self.path).verify)
+        reopened.path.write_bytes(new_journal);reopened.path.chmod(0o600)
+        reopened=state_store.RemovalCheckpoint(self.path)
+        # Roll back both stores, keeping the distinct journal. Startup must
+        # reject, not regenerate either representation or adopt old receipts.
+        self.path.with_suffix('.sqlite3').write_bytes(old_db)
+        self.path.write_bytes(old_export)
+        with self.assertRaises(state_store.SnapshotConflict):
+            state_store.load(self.path,verify=reopened.verify)
+        self.assertEqual(self.path.read_bytes(),old_export)
+        self.assertEqual(self.path.with_suffix('.sqlite3').read_bytes(),old_db)
+        # If the third file is also rolled back, only an independent retained
+        # anchor detects the lost suffix. This is not protected local storage.
+        checkpoint.path.write_bytes(old_journal)
+        rolled=state_store.RemovalCheckpoint(self.path)
+        rolled.verify(self.snapshot)
+        with self.assertRaises(state_store.SnapshotConflict):rolled.require_anchor(current)
+
+    def test_checkpoint_process_exit_after_intent_before_metadata_commit(self):
+        import subprocess,sys
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        state_store.save(self.path,self.snapshot)
+        fixture=self.path.parent/'intended.json'
+        fixture.write_text(json.dumps(self.removal_fixture()))
+        script="""
+import json,os,sys
+from pathlib import Path
+from state_store import RemovalCheckpoint,application_owner
+p=Path(sys.argv[1])
+with application_owner(p):
+    c=RemovalCheckpoint(p)
+    c.advance(json.loads(Path(sys.argv[2]).read_text()))
+    os._exit(73)
+"""
+        result=subprocess.run([sys.executable,'-B','-c',script,str(self.path),str(fixture)],
+                              timeout=5,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode,73,result.stderr.decode(errors='replace'))
+        raw=checkpoint.path.read_bytes()
+        for _ in range(2):
+            with state_store.application_owner(self.path):
+                fresh=state_store.RemovalCheckpoint(self.path)
+                with self.assertRaises(state_store.SnapshotConflict):
+                    state_store.load(self.path,verify=fresh.verify)
+            self.assertEqual(checkpoint.path.read_bytes(),raw)
+            self.assertEqual(state_store.load(self.path),self.snapshot)
+
+    def test_checkpoint_refuses_torn_chain_capacity_and_substitution(self):
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        raw=checkpoint.path.read_bytes()
+        with patch.object(state_store,'MAX_REMOVAL_CHECKPOINTS',1):
+            with self.assertRaises(state_store.SnapshotConflict):
+                checkpoint.advance(self.removal_fixture())
+        self.assertEqual(checkpoint.path.read_bytes(),raw)
+        checkpoint.path.write_bytes(raw+b'!')
+        with self.assertRaises(state_store.SnapshotConflict):state_store.RemovalCheckpoint(self.path)
+        checkpoint.path.write_bytes(raw)
+        fresh=state_store.RemovalCheckpoint(self.path)
+        fresh.advance(self.removal_fixture())
+        changed=bytearray(fresh.path.read_bytes())
+        # Change the first entry's projection; the second predecessor must fail.
+        changed[len(raw)-1]^=1
+        fresh.path.write_bytes(changed)
+        with self.assertRaises(state_store.SnapshotConflict):state_store.RemovalCheckpoint(self.path)
+        fresh.path.write_bytes(raw)
+        fresh=state_store.RemovalCheckpoint(self.path)
+        clone=self.path.parent/'clone'
+        clone.write_bytes(raw);clone.chmod(0o600);clone.replace(fresh.path)
+        with self.assertRaises(state_store.SnapshotConflict):fresh.check()
+
+    def test_checkpoint_sync_failure_retains_ambiguous_bytes(self):
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        raw=checkpoint.path.read_bytes()
+        with patch.object(state_store.os,'fsync',side_effect=OSError('fixture sync')):
+            with self.assertRaises(state_store.SnapshotConflict):checkpoint.advance(self.removal_fixture())
+        self.assertTrue(checkpoint.path.read_bytes().startswith(raw))
+        self.assertGreater(checkpoint.path.stat().st_size,len(raw))
+        with self.assertRaises(state_store.SnapshotConflict):checkpoint.advance(self.snapshot)
+        with self.assertRaises(state_store.SnapshotConflict):
+            state_store.RemovalCheckpoint(self.path).verify(self.snapshot)
+
     def test_newer_rollback_removal_witness_prevents_startup_overwrite(self):
         import copy
         review=dict(schema=1,attempt='1'*32,mode='full',phase='pending',path=str(self.path.parent/'sample.mp4'),
@@ -171,6 +314,24 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
                     state_store.save(self.path, snapshot, expected_revision=revision)
         with self.assertRaises(state_store.OwnerConflict):
             owner()
+
+    async def test_failed_commit_after_checkpoint_intent_disables_stale_saves(self):
+        with state_store.application_owner(self.path) as owner:
+            checkpoint=state_store.RemovalCheckpoint(self.path)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint):
+                self.assertTrue(main._save_state_sync(durable=True))
+                before=state_store.load(self.path)
+                self.record['backup_removal']=dict(schema=1,attempt='1'*32,mode='full',phase='pending',
+                    path=str(self.path.parent/'sample.mp4'),file=[1,2,13,4,5],parent=[1,7],
+                    receipt_sha256='2'*64,worker=None,started=1000)
+                with patch.object(state_store,'save',side_effect=OSError('fixture disk failure')):
+                    self.assertFalse(main._save_state_sync(durable=True))
+                self.assertTrue(main._state_load_failed)
+                self.assertFalse(main._save_state_sync(durable=True))
+                self.assertEqual(state_store.load(self.path),before)
+                with self.assertRaises(state_store.SnapshotConflict):
+                    state_store.RemovalCheckpoint(self.path).verify(before)
 
     def sample(self, seconds):
         self.record["viewer_samples"].append({
