@@ -42,3 +42,33 @@ of zero is not an admission barrier; accepted but unread requests and diagnostic
 activity are not counted. Operator-controlled admission closure and verified
 quiescence are still prerequisites. No blocked filesystem call is cancelled
 by this reporting change.
+
+
+## Optional proof identity (not a lease or cloud attestation)
+
+A current worker responds to `proof_identity: true` on ping and successful
+proof operations with exactly `schema: 1`, the 32-character lowercase hex
+process instance, and a nonnegative integer proof epoch. Ordinary requests
+retain their legacy reply shapes. A negative local/metadata verification
+revokes all three playback caches, even when returned as an ordinary false
+result. Positive proofs and opted-in ping replies are fenced after serialization.
+
+The application requests identities for playback ranges, final full/quick
+local-eviction verification and explicit receipt checks. It rejects malformed
+identities, changed instances/epochs, and missing or mixed identities after
+one is observed. A bounded ping rechecks the proof before delivery of each
+buffered range and before final receipt/eviction admission; receipt, policy,
+ownership and elapsed-time checks still apply. Full eviction retains its
+durable checksum-required marker until the final proof set passes.
+
+An all-absent response sequence still permits the previous legacy protocol
+for backward compatibility. A historical worker cannot supply the
+cross-process revocation fence, so the stronger guarantee requires the
+matching reviewed worker. The ping is a sampled fence, not an atomic lease
+across processes, durable state fsync, unlink, or socket send. Bytes already
+sent cannot be revoked; a mutation after the last sample remains possible.
+The extra local IPC round trip per range is deliberate and not a throughput
+improvement claim. No provider durability, encryption, or cloud-deletion
+authorization follows from a proof identity. Production rollout and rollback
+must separately reconcile pending proofs and independently verify loaded
+worker identity; no new diagnostic operation is sent to a legacy worker.

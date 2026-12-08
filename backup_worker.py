@@ -28,7 +28,7 @@ MAX_RESPONSE = 20 * 1024 * 1024
 REQUEST_READ_TIMEOUT = 30
 BUSY_REPLY_TIMEOUT = .1
 PLAYBACK_REPLY_TIMEOUT = 5
-PROOF_OPERATIONS = frozenset(('check_fast','sync','sync_fast','sync_reuse',
+PROOF_OPERATIONS = frozenset(('check_fast','check_local','check_metadata','sync','sync_fast','sync_reuse',
                               'sync_metadata','sync_metadata_fast','replicate',
                               'catalog_record','catalog_record_fast','restore'))
 BROWSE_SCAN_LIMIT = 10000
@@ -1317,6 +1317,9 @@ class BackupWorker:
             epoch=self.proof_snapshot()
             try:
                 result=self._execute(req)
+                if result.get('verified') is False:
+                    self.invalidate_playback_proofs()
+                    return result
                 self.require_proof_epoch(epoch)
                 return result
             except BaseException:
@@ -1734,6 +1737,12 @@ class Handler(socketserver.StreamRequestHandler):
                         self.staging_admitted=True
                     result=self.server.worker.execute(req)
                 finally: self.server.transfer_lock.release()
+            if req.get('proof_identity') is True:
+                if req.get('op')=='ping':
+                    proof_epoch=self.server.worker.proof_snapshot()
+                    result['proof_identity']={'schema':1,'instance':WORKER_INSTANCE,'epoch':proof_epoch}
+                elif proof_epoch is not None and result.get('verified') is not False:
+                    result['proof_identity']={'schema':1,'instance':WORKER_INSTANCE,'epoch':proof_epoch}
             response={'ok':True,**result}
         except (ValueError,KeyError,TypeError,RuntimeError,OSError,subprocess.TimeoutExpired,RecursionError) as exc:
             response={'ok':False,'error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else 'Backup operation failed'}

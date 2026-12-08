@@ -179,6 +179,61 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls),2)
         self.assertEqual([x['destination_identity']['inode'] for x in calls],[2,2])
 
+    async def test_buffered_backup_range_rejects_revoked_or_restarted_worker(self):
+        from types import SimpleNamespace
+        import base64
+        ref={'destination':'/mnt/fixture','bytes':4}
+        rec={'id':'r','status':'completed','filename':'fixture.mp4','backup':ref}
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        for changed in ({**ticket,'epoch':4},{**ticket,'instance':'2'*32},None):
+            with self.subTest(changed=changed):
+                async def call(op,**kw):
+                    if op=='read_range':return {'data':base64.b64encode(b'abcd').decode(),'proof_identity':ticket}
+                    self.assertEqual(op,'ping')
+                    return {'proof_identity':changed} if changed is not None else {}
+                with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}),patch.object(main,'call_backup',side_effect=call):
+                    response=await main._backup_preview(rec,SimpleNamespace(headers={}))
+                    with self.assertRaisesRegex(RuntimeError,'proof'):
+                        await anext(response.body_iterator)
+
+    async def test_worker_proof_stays_bound_across_delivered_chunks(self):
+        from types import SimpleNamespace
+        import base64
+        ref={'destination':'/mnt/fixture','bytes':512*1024+4}
+        rec={'id':'r','status':'completed','filename':'fixture.mp4','backup':ref}
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        for mode in ('current','missing','restart','revoked_after_read'):
+            with self.subTest(mode=mode):
+                pings=[]
+                async def call(op,**kw):
+                    self.assertIs(kw.get('proof_identity'),True)
+                    if op=='ping':
+                        pings.append(op)
+                        return {'proof_identity':{**ticket,'epoch':4} if mode=='revoked_after_read' and len(pings)==2 else ticket}
+                    self.assertEqual(op,'read_range')
+                    result={'data':base64.b64encode(b'x'*kw['count']).decode(),'proof_identity':ticket}
+                    if kw['offset'] and mode=='missing':result.pop('proof_identity')
+                    if kw['offset'] and mode=='restart':result['proof_identity']={**ticket,'instance':'2'*32}
+                    return result
+                with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}),patch.object(main,'call_backup',side_effect=call):
+                    response=await main._backup_preview(rec,SimpleNamespace(headers={}))
+                    self.assertEqual(len(await anext(response.body_iterator)),512*1024)
+                    if mode=='current':
+                        self.assertEqual(await anext(response.body_iterator),b'xxxx')
+                        with self.assertRaises(StopAsyncIteration):await anext(response.body_iterator)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,'proof'):await anext(response.body_iterator)
+                self.assertEqual(len(pings),2 if mode in ('current','revoked_after_read') else 1)
+
+    def test_worker_proof_identity_strict_types(self):
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        self.assertEqual(main._worker_proof_identity({'proof_identity':ticket}),ticket)
+        self.assertIsNone(main._worker_proof_identity({}))
+        for bad in (None,{},dict(ticket,schema=True),dict(ticket,epoch=True),dict(ticket,epoch=-1),
+                    dict(ticket,epoch=1.0),dict(ticket,instance='g'*32),dict(ticket,extra=0)):
+            with self.subTest(bad=bad),self.assertRaisesRegex(RuntimeError,'proof'):
+                main._worker_proof_identity({'proof_identity':bad})
+
     async def test_buffered_backup_range_cannot_wait_indefinitely_before_delivery(self):
         from types import SimpleNamespace
         import base64

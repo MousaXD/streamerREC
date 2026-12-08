@@ -470,6 +470,44 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 self.assertIn('invalidated',result['error'])
             finally:server.shutdown();thread.join(3)
 
+    def test_opt_in_proof_identity_socket_revocation_and_legacy_shape(self):
+        import threading
+        import socket
+        from backup_worker import BoundedBackupServer,Handler,WORKER_INSTANCE
+        sock=self.control/'proof-identity.sock'
+        def request(op,**kw):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                client.settimeout(3);client.connect(str(sock))
+                client.sendall(json.dumps(dict(op=op,**kw)).encode()+b'\n')
+                with client.makefile('rb') as stream:return json.loads(stream.readline())
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch.object(self.worker,'read_range',return_value={'data':'fixture'}),
+              patch.object(self.worker,'_execute',return_value={'verified':False})):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                old=request('ping')
+                self.assertNotIn('proof_identity',old)
+                before=request('ping',proof_identity=True)['proof_identity']
+                self.assertEqual(before,{'schema':1,'instance':WORKER_INSTANCE,'epoch':self.worker.proof_snapshot()})
+                self.assertEqual(request('read_range',ref={},offset=0,count=1),{'ok':True,'data':'fixture'})
+                self.assertEqual(request('read_range',ref={},offset=0,count=1,proof_identity=True),
+                                 {'ok':True,'data':'fixture','proof_identity':before})
+                negative=request('check_metadata',proof_identity=True)
+                self.assertEqual(negative,{'ok':True,'verified':False})
+                after=request('ping',proof_identity=True)['proof_identity']
+                self.assertEqual(after,{**before,'epoch':before['epoch']+1})
+                original=json.dumps
+                def dumps(value,*args,**kwargs):
+                    raw=original(value,*args,**kwargs)
+                    if isinstance(value,dict) and value.get('ok') and 'proof_identity' in value:
+                        self.worker.invalidate_playback_proofs()
+                    return raw
+                with patch('backup_worker.json.dumps',side_effect=dumps):
+                    late=request('ping',proof_identity=True)
+                self.assertFalse(late['ok']);self.assertNotIn('proof_identity',late)
+            finally:server.shutdown();thread.join(3)
+
     def test_rclone_stdout_limit_and_deadline(self):
         import sys
         tool=self.base/'rclone-fixture'
@@ -973,6 +1011,22 @@ class FastMountedPlaybackTests(unittest.TestCase):
             return True
         with patch.object(self.worker,'_verify_target',side_effect=verify):
             self.assertFalse(self.worker.verify(self.ref))
+
+    def test_explicit_local_and_metadata_negative_revoke_all_proofs(self):
+        source=self.source/'negative.mp4';source.write_bytes(b'foreign bytes')
+        for op in ('check_local','check_metadata'):
+            with self.subTest(op=op):
+                self.worker.read_range(self.ref,0,1)
+                self.worker.read_range_fast(self.ref,0,1)
+                self.worker.remote_cache[('fixture',)]=100.
+                before=self.worker.proof_snapshot()
+                result=self.worker.execute({'op':op,'ref':self.ref,'source':source.name,
+                                            'metadata':{'id':'changed','platform':'TikTok'}})
+                self.assertIs(result['verified'],False)
+                self.assertGreater(self.worker.proof_snapshot(),before)
+                self.assertFalse(self.worker.playback_cache)
+                self.assertFalse(self.worker.fast_metadata_cache)
+                self.assertFalse(self.worker.remote_cache)
 
     def test_failed_preflight_revokes_all_warmed_proofs(self):
         self.worker.read_range(self.ref,0,1)

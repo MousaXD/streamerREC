@@ -1922,17 +1922,48 @@ def _space_available(extra=0):
         return False
 
 
+async def _finish_owned_task(task, *, propagate_cancel=False):
+    """Do not abandon an acquisition or reap task on repeated cancellation."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled and propagate_cancel:
+        raise asyncio.CancelledError
+    return result
+
+
+async def _kill_media_process(proc):
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await _finish_owned_task(asyncio.create_task(proc.wait()), propagate_cancel=True)
+
+
+async def _spawn_media_process(*args, **kwargs):
+    task = asyncio.create_task(asyncio.create_subprocess_exec(*args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            proc = await _finish_owned_task(task)
+        except OSError:
+            raise asyncio.CancelledError from None
+        await _kill_media_process(proc)
+        raise
+
+
 async def _wait_media_process(proc, timeout):
     """Always terminate and reap a timed-out or cancelled FFmpeg child."""
     try:
         return await asyncio.wait_for(proc.wait(), timeout=timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError):
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.wait()
+        await _kill_media_process(proc)
         raise
 
 
@@ -2462,7 +2493,7 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *,
             if faststart:
                 cmd += ["-movflags", "+faststart"]
             cmd += ["-threads", threads, str(output)]
-            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            proc = await _spawn_media_process(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             await _wait_media_process(proc, REMUX_TIMEOUT)
             info = _capture_file_info(output)
             if proc.returncode == 0 and info:
@@ -3187,6 +3218,22 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             rec["bytes"] = info[1]
             original = (source, identity)
             _save_state_sync(durable=True)
+
+            async def finalize_remux(*args, **kwargs):
+                try:
+                    return await _remux_owned_capture(*args, **kwargs)
+                except asyncio.CancelledError:
+                    # Capture child has been reaped; retain the original
+                    # private index, journal and any unresolved partial output.
+                    rec["stopping"] = True
+                    current_channel = channels.get(rec.get("channel_id"), {})
+                    if current_channel.get("recording_id") == rec_id:
+                        current_channel.update(recording_id=None, is_live=False, viewer_count=None)
+                        current_channel.pop("capture_engine", None)
+                        current_channel.pop("engine_checked_at", None)
+                    _save_state_sync(durable=True)
+                    raise
+
             target_fmt = fmt.lower() if fmt.lower() in ("mp4", "mkv", "ts") else "ts"
             streamlink_capture = capture_engine == "streamlink"
             native = platform == "bigo" or streamlink_capture
@@ -3199,7 +3246,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                         rec["log"].append("[StreamRec] Disk reserve prevented remux; keeping original FLV")
                 else:
                     attempted_mp4 = suffix.lower() == ".mp4"
-                    remuxed = await _remux_owned_capture(
+                    remuxed = await finalize_remux(
                         source, identity, workspace, suffix, ffmpeg_threads,
                         faststart=attempted_mp4, preserve_avc_config=streamlink_capture)
                     if remuxed:
@@ -3215,7 +3262,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 # Convert Streamlink directly from FLV so an intermediate TS
                 # container cannot change the starting video timestamps.
                 conversion_source, conversion_identity = original if streamlink_capture else (source, identity)
-                converted = await _remux_owned_capture(
+                converted = await finalize_remux(
                     conversion_source, conversion_identity, workspace, ".mp4", ffmpeg_threads,
                     faststart=True, preserve_avc_config=streamlink_capture)
                 if converted:
@@ -5110,6 +5157,27 @@ def _preview_byte_range(header, size, *, cap_explicit=False, open_cap=PREVIEW_RA
     return start, end
 
 
+def _worker_proof_identity(result):
+    """Absent means a legacy worker; present but malformed is never legacy."""
+    if "proof_identity" not in result:
+        return None
+    value = result["proof_identity"]
+    if (not isinstance(value, dict) or set(value) != {"schema", "instance", "epoch"}
+            or type(value["schema"]) is not int or value["schema"] != 1
+            or not isinstance(value["instance"], str) or len(value["instance"]) != 32
+            or any(c not in "0123456789abcdef" for c in value["instance"])
+            or type(value["epoch"]) is not int or value["epoch"] < 0):
+        raise RuntimeError("Invalid worker proof identity")
+    return dict(value)
+
+
+async def _require_worker_proof(identity):
+    if identity is not None:
+        current = _worker_proof_identity(await call_backup("ping", timeout=2, proof_identity=True))
+        if current != identity:
+            raise RuntimeError("Backup worker proof revoked or worker restarted")
+
+
 async def _backup_preview(rec, request):
     import copy
     ref = rec.get("backup")
@@ -5143,13 +5211,16 @@ async def _backup_preview(rec, request):
     busy_errors = {"Backup playback busy; retry", "Backup worker busy",
                    "Backup worker busy; retry after current operation"}
     retries = iter((0.5, 1.5))
+    identity = None
+    identity_seen = False
 
     async def read(offset, count):
+        nonlocal identity, identity_seen
         op = "read_range_fast" if mode == "mounted_quick" else "read_range"
         while True:
             require_current()
             try:
-                data = await call_backup(op, timeout=300, ref=expected_ref, offset=offset, count=count)
+                data = await call_backup(op, timeout=300, ref=expected_ref, offset=offset, count=count, proof_identity=True)
                 break
             except RuntimeError as exc:
                 if str(exc) not in busy_errors:
@@ -5160,6 +5231,10 @@ async def _backup_preview(rec, request):
                 require_current()
                 await asyncio.sleep(delay)
         require_current()
+        current = _worker_proof_identity(data) if isinstance(data, dict) else None
+        if identity_seen and current != identity:
+            raise RuntimeError("Backup worker proof changed during playback")
+        identity, identity_seen = current, True
         # Reject malformed or oversized replies before allocating decoded media.
         encoded = data.get("data") if isinstance(data, dict) else None
         if not isinstance(encoded, str) or len(encoded) != 4*((count+2)//3) or not encoded.isascii():
@@ -5179,10 +5254,19 @@ async def _backup_preview(rec, request):
         require_current()
         if time.monotonic()>=first_delivery_deadline:
             raise RuntimeError("Buffered backup range expired before delivery; retry")
+        await _require_worker_proof(identity)
+        require_current()
+        if time.monotonic()>=first_delivery_deadline:
+            raise RuntimeError("Buffered backup range expired before delivery; retry")
         yield first_data
         offset=start+len(first_data)
         while offset <= end:
             raw=await read(offset,min(read_size,end-offset+1))
+            delivery_deadline = time.monotonic() + 5
+            await _require_worker_proof(identity)
+            require_current()
+            if time.monotonic() >= delivery_deadline:
+                raise RuntimeError("Buffered backup range expired before delivery; retry")
             yield raw
             offset+=len(raw)
     suffix=Path(rec.get("filename") or "").suffix.lower()
@@ -5479,7 +5563,9 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
             if (recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local()
                     or not initial_receipts_current() or not config_current() or _backup_metadata(rec)!=metadata):
                 raise RuntimeError("Recording or policy changed during check")
-        updated = (await call_backup("check_fast", timeout=120, ref=candidate)).get("ref")
+        proof_result = await call_backup("check_fast", timeout=120, ref=candidate, proof_identity=True)
+        updated = proof_result.get("ref")
+        identity = _worker_proof_identity(proof_result)
         check_owner()
         if (not _receipt_proof_mode(updated,True) or any(updated.get(k)!=candidate.get(k) for k in
                 ("destination","destination_identity","media","md5","bytes","metadata","metadata_md5","metadata_bytes","signature"))
@@ -5487,6 +5573,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
             raise RuntimeError("Backup receipt changed during check")
         if local and not await _check_local_receipt(local, initial_ref, metadata):
             raise RuntimeError("Local media differs or could not be verified; sync required")
+        await _require_worker_proof(identity)
         check_owner()
         publish(updated)
         return
@@ -5507,7 +5594,9 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
             raise EvictionPolicyChanged("Recording or backup changed; local media retained", stop=False)
         # Refresh remote evidence after potentially lengthy local hashing.
         proof_started = time.monotonic()
-        updated = (await call_backup("check_fast", timeout=120, ref=initial_ref)).get("ref")
+        proof_result = await call_backup("check_fast", timeout=120, ref=initial_ref, proof_identity=True)
+        updated = proof_result.get("ref")
+        await _require_worker_proof(_worker_proof_identity(proof_result))
         _check_eviction_policy(rec, eviction_job)
         if (recordings.get(rid) is not rec or not _quick_removal_ready(rec)
                 or not same_local() or _backup_metadata(rec) != metadata
@@ -5675,20 +5764,32 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
             if not _save_state_sync(durable=True):
                 raise RuntimeError("Could not persist verification admission; local media retained")
             proof_started = time.monotonic()
+            identity = None
+            identity_seen = False
             for proof in required:
                 check_receipts()
                 if time.monotonic()-proof_started >= 300:
                     raise RuntimeError("Backup proof window expired; local media retained")
                 if (not proof or any(proof.get(k) != expected_primary.get(k) for k in
-                        ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))
-                        or (await call_backup("verify", timeout=240, ref=proof)).get("verified") is not True):
+                        ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))):
                     raise RuntimeError("Backup verification failed; local media retained")
+                verified = await call_backup("verify", timeout=240, ref=proof, proof_identity=True)
+                if verified.get("verified") is not True:
+                    raise RuntimeError("Backup verification failed; local media retained")
+                current = _worker_proof_identity(verified)
+                if identity_seen and current != identity:
+                    raise RuntimeError("Backup worker proof changed during eviction verification")
+                identity, identity_seen = current, True
                 check_receipts()
+            await _require_worker_proof(identity)
+            check_receipts()
             _check_eviction_policy(rec, eviction_job)
             if recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local() or _backup_signature(local) != result["signature"]:
                 raise RuntimeError("Recording changed; local media retained")
             if _backup_metadata(rec) != metadata:
                 raise RuntimeError("Recording metadata changed; sync again before removing the local file")
+            if time.monotonic()-proof_started >= 300:
+                raise RuntimeError("Backup proof window expired; local media retained")
             _commit_receipt_state(rec,lambda:rec.pop("backup_checksum_required",None))
             if not _state_export_current:
                 raise RuntimeError("JSON rollback export unavailable; local media retained")
@@ -5755,26 +5856,42 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
                     or rec.get("backup_copies", []) != expected_copies
                     or not config_current() or _mirror_targets() != targets or _backup_metadata(rec) != metadata):
                 raise RuntimeError("Recording changed during verification")
-        if (await call_backup("verify", timeout=240, ref=expected_ref)).get("verified") is not True:
+        verified = await call_backup("verify", timeout=240, ref=expected_ref, proof_identity=True)
+        if verified.get("verified") is not True:
             raise RuntimeError("Backup media or metadata could not be verified")
+        identity = _worker_proof_identity(verified)
+
+        def check_proof(result):
+            if _worker_proof_identity(result) != identity:
+                raise RuntimeError("Backup worker proof changed during verification")
+
         check_owner()
         if local and action == "check":
             # Remote verification alone is insufficient: verify local bytes too.
-            check = await call_backup("check_local", timeout=900, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), ref=expected_ref, metadata=metadata)
+            check = await call_backup("check_local", timeout=900, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), ref=expected_ref, metadata=metadata, proof_identity=True)
             if check.get("verified") is not True:
                 raise RuntimeError("Local media or metadata differs; sync required")
-        if not local and (await call_backup("check_metadata", ref=expected_ref, metadata=metadata)).get("verified") is not True:
-            raise RuntimeError("Recording metadata differs; sync required")
+            check_proof(check)
+        if not local:
+            check = await call_backup("check_metadata", ref=expected_ref, metadata=metadata, proof_identity=True)
+            if check.get("verified") is not True:
+                raise RuntimeError("Recording metadata differs; sync required")
+            check_proof(check)
         check_owner()
         checked_targets = []
         for target in targets:
             mirror = _mirror_receipt(rec,target)
             if (not mirror or any(mirror.get(k) != expected_ref.get(k) for k in
-                    ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))
-                    or (await call_backup("verify",timeout=240,ref=deepcopy(mirror))).get("verified") is not True):
+                    ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))):
                 raise RuntimeError("Secondary backup is missing, outdated or unavailable")
+            checked = await call_backup("verify",timeout=240,ref=deepcopy(mirror),proof_identity=True)
+            if checked.get("verified") is not True:
+                raise RuntimeError("Secondary backup is missing, outdated or unavailable")
+            check_proof(checked)
             check_owner()
             checked_targets.append(target)
+        await _require_worker_proof(identity)
+        check_owner()
         # Replace rather than mutate existing receipts. Playback in flight
         # must observe the replacement, and a failed commit restores old proof.
         def update():
@@ -7777,7 +7894,7 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
             if not _space_available(src_path.stat().st_size):
                 raise HTTPException(507, "Insufficient space for clip")
             # Fast stream-copy cut without re-encoding
-            proc = await asyncio.create_subprocess_exec(
+            proc = await _spawn_media_process(
                 "ffmpeg", "-nostdin", "-n", "-protocol_whitelist", "file",
                 "-format_whitelist", "mov,matroska,webm,mpegts,flv,mp3,aac,ogg,wav",
                 "-ss", str(req.start_time), "-i", str(src_path),

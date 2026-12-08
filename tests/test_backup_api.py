@@ -37,6 +37,40 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         detail=await main.account_recordings(a['id']);self.assertFalse(detail['recordings'][0]['local_available']);self.assertEqual(detail['recordings'][0]['backup_status'],'backup_only')
         with self.assertRaises(main.HTTPException):await main.delete_recording('r1')
 
+    async def test_full_eviction_rejects_worker_restart_or_revocation_after_verification(self):
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        async def call(op,**kw):
+            if op=='sync':return self.result
+            if op=='verify':return {'verified':True,'proof_identity':ticket}
+            self.assertEqual(op,'ping')
+            return {'proof_identity':{**ticket,'epoch':4}}
+        with patch.object(main,'call_backup',side_effect=call):
+            with self.assertRaisesRegex(RuntimeError,'proof'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertTrue(self.media.exists())
+
+    async def test_full_eviction_accepts_current_worker_proof(self):
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True,'proof_identity':ticket},{'proof_identity':ticket}])) as call:
+            await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertFalse(self.media.exists())
+        self.assertNotIn('backup_checksum_required',self.rec)
+        self.assertEqual([c.args[0] for c in call.await_args_list],['sync','verify','ping'])
+
+    async def test_explicit_check_does_not_publish_mixed_worker_proofs(self):
+        self.rec['backup']=self.ref
+        original=self.rec['backup']
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        for changed in ({**ticket,'instance':'2'*32},None):
+            with self.subTest(changed=changed):
+                local={'verified':True}
+                if changed is not None:local['proof_identity']=changed
+                with patch.object(main,'call_backup',AsyncMock(side_effect=[{'verified':True,'proof_identity':ticket},local])):
+                    with self.assertRaisesRegex(RuntimeError,'proof'):
+                        await main._backup_one(self.rec,'gdrive:fixture','check')
+                self.assertIs(self.rec['backup'],original)
+                self.assertTrue(self.media.exists())
+
     async def test_nested_destination_receipt_is_reused_without_video_copy(self):
         root='/mnt/vault/rec'; nested=root+'/StreamRec'; identity={'device':1,'inode':2}
         main.settings.update(backup_destination=root,backup_destination_identity={'device':1,'inode':1},

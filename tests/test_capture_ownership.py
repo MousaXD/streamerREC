@@ -430,6 +430,109 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result);self.assertEqual(original.read_bytes(),b'owned')
         self.assertEqual(conflicts[0].read_bytes(),b'unrelated')
 
+    async def test_cancelled_remux_spawn_and_reap_keep_original_owned(self):
+        workspace=self.media_root/'workspace';workspace.mkdir()
+        original=workspace/'fixture.ts';original.write_bytes(b'owned')
+        identity=main._capture_file_info(original)[0]
+        entered=asyncio.Event();spawn_release=asyncio.Event();killed=asyncio.Event();reap_release=asyncio.Event()
+        proc=FixtureProcess();proc.returncode=None
+        def kill():killed.set()
+        proc.kill=kill
+        async def wait():
+            await reap_release.wait();proc.returncode=-9;return -9
+        proc.wait=wait
+        async def spawn(*cmd,**kwargs):
+            Path(cmd[-1]).write_bytes(b'partial remux')
+            entered.set();await spawn_release.wait();return proc
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn),patch.object(main,'_space_available',return_value=True):
+            task=asyncio.create_task(main._remux_owned_capture(original,identity,workspace,'.mp4','1'))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                task.cancel();await asyncio.sleep(0);await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                spawn_release.set();await asyncio.wait_for(killed.wait(),2)
+                task.cancel();await asyncio.sleep(0);await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                reap_release.set()
+                with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+            finally:
+                spawn_release.set();reap_release.set()
+                if not task.done():task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertEqual(original.read_bytes(),b'owned')
+        self.assertEqual(proc.returncode,-9)
+        self.assertEqual([p.read_bytes() for p in workspace.glob('.remux-*/*.mp4')],[b'partial remux'])
+
+    async def test_real_auxiliary_child_is_reaped_when_spawn_handle_is_delayed(self):
+        import sys
+        entered=asyncio.Event();release=asyncio.Event()
+        actual_spawn=asyncio.create_subprocess_exec
+        owned=[]
+        async def delayed(*args,**kw):
+            proc=await actual_spawn(*args,**kw)
+            owned.append(proc);entered.set()
+            await release.wait()
+            return proc
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=delayed):
+            task=asyncio.create_task(main._spawn_media_process(sys.executable,'-c','import time; time.sleep(30)',
+                stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL))
+            try:
+                await asyncio.wait_for(entered.wait(),5)
+                task.cancel();await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,5)
+                self.assertIsNotNone(owned[0].returncode)
+            finally:
+                release.set()
+                if not task.done():task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+                for proc in owned:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await asyncio.wait_for(proc.wait(),5)
+
+    async def test_cancel_after_media_timeout_waits_for_reap_and_propagates(self):
+        entered=asyncio.Event();release=asyncio.Event()
+        proc=FixtureProcess();proc.returncode=None
+        proc.kill=lambda:entered.set()
+        async def wait():
+            await release.wait();proc.returncode=-9;return -9
+        proc.wait=wait
+        task=asyncio.create_task(main._wait_media_process(proc,0))
+        try:
+            await asyncio.wait_for(entered.wait(),2)
+            task.cancel();await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+            self.assertEqual(proc.returncode,-9)
+        finally:
+            release.set()
+            if not task.done():task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+    async def test_cancelled_finalizer_remux_releases_channel_and_preserves_original(self):
+        rec=self.record('cancel-final-remux')
+        entered=asyncio.Event()
+        async def spawn(*cmd,**kwargs):
+            self.output(cmd).write_bytes(b'owned original')
+            return FixtureProcess()
+        async def remux(*args,**kwargs):
+            entered.set();await asyncio.Future()
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn),patch.object(main,'_space_available',return_value=True),patch.object(main,'_remux_owned_capture',side_effect=remux):
+            task=asyncio.create_task(main.run_recording(rec['id']))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+            finally:
+                if not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
+        self.assertIsNone(self.channels[rec['id']]['recording_id'])
+        self.assertNotIn('pid',rec)
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned original')
+        self.assertFalse(main._recording_finalizing(rec['id'],rec))
+
     async def test_remux_rechecks_space_without_discarding_source(self):
         workspace=self.media_root/'workspace';workspace.mkdir()
         original=workspace/'fixture.ts';original.write_bytes(b'owned')
