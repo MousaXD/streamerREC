@@ -448,7 +448,10 @@ def osv_query(queries, *, fetch=None):
                         or result.get('next_page_token', '') != ''):
                     raise ValueError('Incomplete advisory page')
                 vulns = result.get('vulns', [])
-                if not isinstance(vulns, list) or any(not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', v['id']) for v in vulns):
+                if (not isinstance(vulns,list) or any(not isinstance(v,dict) or not set(v)<={'id','modified'}
+                        or type(v.get('id')) is not str or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',v['id'])
+                        or ('modified' in v and (type(v['modified']) is not str or not 0<len(v['modified'])<=64))
+                        for v in vulns) or len({v['id'] for v in vulns})!=len(vulns)):
                     raise ValueError('Invalid advisory response')
                 if vulns:
                     pending.append({'ecosystem': ecosystem, 'name': name, 'version': version,

@@ -61,6 +61,17 @@ class ReleaseEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):gate.load_bundle(self.reviewed,REVISION)
         self.assertEqual(first.read_bytes(),raw)
 
+    def test_strict_inventory_rejects_noncanonical_advisory_and_digest_types(self):
+        row=report('recorder')
+        for fault in ('advisory','digest'):
+            altered=copy.deepcopy(row)
+            if fault=='advisory':
+                altered['osv']['matches']=[{'ecosystem':'Debian:13','name':'fixture','version':'1','advisories':['bad\nlog']}]
+            else:
+                altered['verified_file_sha256']['/app/main.py']=int('1'*64)
+            with self.subTest(fault=fault),self.assertRaises(ValueError):
+                gate.validate(altered,'recorder',REVISION)
+
     def test_same_observations_different_label_image_ids(self):
         result = self.compare()
         self.assertEqual(result['reviewed_inventory_sha256'], self.digest)

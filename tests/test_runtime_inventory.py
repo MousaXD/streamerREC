@@ -123,6 +123,14 @@ class RuntimeInventoryTests(unittest.TestCase):
                 self.assertEqual((report['checked'],report['complete']),(0,False))
         self.assertTrue(audit.osv_query(queries,fetch=lambda _: {'results':[{'next_page_token':'','vulns':[]}]})['complete'])
 
+    def test_nested_advisory_error_or_duplicate_identity_refuses_batch(self):
+        queries=[('PyPI','fixture','1')]
+        for vulns in ([{'id':'FIXTURE-1','error':{'code':503}}],[{'id':'FIXTURE-1'},{'id':'FIXTURE-1'}]):
+            with self.subTest(vulns=vulns):
+                row=audit.osv_query(queries,fetch=lambda _: {'results':[{'vulns':vulns}]})
+                self.assertEqual((row['checked'],row['complete']),(0,False))
+        self.assertTrue(audit.osv_query(queries,fetch=lambda _: {'results':[{'vulns':[{'id':'FIXTURE-1','modified':'2026-01-01T00:00:00Z'}]}]})['complete'])
+
     def test_transient_advisory_failure_retries_without_double_counting(self):
         from urllib.error import HTTPError
         queries=[('PyPI',f'fixture-{i:02}','1') for i in range(51)]

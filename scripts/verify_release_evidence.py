@@ -125,7 +125,7 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
                 'ingress': {'/app/ingress.py'}, 'egress': {'/etc/squid/squid.conf'},
                 'signer': {'/usr/local/bin/ttl-live-api'}}[kind]
     if (not isinstance(files, dict) or not required <= set(files)
-            or any(not HASH.fullmatch(str(v)) for v in files.values())):
+            or any(type(v) is not str or not HASH.fullmatch(v) for v in files.values())):
         raise ValueError('Missing verified file identity')
     if 'curl_content_policy' in row or ((require_curl_policy or require_fixed_native_zstd) and kind == 'recorder'):
         policy = row.get('curl_content_policy')
@@ -214,7 +214,7 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
         ident = tuple(match[k] for k in ('ecosystem', 'name', 'version'))
         ids = match['advisories']
         if (ident not in identities or ident in matched or not isinstance(ids, list) or not ids
-                or any(not isinstance(v, str) or not v for v in ids) or len(set(ids)) != len(ids)):
+                or any(type(v) is not str or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',v) for v in ids) or len(set(ids)) != len(ids)):
             raise ValueError('Invalid advisory association')
         matched.add(ident)
 
