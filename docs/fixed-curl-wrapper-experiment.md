@@ -104,9 +104,11 @@ That actual imported extension passed a raw Curl round trip of 19008 bytes
 through a benign valid zstd-compressed, chunked loopback HTTP response, as well
 as the 33 HTTP containment checks. This establishes local same-toolchain
 binary repeatability, not reproducibility across builders, architectures or
-complete wheel/image packaging. The full application suite was executed
-with the preceding default-flag experimental extension, not the repeatability
-pair.
+complete wheel/image packaging. The first full application suite used the preceding default-flag experimental
+extension. A subsequent exact committed bdcce5c build reproduced the same
+deterministic extension hash and reran the entire suite: 1042 executed, 1004
+passed, 38 unchanged environment skips, zero failures/errors, 105.376 seconds.
+The audit report records the independent verification.
 
 The official stable Python wrapper has not yet been shown to be upstream
 supported against 2.4.2. A separately reviewed canonical builder, exact wheel
