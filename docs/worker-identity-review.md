@@ -310,3 +310,25 @@ rolled-back local chain and a local suffix that the supplied current anchor
 does not confirm. The caller must establish authentication, monotonicity and
 freshness; this local comparison installs no protected external authority.
 Neither a prefix nor an exact tip is deletion authorization.
+
+### Shared local names and committed removal policy
+
+Verified eviction, ordinary deletion and restore publication now reject another
+indexed recording claiming the same normalized pathname. The final SQLite writer
+fence examines other committed path values, including escaped JSON keys. Verified
+eviction also checks the rollback export for competing names and the exact
+selected backup/removal settings, including absent keys, and rejects multiply
+linked media at admission and the final inode sample. Restore does not acquire
+exclusive ownership merely because its target is absent. These scans are
+linear in index size and confined to destructive or publishing operations, not
+playback ranges. Lexical normalization is not a complete filesystem alias
+detector; a hostile same-UID process and races after the last sample remain
+outside the guarantee. Failure after unlink or publication requires
+reconciliation, not an assertion that local media was retained.
+
+Queued sync of an existing receipt now preserves its durable invalidation until
+primary, migration and mirror positive proofs agree on one worker ticket and
+a final post-publication sample succeeds. A failed mirror verification may
+invalidate the generation, making a subsequent successful copy insufficient
+until retry/check. All-absent legacy tickets remain compatible; mixed tickets
+fail closed. No lease or remote deletion authority is created.

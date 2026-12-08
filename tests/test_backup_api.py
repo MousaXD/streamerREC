@@ -398,6 +398,89 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertEqual(pings,2)
         self.assertEqual(self.media.read_bytes(),b'fixture media')
 
+    async def test_verified_eviction_refuses_shared_indexed_path(self):
+        main.recordings['other']={**self.rec,'id':'other'}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])) as worker:
+            with self.assertRaisesRegex(RuntimeError,'shared'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        worker.assert_not_awaited()
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    @unittest.skipUnless(main.os.name=='posix','hardlink fixture')
+    async def test_verified_eviction_refuses_multiple_links(self):
+        alias=self.root/'other.mp4';main.os.link(self.media,alias)
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])) as worker:
+            with self.assertRaisesRegex(RuntimeError,'private regular file'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        worker.assert_not_awaited()
+        self.assertEqual(self.media.read_bytes(),alias.read_bytes())
+
+    async def test_final_eviction_refuses_committed_policy_change_at_same_revision(self):
+        import sqlite3
+        original=main._require_removal_export
+        def conflict(*args):
+            original(*args)
+            with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                db.execute("UPDATE entities SET payload=? WHERE kind='settings' AND id='backup_destination'",
+                           (json.dumps('different:fixture'),))
+        with patch.object(main,'_require_removal_export',side_effect=conflict), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+            with self.assertRaisesRegex(RuntimeError,'Committed removal evidence'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+        self.assertEqual(state_store.load(main.STATE_FILE)['settings']['backup_destination'],'different:fixture')
+        self.assertTrue(main._state_load_failed)
+
+    async def test_final_eviction_refuses_late_committed_path_alias(self):
+        import sqlite3
+        original=main._require_removal_export
+        def conflict(*args):
+            original(*args)
+            with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                db.execute("INSERT INTO entities(kind,id,payload) VALUES('recordings','other',?)",
+                           (json.dumps({'id':'other','filepath':str(self.media)}),))
+        with patch.object(main,'_require_removal_export',side_effect=conflict), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+            with self.assertRaisesRegex(RuntimeError,'Committed removal evidence'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+        self.assertIn('other',state_store.load(main.STATE_FILE)['recordings'])
+        self.assertTrue(main._state_load_failed)
+
+    async def test_final_eviction_refuses_shared_rollback_path(self):
+        import io
+        original=state_store.write_snapshot_json
+        def conflict(state_file,out,*,saved):
+            buf=io.StringIO();original(state_file,buf,saved=saved)
+            data=json.loads(buf.getvalue())
+            if data['recordings']['r1'].get('backup_removal',{}).get('phase')=='prepared':
+                data['recordings']['other']={'id':'other','filepath':str(self.media)}
+            json.dump(data,out)
+        with patch.object(state_store,'write_snapshot_json',side_effect=conflict), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+            with self.assertRaisesRegex(RuntimeError,'rollback export'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    async def test_queued_eviction_fsync_failure_does_not_claim_retained_media(self):
+        import stat
+        fsync=main.os.fsync
+        def fault(fd):
+            if not self.media.exists() and stat.S_ISDIR(main.os.fstat(fd).st_mode):
+                raise OSError('fixture removal sync failed')
+            return fsync(fd)
+        job={'id':'job','state':'running','action':'evict','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])), \
+             patch.object(main.os,'fsync',side_effect=fault):
+            await main._run_backup(job)
+        self.assertFalse(self.media.exists())
+        self.assertEqual(job['succeeded'],0)
+        self.assertNotIn('local media retained',job['failed']['r1'])
+        self.assertIn('reconciliation',job['failed']['r1'])
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_removal']['phase'],'prepared')
+
     async def test_final_eviction_refuses_same_revision_change_after_export_check(self):
         import sqlite3
         original=main._require_removal_export
@@ -1046,6 +1129,46 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertIsNone(main._backup_playback_policy(self.rec)[0])
         self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],self.ref)
 
+    async def test_sync_job_requires_one_current_primary_and_mirror_proof(self):
+        import copy
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        changed={**ticket,'epoch':4}
+        for fault in ('epoch','legacy','after_publication','success'):
+            with self.subTest(fault=fault):
+                self.rec['backup']=copy.deepcopy(self.ref)
+                self.rec['backup_copies']=[{**self.ref,'destination':'mirror:fixture'}]
+                self.rec.pop('backup_error',None);self.rec.pop('backup_checksum_required',None)
+                main.settings['backup_mirrors']=[{'destination':'mirror:fixture'}]
+                self.assertTrue(main._save_state_sync(durable=True))
+                job={'id':'job','state':'running','action':'sync','ids':['r1'],'done':0,
+                     'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+                current=ticket;pings=0
+                async def call(op,**kw):
+                    nonlocal current,pings
+                    if op=='sync':return {**self.result,'ref':copy.deepcopy(self.ref),'proof_identity':ticket}
+                    if op=='verify':
+                        if fault=='epoch':current=changed
+                        return {'verified':True,**({} if fault=='legacy' else {'proof_identity':current})}
+                    self.assertEqual(op,'ping');pings+=1
+                    if fault=='after_publication' and pings==3:current=changed
+                    return {'proof_identity':current}
+                with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+                     patch.object(main,'call_backup',side_effect=call):
+                    await main._run_backup(job)
+                saved=state_store.load(main.STATE_FILE)['recordings']['r1']
+                if fault=='success':
+                    self.assertEqual(job['succeeded'],1)
+                    self.assertNotIn('backup_error',saved)
+                    self.assertNotIn('backup_checksum_required',saved)
+                    self.assertEqual(pings,3)
+                else:
+                    self.assertEqual(job['succeeded'],0)
+                    self.assertIn('proof',job['failed']['r1'])
+                    self.assertTrue(saved.get('backup_error'))
+                    self.assertIs(saved.get('backup_checksum_required'),True)
+                    self.assertIsNone(main._backup_playback_policy(self.rec)[0])
+                self.assertEqual(self.media.read_bytes(),b'fixture media')
+
     async def test_sync_job_pending_marker_survives_primary_publication_and_mirror_cancellation(self):
         self.media.unlink();self.rec['backup']=self.ref
         main.settings['backup_mirrors']=[{'destination':'mirror:fixture'}]
@@ -1548,6 +1671,33 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
         self.assertFalse(list(stage.iterdir()))
 
+    async def test_restore_refuses_late_committed_path_alias(self):
+        import sqlite3
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir()
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        async def call(op,**kw):
+            if op=='ping':
+                with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                    db.execute("INSERT INTO entities(kind,id,payload) VALUES('recordings','other',?)",
+                               (json.dumps({'id':'other','filepath':str(self.media)}),))
+                return {'proof_identity':ticket}
+            p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True,'proof_identity':ticket}
+            self.assertEqual(op,'discard_stage');p.unlink();return {}
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'), \
+                 patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',side_effect=call):
+                self.assertTrue(main._save_state_sync(durable=True))
+                with self.assertRaisesRegex(RuntimeError,'Committed backup evidence'):
+                    await main._backup_one(self.rec,'gdrive:fixture','restore')
+                self.assertTrue(main._state_load_failed)
+                self.assertIn('other',state_store.load(main.STATE_FILE)['recordings'])
+        self.assertFalse(self.media.exists())
+        self.assertFalse(list(stage.iterdir()))
+
     async def test_restore_fences_competing_metadata_writer_through_publication(self):
         import sqlite3
         payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
@@ -1780,6 +1930,30 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertEqual(exc.exception.status_code,409)
         self.assertIn('r1',main.recordings)
         self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    async def test_unmanaged_deletion_refuses_committed_path_alias_and_policy(self):
+        import sqlite3
+        for fault in ('alias','policy'):
+            with self.subTest(fault=fault):
+                if not self.media.exists():self.media.write_bytes(b'fixture media')
+                main.recordings['r1']=self.rec
+                main.settings['backup_destination']=''
+                main._state_load_failed=False
+                with state_store.application_owner(main.STATE_FILE) as owner:
+                    with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None):
+                        _,main._state_owner_revision=state_store.load(main.STATE_FILE,with_revision=True)
+                        self.assertTrue(main._save_state_sync(durable=True))
+                        with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                            if fault=='alias':
+                                db.execute("INSERT INTO entities(kind,id,payload) VALUES('recordings','other',?)",
+                                           (json.dumps({'id':'other','filepath':str(self.media)}),))
+                            else:
+                                db.execute("UPDATE entities SET payload=? WHERE kind='settings' AND id='backup_destination'",
+                                           (json.dumps('new:fixture'),))
+                        with self.assertRaises(main.HTTPException):await main.delete_recording('r1')
+                        self.assertTrue(main._state_load_failed)
+                        self.assertEqual(self.media.read_bytes(),b'fixture media')
+                        self.assertIn('r1',main.recordings)
 
     async def test_unmanaged_deletion_refuses_stale_memory_after_committed_backup(self):
         main.settings['backup_destination']=''

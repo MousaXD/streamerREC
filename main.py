@@ -3619,7 +3619,7 @@ def _unmanaged_writer_fence(rec):
         return
     names=("backup","backup_copies","backup_error","backup_checksum_required","backup_removal",
            "filepath","local_removed_at","bytes","id","status","capture_recovery_review",
-           "capture_stage_review","capture_journal","is_favorite")
+           "capture_stage_review","capture_journal","is_favorite","created_at")
     checkpoint=_state_removal_checkpoint
     tip=(checkpoint.tip() if checkpoint is not None and
          (len(checkpoint.chain)>1 or checkpoint.projection!=state_store.removal_projection(None)) else None)
@@ -3628,7 +3628,8 @@ def _unmanaged_writer_fence(rec):
             raise state_store.SnapshotConflict("Uncommitted recording")
         with state_store.recording_snapshot_guard(STATE_FILE,rec["id"],
                  {k:rec[k] for k in names if k in rec},saved=_state_owner_revision,
-                 field_names=names,checkpoint_tip=tip,timeout=.25,writer_fence=True):
+                 field_names=names,checkpoint_tip=tip,timeout=.25,writer_fence=True,
+                 path_key=_removal_path_key() if rec.get("filepath") else None,policy=_removal_policy_snapshot()):
             if not _metadata_owner_current():
                 raise RuntimeError("Metadata ownership requires reconciliation")
             yield
@@ -3636,7 +3637,7 @@ def _unmanaged_writer_fence(rec):
         _state_load_failed=True
         _state_export_current=False
         _state_export_proof=None
-        raise RuntimeError("Committed recording evidence differs; local media retained") from None
+        raise RuntimeError("Committed recording evidence differs; reconciliation required") from None
 
 
 def _remove_unmanaged_media(rec):
@@ -3653,10 +3654,7 @@ def _remove_unmanaged_media(rec):
             return
         path=_removal_path(rec)
         # An indexed shared name is not an independently owned recording.
-        if any(other is not rec and other.get("filepath")
-               and Path(other["filepath"]).absolute()==Path(rec["filepath"]).absolute()
-               for other in recordings.values()):
-            raise RuntimeError("Recording pathname is shared")
+        _require_exclusive_removal_name(rec)
         try:
             info=path.lstat()
         except FileNotFoundError:
@@ -5008,7 +5006,10 @@ def _mirror_receipt(rec, target):
     return next((r for r in _all_receipts(rec) if r.get("destination")==target["destination"] and r.get("destination_identity")==target.get("identity")),None)
 
 
-async def _sync_mirrors(rec, primary, *, targets=None):
+_UNBOUND_SYNC_PROOF = object()
+
+
+async def _sync_mirrors(rec, primary, *, targets=None, primary_proof=_UNBOUND_SYNC_PROOF):
     from copy import deepcopy
     # Freeze the approved destination list and the exact primary/copy receipts.
     # A worker reply must not overwrite newer state after an awaited operation.
@@ -5018,13 +5019,24 @@ async def _sync_mirrors(rec, primary, *, targets=None):
     copies = deepcopy(rec.get("backup_copies", []))
     metadata = deepcopy(_backup_metadata(rec))
     review = deepcopy(rec.get("backup_removal"))
+    pending = (rec.get("backup_error"), rec.get("backup_checksum_required"))
+    policy = deepcopy((settings.get("backup_destination"),settings.get("backup_destination_identity"),
+                       settings.get("backup_legacy_nested_destination"),_fast_mounted_backup_enabled()))
     def check_owner():
         if (not _metadata_owner_current() or recordings.get(rec.get("id")) is not rec or not _backup_eligible(rec)
                 or rec.get("backup_removal") != review
+                or (rec.get("backup_error"),rec.get("backup_checksum_required")) != pending
+                or (settings.get("backup_destination"),settings.get("backup_destination_identity"),
+                    settings.get("backup_legacy_nested_destination"),_fast_mounted_backup_enabled()) != policy
                 or rec.get("backup") is not primary or primary != expected
                 or rec.get("backup_copies", []) != copies or _mirror_targets() != config
                 or _backup_metadata(rec) != metadata):
             raise RuntimeError("Recording or mirror configuration changed during backup")
+    async def check_proof(result):
+        identity = _worker_proof_identity(result)
+        if primary_proof is not _UNBOUND_SYNC_PROOF and identity != primary_proof:
+            raise RuntimeError("Backup worker proof changed during primary and mirror synchronization; check again")
+        await _require_worker_proof(identity)
     def matches(candidate, target):
         return (isinstance(candidate, dict) and candidate.get("destination") == target["destination"]
                 and candidate.get("destination_identity") == target.get("identity")
@@ -5047,7 +5059,7 @@ async def _sync_mirrors(rec, primary, *, targets=None):
             result = await call_backup("verify", timeout=240, ref=deepcopy(ref), proof_identity=True)
             check_owner()
             if result.get("verified") is True:
-                await _require_worker_proof(_worker_proof_identity(result))
+                await check_proof(result)
                 check_owner()
                 _commit_receipt_state(rec,lambda: store_mirror({**ref, "verified_at":time.time(),
                                                                "verification_method":"checksum"}))
@@ -5062,10 +5074,16 @@ async def _sync_mirrors(rec, primary, *, targets=None):
             raise RuntimeError("Secondary backup identity differs from verified primary")
         if not _receipt_proof_mode(candidate,False):
             raise RuntimeError("Secondary backup did not confirm checksum verification")
-        await _require_worker_proof(_worker_proof_identity(result))
+        await check_proof(result)
         check_owner()
         _commit_receipt_state(rec,lambda: store_mirror(candidate))
         copies = deepcopy(rec.get("backup_copies", []))
+    if primary_proof is not _UNBOUND_SYNC_PROOF:
+        # All positive replies must describe a single worker generation.
+        # Re-sample after the last durable mirror (or primary) publication.
+        check_owner()
+        await _require_worker_proof(primary_proof)
+        check_owner()
 
 
 def _private_capture_indexed(rec):
@@ -5408,7 +5426,7 @@ async def _require_published_eviction_proof(rec, receipt, expected, identity, *,
 
 
 @contextmanager
-def _committed_backup_guard(rec, *, writer_fence=False):
+def _committed_backup_guard(rec, *, writer_fence=False, exclusive_path=False):
     """Sample committed receipt; optionally fence writers through local publication."""
     global _state_load_failed, _state_export_current, _state_export_proof
     if not _metadata_owner_current():
@@ -5424,7 +5442,7 @@ def _committed_backup_guard(rec, *, writer_fence=False):
         with state_store.recording_snapshot_guard(STATE_FILE,rec["id"],
                 {k:rec[k] for k in names if k in rec},saved=_state_owner_revision,field_names=names,timeout=.25,
                 checkpoint_tip=_state_removal_checkpoint.tip() if _state_removal_checkpoint is not None else None,
-                writer_fence=writer_fence):
+                writer_fence=writer_fence,path_key=_removal_path_key() if exclusive_path else None):
             if not _metadata_owner_current():
                 raise RuntimeError("Metadata ownership requires reconciliation")
             yield
@@ -5794,6 +5812,38 @@ def _removal_path(rec):
     return path
 
 
+_REMOVAL_POLICY_FIELDS = ("backup_destination", "backup_destination_identity", "backup_legacy_nested_destination",
+    "backup_mirrors", "backup_fast_mounted_checks", "backup_destination_kind", "backup_auto", "backup_auto_cleanup",
+    "backup_keep_local_days", "minimum_free_gib", "retention_days")
+
+
+def _removal_policy_snapshot():
+    return _REMOVAL_POLICY_FIELDS, {k:settings[k] for k in _REMOVAL_POLICY_FIELDS if k in settings}
+
+
+def _removal_path_key():
+    # Compare lexical aliases, including the configured root's own alias,
+    # without performing filesystem reads on every unrelated recording.
+    root = Path(os.path.abspath(RECORDINGS_DIR))
+    canonical = root.resolve()
+    def key(value):
+        if not isinstance(value,str) or not value or "\x00" in value:
+            raise state_store.SnapshotConflict("Invalid indexed recording pathname")
+        path = Path(os.path.abspath(value))
+        if path.is_relative_to(root):
+            path = canonical / path.relative_to(root)
+        return os.path.normcase(str(path))
+    return key
+
+
+def _require_exclusive_removal_name(rec):
+    key = _removal_path_key()
+    target = key(rec["filepath"])
+    for rid, other in recordings.items():
+        if rid != rec.get("id") and other.get("filepath") not in (None, "") and key(other["filepath"]) == target:
+            raise RuntimeError("Recording pathname is shared")
+
+
 def _removal_digest(rec):
     import hashlib
     raw = json.dumps([rec.get("backup"),rec.get("backup_copies",[])],
@@ -5815,6 +5865,8 @@ def _removal_observation(rec, review, *, historical=False):
                 or (not historical and _removal_digest(rec) != review["receipt_sha256"])):
             return "changed"
         try:
+            if path.lstat().st_nlink != 1:
+                return "changed"
             current = _local_media_identity(path)
         except FileNotFoundError:
             return "absent"
@@ -5835,6 +5887,9 @@ def _removal_status(rec, local):
 def _new_removal_review(rec, local, identity, *, quick):
     import uuid
     path = _removal_path(rec)
+    _require_exclusive_removal_name(rec)
+    if path.lstat().st_nlink != 1:
+        raise RuntimeError("Recording pathname is not a private regular file")
     if path != local.absolute() or _local_media_identity(path) != identity:
         raise RuntimeError("Local recording changed before removal admission")
     parent = path.parent.lstat()
@@ -5871,12 +5926,13 @@ def _require_removal_export(rec, expected_export):
     if _state_owner_check is not None:
         _state_owner_check()
     names = ("backup_removal","backup","backup_checksum_required","backup_error","backup_copies",
-             "filepath","local_removed_at","bytes","id","status")
+             "filepath","local_removed_at","bytes","id","status","is_favorite","created_at")
     fields = {k:rec[k] for k in names if k in rec}
     proof = _state_export_proof
     try:
         state_store.require_export_recording(STATE_FILE,rec["id"],fields,field_names=names,
-                                             checkpoint=_state_removal_checkpoint)
+                                             checkpoint=_state_removal_checkpoint,path_key=_removal_path_key(),
+                                             policy=_removal_policy_snapshot())
     except (OSError,ValueError,TypeError):
         _state_export_current = False
         _state_export_proof = None
@@ -5891,7 +5947,7 @@ def _require_removal_export(rec, expected_export):
             _state_load_failed = True
             _state_export_current = False
             _state_export_proof = None
-        raise RuntimeError("Committed removal evidence changed; local media retained") from None
+        raise RuntimeError("Committed removal evidence changed; reconciliation required") from None
     if _state_export_identity() != proof[1]:
         raise RuntimeError("JSON rollback export changed; local media retained")
     if not _metadata_owner_current():
@@ -5903,21 +5959,22 @@ def _removal_writer_fence(rec, expected_export):
     """Exclude SQLite writers between the last committed sample and unlink."""
     global _state_load_failed, _state_export_current, _state_export_proof
     names=("backup_removal","backup","backup_checksum_required","backup_error","backup_copies",
-           "filepath","local_removed_at","bytes","id","status")
+           "filepath","local_removed_at","bytes","id","status","is_favorite","created_at")
     try:
         with state_store.recording_snapshot_guard(STATE_FILE,rec["id"],
                 {k:rec[k] for k in names if k in rec},saved=expected_export[0],field_names=names,
                 checkpoint_tip=_state_removal_checkpoint.tip() if _state_removal_checkpoint is not None else None,
-                timeout=.25,writer_fence=True):
+                timeout=.25,writer_fence=True,path_key=_removal_path_key(),policy=_removal_policy_snapshot()):
             if (_state_export_proof!=expected_export or _state_export_identity()!=expected_export[1]
                     or not _metadata_owner_current()):
                 raise RuntimeError("JSON rollback export or metadata ownership changed; local media retained")
+            _require_exclusive_removal_name(rec)
             yield
     except (state_store.SnapshotConflict,sqlite3.Error):
         _state_load_failed=True
         _state_export_current=False
         _state_export_proof=None
-        raise RuntimeError("Committed removal evidence changed; local media retained") from None
+        raise RuntimeError("Committed removal evidence changed; reconciliation required") from None
 
 
 def _complete_local_eviction(rec, local, expected_identity, *, deadline, expected_review, expected_export):
@@ -5948,16 +6005,17 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
                     named = local.parent.lstat()
                     return parent_identity == (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino)
                 info = os.stat(local.name, dir_fd=fd, follow_symlinks=False)
-                if (not parent_current() or not stat.S_ISREG(info.st_mode)
+                if (not parent_current() or not stat.S_ISREG(info.st_mode) or info.st_nlink!=1
                         or _restore_file_identity(info) != expected_identity):
                     raise RuntimeError("Local recording changed before removal")
                 if not _metadata_owner_current():
                     raise RuntimeError("Metadata ownership requires reconciliation")
                 if not parent_current():
                     raise RuntimeError("Local removal parent changed before unlink")
+                _require_exclusive_removal_name(rec)
                 require_time()
                 latest = os.stat(local.name, dir_fd=fd, follow_symlinks=False)
-                if (not stat.S_ISREG(latest.st_mode) or _restore_file_identity(latest) != expected_identity):
+                if (not stat.S_ISREG(latest.st_mode) or latest.st_nlink!=1 or _restore_file_identity(latest) != expected_identity):
                     raise RuntimeError("Local recording changed before removal")
                 require_time()
                 os.unlink(local.name, dir_fd=fd)
@@ -6051,6 +6109,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             raise RuntimeError("Interrupted local removal original still present")
     removal_review = None
     if action == "evict" and local:
+        _require_exclusive_removal_name(rec)
         if prior_review is not None:
             # Full pause/retry remains supported, but never replaces the
             # original unresolved attempt with a new identity.
@@ -6220,6 +6279,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         import uuid
         token = uuid.uuid4().hex
         target = _media_path(rec["filepath"])
+        _require_exclusive_removal_name(rec)
         if target.exists():
             raise RuntimeError("Local path already occupied")
         if not _space_available(2 * ref["bytes"]):
@@ -6237,6 +6297,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     or rec.get("filepath") != expected_path or _media_path(expected_path) != target
                     or _library_media_path(rec) is not None):
                 raise RuntimeError("Recording changed during restore")
+            _require_exclusive_removal_name(rec)
         stage_owned = False
         prepared = None
         try:
@@ -6261,7 +6322,8 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     and (rec.get("backup_removal") != historical_review
                          or _removal_observation(rec,historical_review,historical=True) != "absent")):
                 raise RuntimeError("Local removal identity changed during restore")
-            with _committed_backup_guard(rec,writer_fence=True):
+            with _committed_backup_guard(rec,writer_fence=True,exclusive_path=True):
+                _require_exclusive_removal_name(rec)
                 _publish_prepared_restore(prepared, target)
             previous_fields = {key: rec[key] for key in ("local_removed_at", "backup_error","backup_checksum_required","backup_removal") if key in rec}
             if prior_review is not None:
@@ -6320,10 +6382,11 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     or any(updated.get(k)!=candidate.get(k) for k in ("destination","destination_identity","media","md5","bytes","signature"))
                     or (fast and candidate.get("remote_mtime_ns") is not None and updated["remote_mtime_ns"]!=candidate["remote_mtime_ns"])):
                 raise RuntimeError("Backup receipt changed during metadata synchronization")
-            await _require_worker_proof(_worker_proof_identity(proof))
+            sync_identity = _worker_proof_identity(proof)
+            await _require_worker_proof(sync_identity)
             check_owner()
             publish(updated)
-            await _sync_mirrors(rec, updated)
+            await _sync_mirrors(rec, updated, primary_proof=sync_identity if pending_sync else _UNBOUND_SYNC_PROOF)
             return
     if action in ("sync", "evict") and local:
         # An existing receipt must not survive a crashed or failed
@@ -6356,7 +6419,8 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                                 or t.get("identity") is None and destination.startswith("/"))
                            for t in approved)):
             raise RuntimeError("Backup returned unrelated receipt; local media retained")
-        await _require_worker_proof(_worker_proof_identity(result))
+        sync_identity = _worker_proof_identity(result)
+        await _require_worker_proof(sync_identity)
         if (not _metadata_owner_current() or recordings.get(rid) is not rec or not _backup_eligible(rec)
                 or not same_local() or not initial_receipts_current() or not config_current()
                 or _backup_metadata(rec)!=metadata or _backup_signature(local)!=result["signature"]):
@@ -6380,7 +6444,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             await _sync_mirrors(rec, rec["backup"], targets=eviction_targets)
             removal_review = rec["backup_removal"]
         else:
-            await _sync_mirrors(rec,rec["backup"])
+            await _sync_mirrors(rec,rec["backup"], primary_proof=sync_identity if pending_sync else _UNBOUND_SYNC_PROOF)
         if action != "evict" and not _save_state_sync(durable=True):
             raise RuntimeError("Could not persist all backup receipts; local media retained")
         if action == "evict":
@@ -6471,7 +6535,8 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     or any(updated.get(k) != expected_ref.get(k)
                            for k in ("destination", "destination_identity", "media", "md5", "bytes"))):
                 raise RuntimeError("Backup media identity changed during metadata synchronization")
-            await _require_worker_proof(_worker_proof_identity(proof))
+            sync_identity = _worker_proof_identity(proof)
+            await _require_worker_proof(sync_identity)
             check_owner(ref,expected_ref,expected_copies)
             commit_receipt(updated)
             if destination and (destination!=updated["destination"] or updated.get("destination_identity")!=target_config[1]):
@@ -6486,10 +6551,13 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                         or any(migrated.get(k) != expected_updated.get(k)
                                for k in ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))):
                     raise RuntimeError("Backup identity changed during replication")
-                await _require_worker_proof(_worker_proof_identity(proof))
+                migrated_identity = _worker_proof_identity(proof)
+                if pending_sync and migrated_identity != sync_identity:
+                    raise RuntimeError("Backup worker proof changed during primary migration; check again")
+                await _require_worker_proof(migrated_identity)
                 check_owner(updated,expected_updated,expected_copies)
                 commit_receipt(migrated)
-            await _sync_mirrors(rec,rec["backup"])
+            await _sync_mirrors(rec,rec["backup"], primary_proof=sync_identity if pending_sync else _UNBOUND_SYNC_PROOF)
             if not pending_sync:
                 rec.pop("backup_error", None)
                 _save_state()
@@ -6666,7 +6734,9 @@ async def _run_backup(job):
                     break
                 job["failed"][rid] = str(exc)
             except Exception as exc:
-                error = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; local media retained"
+                # An unlink or restore publication may already have occurred.
+                # Never infer retention from a failed syscall or metadata commit.
+                error = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; reconciliation required"
                 if rec is not None and recordings.get(rid) is rec:
                     rec["backup_error"] = error
                     _save_state_sync(durable=True)
@@ -7931,7 +8001,7 @@ async def delete_recording(rec_id: str):
     try:
         _remove_unmanaged_media(rec)
     except RuntimeError:
-        raise HTTPException(409, "Recording ownership changed; local media retained") from None
+        raise HTTPException(409, "Recording ownership changed; reconciliation required") from None
     except (OSError, ValueError, TypeError,sqlite3.Error):
         raise HTTPException(500, "Could not delete recording file") from None
     recordings.pop(rec_id, None)

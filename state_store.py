@@ -385,7 +385,8 @@ def require_snapshot_revision(state_file, *, saved):
 
 @contextmanager
 def recording_snapshot_guard(state_file, rid, fields, *, saved, field_names,
-                             checkpoint_tip=None, timeout=5, writer_fence=False):
+                             checkpoint_tip=None, timeout=5, writer_fence=False, path_key=None,
+                             policy=None):
     """Check exact committed fields; optionally exclude SQLite writers until exit.
 
     This is not a filesystem lease. Callers must not await remote work or
@@ -403,6 +404,24 @@ def recording_snapshot_guard(state_file, rid, fields, *, saved, field_names,
                               (REMOVAL_CHECKPOINT_KEY,)).fetchone()
             if marker is None or _exact_json(_strict_snapshot_json(marker[0]))!=_exact_json(checkpoint_tip):
                 raise SnapshotConflict('Removal checkpoint changed in committed snapshot')
+        if policy is not None:
+            names, expected = policy
+            actual = {name:_strict_snapshot_json(payload) for name,payload in db.execute(
+                "SELECT id,payload FROM entities WHERE kind='settings' AND id IN ("+
+                ','.join('?' for _ in names)+')', tuple(names))}
+            if _exact_json(actual)!=_exact_json(expected):
+                raise SnapshotConflict('Committed removal policy changed')
+        if path_key is not None:
+            target=path_key(rec['filepath'])
+            # Inspect every decoded filepath occurrence, including escaped and
+            # duplicate keys, without deserializing every full media payload.
+            for value, kind in db.execute(
+                    "SELECT j.value, j.type FROM entities, json_each(entities.payload) j "
+                    "WHERE entities.kind='recordings' AND entities.id<>? AND j.key='filepath'",(rid,)):
+                if kind=='null' or value=='':
+                    continue
+                if kind!='text' or path_key(value)==target:
+                    raise SnapshotConflict('Shared or invalid committed recording pathname')
         yield
 
 
@@ -412,12 +431,23 @@ def require_recording_snapshot(state_file, rid, fields, *, saved, field_names, c
         pass
 
 
-def require_export_recording(state_file, rid, fields, *, field_names, checkpoint=None):
+def require_export_recording(state_file, rid, fields, *, field_names, checkpoint=None, path_key=None, policy=None):
     """Validate the protected rollback content, not just its sampled inode."""
     data=_read_legacy(state_file)
     rec=data['recordings'].get(rid)
     if not isinstance(rec,dict) or _exact_json({k:rec[k] for k in field_names if k in rec})!=_exact_json(fields):
         raise SnapshotConflict('Rollback export recording differs from committed removal')
+    if policy is not None:
+        names, expected = policy
+        actual={name:data['settings'][name] for name in names if name in data['settings']}
+        if _exact_json(actual)!=_exact_json(expected):
+            raise SnapshotConflict('Rollback export removal policy differs')
+    if path_key is not None:
+        target=path_key(rec['filepath'])
+        for other_id, other in data['recordings'].items():
+            value=other.get('filepath')
+            if other_id!=rid and value not in (None,'') and (not isinstance(value,str) or path_key(value)==target):
+                raise SnapshotConflict('Shared or invalid rollback recording pathname')
     if checkpoint is not None:
         checkpoint.verify(data)
 
