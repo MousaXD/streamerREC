@@ -5,6 +5,7 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1484,9 +1485,13 @@ class Handler(socketserver.StreamRequestHandler):
                         if key in result: raise ValueError('Duplicate backup request field')
                         result[key]=value
                     return result
-                def invalid_constant(value):
-                    raise ValueError('Invalid backup request number')
-                return json.loads(data,object_pairs_hook=unique,parse_constant=invalid_constant)
+                def finite_float(value):
+                    number=float(value)
+                    if not math.isfinite(number):
+                        raise ValueError('Invalid backup request number')
+                    return number
+                return json.loads(data,object_pairs_hook=unique,parse_constant=finite_float,
+                                  parse_float=finite_float)
             data.extend(block)
         raise ValueError('Backup request too large')
 

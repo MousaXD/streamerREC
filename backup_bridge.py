@@ -1,12 +1,27 @@
 """Container-side client for a narrowly scoped host backup worker."""
 import asyncio
 import json
+import math
 import os
 from pathlib import Path
 
 SOCKET = Path(os.environ.get('STREAMREC_BACKUP_SOCKET','/backup-control/worker.sock'))
 MAX_REQUEST = 16 * 1024 * 1024
 MAX_RESPONSE = 20 * 1024 * 1024
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate backup response field')
+        result[key] = value
+    return result
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('Invalid backup response number')
+    return number
 
 async def call_backup(op, timeout=120, **payload):
     writer=None
@@ -18,7 +33,8 @@ async def call_backup(op, timeout=120, **payload):
             writer.write(request);await writer.drain()
             line=await reader.readline()
             if not line.endswith(b'\n') or len(line)>MAX_RESPONSE: raise ValueError('Incomplete or oversized backup response')
-            response=json.loads(line)
+            response=json.loads(line,object_pairs_hook=_unique_fields,
+                                parse_constant=_finite_float,parse_float=_finite_float)
             if not isinstance(response,dict) or type(response.get('ok')) is not bool:
                 raise ValueError('Invalid backup response')
             if not response['ok']:

@@ -42,12 +42,16 @@ class BackupBridgeTests(unittest.IsolatedAsyncioTestCase):
             await backup_bridge.call_backup('verify')
 
     async def test_incomplete_or_invalid_response_is_not_success(self):
-        responses=iter((b'{"ok":true}',b'[]\n',b'{"ok":"true"}\n'))
+        responses=iter((b'{"ok":true}',b'[]\n',b'{"ok":"true"}\n',
+                        b'{"ok":false,"ok":true}\n',
+                        b'{"ok":true,"nested":{"size":1,"size":2}}\n',
+                        b'{"ok":true,"size":NaN}\n',
+                        b'{"ok":true,"size":1e999}\n'))
         async def handler(reader,writer):
             await reader.readline()
             writer.write(next(responses));await writer.drain()
         await self.listen(handler)
-        for _ in range(3):
+        for _ in range(7):
             with self.assertRaisesRegex(RuntimeError,'unavailable or timed out'):
                 await backup_bridge.call_backup('ping')
 

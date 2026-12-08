@@ -558,6 +558,8 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 for payload in (b'{"op":"ping","op":"restore"}\n',
                                 b'{"op":"restore","receipt":{"size":1,"size":2}}\n',
                                 b'{"op":"restore","offset":NaN}\n',
+                                b'{"op":"restore","offset":1e999}\n',
+                                b'{"op":"restore","receipt":{"size":-1e999}}\n',
                                 b'{"op":"restore"}\n{}\n'):
                     with connect() as client:
                         client.sendall(payload)
