@@ -1,0 +1,238 @@
+"""Build-time, exact-source HTTP decoding mitigation for curl-cffi 0.17.0.
+
+The native wheel still contains zstd 1.5.7. Scope: its shared high-level
+HTTP request setup (including yt-dlp's curl-cffi handler), not raw Curl or
+other native entry points. Preserve TLS impersonation and chunked framing.
+Refuse compressed responses rather than hand encoded bytes to extractors.
+Never run the installer against a live interpreter or production tree.
+"""
+import base64
+import csv
+import hashlib
+import importlib.metadata
+import io
+from pathlib import Path
+import sys
+
+UPSTREAM_SHA256 = 'd8056ac29831d6f20bd95b6ded0742f5c6996bf6eb4ded91a53bd67d28503737'
+PATCHED_SHA256 = '6eca853b7fec5755a0f618abf9f5fc31e206a0c462acc07013bd92438880e432'
+MODULE = 'curl_cffi/requests/utils.py'
+ANCHORS = (
+    (b'    h.update(headers)\n', b'    h.update(headers)\n'
+     b'    # StreamRec: do not request compressed HTTP response bodies.\n'
+     b'    h["Accept-Encoding"] = "identity"\n'),
+    (b'    return req, buffer, header_buffer, q, header_recved, quit_now\n',
+     b'''    # StreamRec: after all fingerprint and caller options, disable native
+    # content decoding. Reject unsupported transfer codings before body IO.
+    # Header callbacks are invoked for each response, including redirects.
+    c.setopt(CurlOpt.HTTP_CONTENT_DECODING, 0)
+    c.setopt(CurlOpt.ACCEPT_ENCODING, b"identity")
+    c.setopt(CurlOpt.TRANSFER_ENCODING, 0)
+
+    def identity_header(line):
+        # Reject obsolete folding rather than interpreting an ambiguous coding.
+        if line.startswith((b" ", b"\\t")):
+            return CURL_WRITEFUNC_ERROR
+        name, sep, value = line.partition(b":")
+        name = name.strip().lower()
+        if sep and name in (b"content-encoding", b"transfer-encoding"):
+            coding = value.strip().lower()
+            allowed = b"identity" if name == b"content-encoding" else b"chunked"
+            if coding != allowed:
+                return CURL_WRITEFUNC_ERROR
+        return header_buffer.write(line)
+
+    c.setopt(CurlOpt.HEADERFUNCTION, identity_header)
+    return req, buffer, header_buffer, q, header_recved, quit_now
+'''),
+)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def transform(raw):
+    if digest(raw) != UPSTREAM_SHA256:
+        raise ValueError('Unexpected curl-cffi source; review mitigation against new dependency')
+    for before, after in ANCHORS:
+        if raw.count(before) != 1:
+            raise ValueError('Unexpected curl-cffi patch anchor')
+        raw = raw.replace(before, after, 1)
+    if digest(raw) != PATCHED_SHA256:
+        raise ValueError('Patched curl-cffi source digest differs from review')
+    compile(raw, MODULE, 'exec')
+    return raw
+
+
+def apply_to_distribution(dist):
+    if dist.version != '0.17.0':
+        raise ValueError('Unexpected curl-cffi version')
+    files = {str(p):p for p in dist.files or ()}
+    if MODULE not in files:
+        raise ValueError('Missing locked curl-cffi module')
+    path = Path(dist.locate_file(files[MODULE]))
+    records = [p for p in files if p.endswith('.dist-info/RECORD')]
+    if len(records) != 1 or path.is_symlink() or not path.is_file():
+        raise ValueError('Unexpected installed wheel layout')
+    record = Path(dist.locate_file(files[records[0]]))
+    if record.is_symlink() or not record.is_file():
+        raise ValueError('Missing wheel RECORD')
+    raw = path.read_bytes(); patched = transform(raw)
+    rows = list(csv.reader(io.StringIO(record.read_text(encoding='utf-8'))))
+    matches = [row for row in rows if row and row[0] == MODULE]
+    def record_hash(value):
+        return 'sha256=' + base64.urlsafe_b64encode(hashlib.sha256(value).digest()).decode().rstrip('=')
+    if len(matches) != 1 or matches[0] != [MODULE, record_hash(raw), str(len(raw))]:
+        raise ValueError('Wheel RECORD does not bind original source')
+    # Build must have installed without bytecode compilation; never let a
+    # stale .pyc survive a source transformation.
+    if list(path.parent.glob('__pycache__/utils.*.pyc')):
+        raise ValueError('Unexpected compiled curl-cffi source')
+    matches[0][1:] = [record_hash(patched), str(len(patched))]
+    out = io.StringIO(newline=''); csv.writer(out).writerows(rows)
+    path.write_bytes(patched)
+    record.write_text(out.getvalue(), encoding='utf-8', newline='')
+    return path
+
+
+def probe(yt_dlp='/usr/local/bin/yt-dlp'):
+    """Benign isolated HTTP fixture; require exact patched imported module.
+
+    Called only in a network-disabled candidate container. No external URLs,
+    provider data, secrets, or malformed compressed frames.
+    """
+    import asyncio
+    import ctypes
+    import gzip
+    import http.server
+    import logging
+    import threading
+    from curl_cffi import CurlOpt, requests
+    from curl_cffi.requests import utils
+    if digest(Path(utils.__file__).read_bytes()) != PATCHED_SHA256:
+        raise ValueError('Unpatched curl-cffi request setup')
+    payload = b'valid synthetic compressed response only' * 20
+    zstd = ctypes.CDLL('libzstd.so.1')
+    zstd.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+    zstd.ZSTD_compressBound.restype = ctypes.c_size_t
+    zstd.ZSTD_compress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    zstd.ZSTD_compress.restype = ctypes.c_size_t
+    target = ctypes.create_string_buffer(zstd.ZSTD_compressBound(len(payload)))
+    size = zstd.ZSTD_compress(target, len(target), payload, len(payload), 1)
+    if not 0 < size <= len(target):
+        raise ValueError('Could not generate synthetic compressed response')
+    compressed = target.raw[:size]
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen.append((self.path, self.headers.get_all('Accept-Encoding')))
+            route = self.path
+            body = payload
+            self.send_response(302 if route == '/redirect' else 206 if route == '/range' else 200)
+            if route == '/redirect':
+                self.send_header('Location', '/plain'); body = b''
+            if route == '/range':
+                self.send_header('Content-Range', f'bytes 0-7/{len(payload)}'); body = payload[:8]
+            if route in ('/zstd', '/mixed', '/duplicate', '/transfer'):
+                body = compressed
+                if route == '/duplicate':
+                    self.send_header('Content-Encoding', 'identity')
+                if route == '/transfer':
+                    self.send_header('Transfer-Encoding', 'zstd, chunked')
+                else:
+                    self.send_header('Content-Encoding', 'identity, zstd' if route == '/mixed' else 'ZsTd')
+            if route == '/gzip':
+                body = gzip.compress(payload); self.send_header('Content-Encoding', 'gzip')
+            if route == '/identity':
+                self.send_header('Content-Encoding', 'identity')
+            if route == '/chunked':
+                self.send_header('Transfer-Encoding', 'chunked')
+            elif route != '/transfer':
+                self.send_header('Content-Length', str(len(body)))
+            self.send_header('Connection', 'close'); self.end_headers()
+            try:
+                if route in ('/chunked', '/transfer'):
+                    self.wfile.write(f'{len(body):x}\r\n'.encode() + body + b'\r\n0\r\n\r\n')
+                else:
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    rejected = ('/zstd', '/mixed', '/duplicate', '/transfer', '/gzip')
+    count = 0
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f'http://127.0.0.1:{server.server_port}'
+        try:
+            # Extra user/fingerprint options must not re-enable decoding.
+            with requests.Session(trust_env=False, curl_options={CurlOpt.HTTP_CONTENT_DECODING:1}) as session:
+                for route in ('/plain', '/identity', '/chunked', '/redirect', '/range'):
+                    response = session.get(url+route, impersonate='chrome', headers={'Accept-Encoding':'zstd'}, timeout=3)
+                    if response.content != (payload[:8] if route == '/range' else payload):
+                        raise ValueError('Identity/streaming compatibility failed')
+                    count += 1
+                for route in rejected:
+                    delivered = []
+                    try:
+                        session.get(url+route, timeout=3, content_callback=delivered.append)
+                    except requests.errors.RequestsError:
+                        if delivered: raise ValueError('Encoded response reached caller')
+                    else:
+                        raise ValueError('Encoded response accepted: '+route)
+                    count += 1
+
+            async def async_check():
+                async with requests.AsyncSession(trust_env=False) as session:
+                    if (await session.get(url+'/plain', timeout=3)).content != payload:
+                        raise ValueError('Async identity request failed')
+                    try:
+                        await session.get(url+'/zstd', timeout=3)
+                    except requests.errors.RequestsError:
+                        return
+                    raise ValueError('Async compressed response accepted')
+            asyncio.run(async_check()); count += 2
+            # Exercise the actual pinned executable's request handler, not a
+            # substitute Python wrapper, including stream reads and close.
+            sys.path.insert(0, yt_dlp)
+            from yt_dlp.networking._curlcffi import CurlCFFIRH
+            from yt_dlp.networking.common import Request
+            from yt_dlp.networking.exceptions import RequestError
+            with CurlCFFIRH(logger=logging.getLogger('fixture'), timeout=3) as handler:
+                for route in ('/plain', '/chunked', '/range'):
+                    with handler.send(Request(url+route)) as response:
+                        if response.read() != (payload[:8] if route == '/range' else payload):
+                            raise ValueError('yt-dlp identity stream failed')
+                    count += 1
+                for route in rejected:
+                    try:
+                        with handler.send(Request(url+route)) as response:
+                            response.read()
+                    except RequestError:
+                        pass
+                    else:
+                        raise ValueError('yt-dlp accepted compressed response')
+                    count += 1
+            if not seen or any(values != ['identity'] for _, values in seen):
+                raise ValueError('Unexpected advertised content encoding')
+        finally:
+            server.shutdown(); thread.join(3)
+    return {'policy':'identity-only-v1','checks':count,'source_sha256':PATCHED_SHA256}
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--probe']:
+        import json
+        print(json.dumps(probe(), sort_keys=True))
+    elif sys.argv[1:] == ['--apply-build-only']:
+        apply_to_distribution(importlib.metadata.distribution('curl-cffi'))
+        print('Applied exact curl-cffi HTTP identity-only response policy')
+    else:
+        raise SystemExit('Explicit disposable build-only invocation required')

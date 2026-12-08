@@ -442,9 +442,23 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         if not pin or not version:
             raise ValueError('Missing standalone yt-dlp pin')
         expected['/usr/local/bin/yt-dlp'] = pin[1].decode()
+        # The dependency version/banner alone cannot establish the applied
+        # HTTP decoding mitigation. Bind exact patched source and exercise it
+        # against the actual pinned yt-dlp asset inside the isolated image.
+        if 'curl_content_policy.py' in files:
+            policy = images.source(revision, 'curl_content_policy.py')
+            patched = re.search(rb"^PATCHED_SHA256 = '([0-9a-f]{64})'$", policy, re.M)
+            if not patched:
+                raise ValueError('Missing reviewed curl-cffi policy hash')
+            expected['/usr/local/lib/python3.12/site-packages/curl_cffi/requests/utils.py'] = patched[1].decode()
         if digest_files(image, list(expected)) != expected:
             raise ValueError('Recorder image source or standalone binary differs from committed inputs')
         report['verified_file_sha256'] = expected
+        if 'curl_content_policy.py' in files:
+            observation = json.loads(in_image(image, 'python', '-B', '/app/curl_content_policy.py', '--probe'))
+            if observation != {'policy':'identity-only-v1','checks':20,'source_sha256':patched[1].decode()}:
+                raise ValueError('Missing successful curl-cffi policy behavior evidence')
+            report['curl_content_policy'] = observation
         raw = in_image(image, 'python', '-c', 'import importlib.metadata as m,json; print(json.dumps([(d.metadata["Name"],d.version) for d in m.distributions()]))')
         queries |= python_inventory(raw, images.source(revision, 'requirements.lock').decode())
         queries.add(package('PyPI', 'yt-dlp', version[1].decode()))

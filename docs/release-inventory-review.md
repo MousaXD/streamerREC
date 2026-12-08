@@ -14,7 +14,7 @@ All existing license, reachable-source privacy and no-cost review gates remain.
    not a security clearance. Record the exact reviewed bytes:
 
    ```sh
-   python3 scripts/verify_release_evidence.py --require-native --require-signer-native --reviewed "$INVENTORY_DIR" --revision "$REVIEWED_SHA"
+   python3 scripts/verify_release_evidence.py --require-native --require-signer-native --require-curl-policy --reviewed "$INVENTORY_DIR" --revision "$REVIEWED_SHA"
    ```
 
    This prints the length-framed, domain-separated SHA-256 of the four inventory
@@ -45,7 +45,16 @@ All existing license, reachable-source privacy and no-cost review gates remain.
    Historical
    schema-1 inventories can still be inspected without `--require-native`,
    or without `--require-signer-native` for old signer bundles, but the current
-   manual publication workflow requires both checks.
+   manual publication workflow requires both checks. It also requires
+   `--require-curl-policy`: the exact transformed curl-cffi source hash,
+   committed policy script and successful 20-check offline HTTP probe on the
+   actual recorder image. The native wheel still contains zstd; the policy
+   disables content decoding in the shared high-level request setup and rejects
+   nonidentity content and nonchunked transfer codings. Compression-only
+   endpoints can fail; raw Curl/native calls and noncanonical installations
+   are outside this mitigation. The policy is not an upstream native fix or
+   a security clearance. A changed wheel/source must be reviewed, not patched
+   by fuzzy matching. Keep upstream notices and review redistribution separately.
    The expected
    OCI labels change local image IDs, so the comparison does not equate those
    IDs or prove all image layers reproducible. Any observed drift, even a newly

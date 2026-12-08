@@ -106,6 +106,25 @@ class ReleaseEvidenceTests(unittest.TestCase):
         del row['signer_notices'];self.write(self.actual,row)
         with self.assertRaisesRegex(ValueError,'notice evidence'):gate.compare(self.reviewed,self.actual,REVISION,digest,require_signer_native=True)
 
+    def test_curl_policy_requires_behavior_evidence_bound_to_patched_source(self):
+        with self.assertRaisesRegex(ValueError, 'decoding policy'):
+            gate.load_bundle(self.reviewed, REVISION, require_curl_policy=True)
+        row = report('recorder')
+        source = '/usr/local/lib/python3.12/site-packages/curl_cffi/requests/utils.py'
+        row['verified_file_sha256'].update({'/app/curl_content_policy.py':'a'*64, source:'b'*64})
+        row['curl_content_policy'] = {'policy':'identity-only-v1','checks':20,'source_sha256':'b'*64}
+        self.write(self.reviewed,row);self.write(self.actual,row)
+        digest = gate.load_bundle(self.reviewed,REVISION,require_curl_policy=True)[1]
+        gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
+        for change in ('hash','count','missing'):
+            actual = copy.deepcopy(row)
+            if change=='hash':actual['verified_file_sha256'][source]='d'*64
+            elif change=='count':actual['curl_content_policy']['checks']=19
+            else:del actual['curl_content_policy']
+            self.write(self.actual,actual)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError,'decoding policy'):
+                gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
+
     def test_native_binary_drift_rejected_even_when_versions_unchanged(self):
         row = report('recorder')
         row['native_runtime_file_sha256'] = {k: 'c' * 64 for k in ('python', 'ssl_extension',
