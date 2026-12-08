@@ -32,3 +32,16 @@ class NativeRecipePreparationTests(unittest.TestCase):
             with patch.multiple(recipe,SOURCE_SHA256=sha(raw),ARCHIVE_SHA256=sha(archive),
                                 ARCHIVE_SIZE=len(archive)),self.assertRaisesRegex(ValueError,'anchor'):
                 recipe.prepare(raw,archive)
+
+
+    def test_native_probe_refuses_unreviewed_archive_before_compiler(self):
+        from scripts import probe_zstd_source
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            archive=Path(directory)/'zstd.tar.gz'
+            archive.write_bytes(b'unreviewed archive')
+            with patch.object(probe_zstd_source.subprocess,'run') as run:
+                with self.assertRaises(ValueError):
+                    probe_zstd_source.probe(archive)
+                run.assert_not_called()
