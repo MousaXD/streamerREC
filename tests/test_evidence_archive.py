@@ -264,6 +264,21 @@ class ArchivePublicationTests(unittest.TestCase):
             archive.confirm_checkpoint(self.path,self.ctx,sha,adapter,lambda:5)
         self.assertEqual(len(calls),1)
 
+    def test_checkpoint_final_budget_callback_cannot_replace_archive(self):
+        publication=self.publish()
+        raw=self.path.read_bytes()
+        calls=0
+        # Final budget callback follows the last pinned archive read.
+        def remaining():
+            nonlocal calls
+            calls+=1
+            if calls==4:
+                clone=self.root/'clone';clone.write_bytes(raw);clone.chmod(0o600);clone.replace(self.path)
+            return 5
+        with self.assertRaises(ValueError):
+            archive.confirm_checkpoint(self.path,self.ctx,publication['sha256'],lambda *a,**k:True,remaining)
+        self.assertEqual(calls,4)
+
     def test_checkpoint_rejects_identical_replacement_during_ack(self):
         publication=self.publish()
         raw=self.path.read_bytes()

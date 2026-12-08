@@ -404,8 +404,12 @@ def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
         stamp=lambda st:(identity(st),st.st_size,st.st_mtime_ns,st.st_ctime_ns)
         evidence.require(stamp(before)==stamp(after)
                          and hmac.compare_digest(digest(retained),archive_sha256))
-        current()
         remaining()
+        current()
+        final=os.stat(path.name,dir_fd=fd,follow_symlinks=False)
+        private_file(final)
+        evidence.require(stamp(after)==stamp(final))
+        evidence.require(retained_context==context)
         return ack
 
 

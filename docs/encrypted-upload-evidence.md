@@ -741,3 +741,11 @@ mode is not requested. Actual durable one-use authority, provider identity,
 revocation after the last sample and independent key custody remain external
 requirements; the original collector claim is not part of v1 archive
 completion evidence and does not itself authorize deletion.
+
+The final checkpoint deadline callback is now followed by a private directory
+and exact archive file identity sample, including mode, link count, size,
+mtime and ctime, plus comparison of the retained context. Identical-byte
+replacement during the final callback cannot return a successful lookup or
+retention acknowledgement. The original canonical statement, transcript,
+signatures, historical pins and acknowledgement domains are unchanged.
+The last sample is not an independent durability or deletion authorization.
