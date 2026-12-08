@@ -284,6 +284,77 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         self.assertEqual(len(list(transcript.frames(raw))),13)
         self.assertEqual(len(calls),1)
         self.assertEqual(observation['transcript_sha256'],hashlib.sha256(raw).hexdigest())
+        # Optional independently pinned collector claim: a separate challenge,
+        # exact original manifest signature, and synthetic durable authority.
+        signed_challenge='c'*64
+        signed_manifest=root/'collector-claim-manifest.sig'
+        signed_manifest.write_bytes(sign('manifest',evidence.signature_message('manifest',signed_challenge,md)))
+        signed_common={**common,'challenge':signed_challenge,'manifest_signature':signed_manifest}
+        claim_db=root/'collector-claim.sqlite3'
+        with sqlite3.connect(claim_db) as db:
+            db.execute('CREATE TABLE claims(challenge TEXT PRIMARY KEY, scope TEXT, manifest TEXT)')
+        class Tracked(Adapter):
+            def __init__(self):self.calls=[]
+            def identity(self,*,timeout):
+                self.calls.append('identity');return super().identity(timeout=timeout)
+            def metadata(self,oid,*,fields,timeout):
+                self.calls.append(oid);return super().metadata(oid,fields=fields,timeout=timeout)
+        def service(adapter,callback,*,context=signed_common,**overrides):
+            options=dict(require_signed_claim=True,claim_authority_key=authority_public,
+                         claim_authority_fingerprint=authority_pin)
+            return collector.ScopedCollectorAuthority(self.receipt,self.manifest,scope_path,
+                adapter=adapter,claim_challenge=callback,sign=lambda m,timeout:sign('transport',m,timeout=timeout),
+                **context,**{**options,**overrides})
+        def collect_signed(exchange,context=signed_common):
+            return collector.collect_authenticated_transcript(self.receipt,self.manifest,scope_path,
+                transport_key=keys['transport'],transport_fingerprint=pins['transport'],
+                exchange=exchange,**context)
+        def signed_claim(*args,nonce,timeout):
+            self.assertIn(args[0],(signed_challenge,'d'*64))
+            self.assertEqual(args[1:],(scope_digest,md,1000,1060))
+            with sqlite3.connect(claim_db,timeout=timeout) as db:
+                db.execute('PRAGMA synchronous=FULL')
+                if db.execute('INSERT OR IGNORE INTO claims VALUES (?,?,?)',args[:3]).rowcount!=1:
+                    return None
+            return sign('checkpoint',collector.collector_claim_message(*args,nonce),timeout=timeout)
+        for callback in (lambda *a,**k:True,
+                         lambda *a,nonce,timeout:sign('checkpoint',collector.collector_claim_message(*a,'0'*64),timeout=timeout),
+                         lambda *a,nonce,timeout:sign('transport',collector.collector_claim_message(*a,nonce),timeout=timeout)):
+            adapter=Tracked();refused=service(adapter,callback)
+            with self.assertRaises(ValueError):collect_signed(refused)
+            self.assertEqual(adapter.calls,[])
+            self.assertIsNone(refused.claim_acknowledgement)
+            with self.assertRaises(ValueError):collect_signed(refused)
+        for bad in ({'claim_authority_key':None},{'require_signed_claim':False},
+                    {'claim_authority_key':keys['transport'],'claim_authority_fingerprint':pins['transport']}):
+            with self.assertRaises(ValueError):service(Tracked(),signed_claim,**bad)
+        adapter=Tracked();signed_service=service(adapter,signed_claim)
+        signed_observation,signed_trace=collect_signed(signed_service)
+        self.assertEqual(len(adapter.calls),13)
+        self.assertEqual(len(list(transcript.frames(signed_trace))),13)
+        self.assertEqual(signed_observation['transcript_sha256'],hashlib.sha256(signed_trace).hexdigest())
+        admission=signed_service.claim_acknowledgement
+        evidence.verify_signature(authority_public.read_bytes(),bytes.fromhex(admission['signature']),
+            collector.collector_claim_message(signed_challenge,scope_digest,md,1000,1060,admission['nonce']))
+        for callback in (signed_claim,lambda *a,**k:bytes.fromhex(admission['signature'])):
+            adapter=Tracked()
+            with self.assertRaises(ValueError):collect_signed(service(adapter,callback))
+            self.assertEqual(adapter.calls,[])
+        lost_manifest=root/'collector-lost-claim-manifest.sig'
+        lost_manifest.write_bytes(sign('manifest',evidence.signature_message('manifest','d'*64,md)))
+        lost_context={**signed_common,'challenge':'d'*64,'manifest_signature':lost_manifest}
+        def lost_claim(*args,**kwargs):
+            self.assertEqual(len(signed_claim(*args,**kwargs)),64)
+            raise OSError('fixture durable collector claim lost reply')
+        adapter=Tracked()
+        with self.assertRaises(OSError):
+            collect_signed(service(adapter,lost_claim,context=lost_context),lost_context)
+        self.assertEqual(adapter.calls,[])
+        for _ in range(2):
+            adapter=Tracked()
+            with self.assertRaises(ValueError):
+                collect_signed(service(adapter,signed_claim,context=lost_context),lost_context)
+            self.assertEqual(adapter.calls,[])
         def publish_trace(data):
             trace_path.write_bytes(data)
             digest=self.write(self.observation,{**observation,'transcript_sha256':hashlib.sha256(data).hexdigest()})

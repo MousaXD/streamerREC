@@ -40,6 +40,17 @@ class FramingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 archive.checkpoint_ack_message(changed,'9'*64,purpose='lookup')
 
+    def test_archive_header_requires_exact_canonical_encoding(self):
+        raw=archive.encode(context(),fixture())
+        pos=len(archive.MAGIC);size=struct.unpack_from('!I',raw,pos)[0]
+        tail=raw[pos+4+size:]
+        for header in (json.dumps(context()).encode('ascii'),
+                       json.dumps(context(),sort_keys=True,separators=(',',':')).encode('utf-16')):
+            changed=archive.MAGIC+struct.pack('!I',len(header))+header+tail
+            with self.subTest(header=header[:20]),self.assertRaises(ValueError):
+                archive.decode(changed)
+        self.assertEqual(archive.decode(raw),(context(),fixture()))
+
     def test_framing_limits_and_trailing_bytes(self):
         raw=archive.encode(context(),fixture())
         self.assertEqual(archive.decode(raw),(context(),fixture()))
@@ -135,6 +146,37 @@ class ArchivePublicationTests(unittest.TestCase):
             archive.publish(original,self.ctx,self.parts,lambda:5)
         self.assertEqual(list(original.iterdir()),[])
         self.assertTrue((displaced/self.path.name).exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'),'Linux descriptor link')
+    def test_final_link_cannot_publish_substituted_stage_bytes(self):
+        real_link=os.link
+        displaced=self.root/'original-stage'
+        def substitute(src,dst,*args,**kwargs):
+            stage,=self.root.glob('.srev-*')
+            stage.rename(displaced)
+            stage.write_bytes(b'foreign')
+            return real_link(src,dst,*args,**kwargs)
+        with patch.object(archive.os,'link',side_effect=substitute),self.assertRaises(ValueError):
+            self.publish()
+        self.assertEqual(displaced.read_bytes(),archive.encode(self.ctx,self.parts))
+        self.assertEqual(next(self.root.glob('.srev-*')).read_bytes(),b'foreign')
+        # A failure may leave an ambiguous hardlink, but it must never
+        # publish the unrelated substituted inode under the immutable name.
+        if self.path.exists():
+            self.assertEqual(self.path.read_bytes(),displaced.read_bytes())
+            self.assertEqual(self.path.stat().st_ino,displaced.stat().st_ino)
+
+    def test_publication_guard_exit_cannot_acknowledge_replaced_archive(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def guard():
+            yield
+            clone=self.root/'clone'
+            clone.write_bytes(self.path.read_bytes());clone.chmod(0o600);clone.replace(self.path)
+        with self.assertRaises(ValueError):
+            archive.publish(self.root,self.ctx,self.parts,lambda:5,publication_guard=guard)
+        self.assertEqual(self.path.read_bytes(),archive.encode(self.ctx,self.parts))
+        with self.assertRaises(FileExistsError):self.publish()
 
     def test_replaced_staging_name_is_not_removed(self):
         displaced=self.root/'original-stage'

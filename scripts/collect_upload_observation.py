@@ -220,6 +220,17 @@ def _checked_metadata(response, identity, object_id, expected):
     return entry
 
 
+def collector_claim_message(challenge, scope_digest, manifest_digest, issued, expires, nonce):
+    """Signed admission is distinct from final verification and completion."""
+    evidence.require(all(type(v) is str and evidence.SHA.fullmatch(v) is not None
+                         for v in (challenge,scope_digest,manifest_digest,nonce))
+                     and evidence.timestamp(issued) and evidence.timestamp(expires)
+                     and 1<=expires-issued<=3600)
+    return (b'StreamRec independent collector claim v1\0'
+            +bytes.fromhex(challenge)+bytes.fromhex(scope_digest)+bytes.fromhex(manifest_digest)
+            +struct.pack('!QQ',issued,expires)+bytes.fromhex(nonce))
+
+
 class ScopedCollectorAuthority:
     """Server-side one-session authorization, with no built-in provider or key store.
 
@@ -230,7 +241,8 @@ class ScopedCollectorAuthority:
     """
     def __init__(self, receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
                  manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
-                 adapter, claim_challenge, sign, clock=time.time, monotonic=time.monotonic):
+                 adapter, claim_challenge, sign, clock=time.time, monotonic=time.monotonic,
+                 require_signed_claim=False, claim_authority_key=None, claim_authority_fingerprint=None):
         window=_collection_window(issued,expires,clock,monotonic)
         wall_started,started=window
         self._deadline=started+(expires-wall_started)
@@ -240,6 +252,17 @@ class ScopedCollectorAuthority:
             manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature,
             remaining=lambda:_authorization_budget(window,expires,clock,monotonic))
         evidence.require(manifest['completed_at'] <= current and callable(claim_challenge) and callable(sign))
+        evidence.require(type(require_signed_claim) is bool
+                         and (all(v is not None for v in (claim_authority_key,claim_authority_fingerprint))
+                              if require_signed_claim else all(v is None for v in (claim_authority_key,claim_authority_fingerprint))))
+        self._claim_key=None
+        self._claim_pin=claim_authority_fingerprint
+        self._claim_ack=None
+        if require_signed_claim:
+            evidence.require(scope['schema']==4 and claim_authority_fingerprint not in
+                             (manifest_fingerprint,scope['collector_key_sha256'],scope['transport_key_sha256']))
+            self._claim_key=evidence.verified_key(claim_authority_key,claim_authority_fingerprint)
+            _authorization_budget(window,expires,clock,monotonic)
         self._identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
         self._expected=expected
         sweep=[('metadata',i) for i in _parent_first(expected,manifest['root_id'])]+[('identity',None)]
@@ -248,6 +271,11 @@ class ScopedCollectorAuthority:
         self._adapter=adapter; self._claim=claim_challenge; self._sign=sign
         self._clock=clock; self._monotonic=monotonic; self._last=wall_started
         self._lock=threading.Lock(); self._position=0; self._nonces=set(); self._failed=False
+
+    @property
+    def claim_acknowledgement(self):
+        """Optional separately retainable original admission; not in transcript v1."""
+        return None if self._claim_ack is None else dict(self._claim_ack)
 
     def __call__(self, request, *, timeout):
         started=self._monotonic()
@@ -280,7 +308,19 @@ class ScopedCollectorAuthority:
             # Claim before any adapter call. A restart cannot retry a claimed
             # challenge if the supplied durable authority really is independent.
             if self._position==0:
-                evidence.require(self._claim(challenge,scope,digest,issued,expires,timeout=remaining()) is True)
+                if self._claim_key is None:
+                    evidence.require(self._claim(challenge,scope,digest,issued,expires,timeout=remaining()) is True)
+                else:
+                    claim_nonce=secrets.token_hex(32)
+                    signature=self._claim(challenge,scope,digest,issued,expires,
+                                          nonce=claim_nonce,timeout=remaining())
+                    evidence.require(type(signature) is bytes and len(signature)==64)
+                    evidence.verify_signature(self._claim_key,signature,
+                        collector_claim_message(challenge,scope,digest,issued,expires,claim_nonce),timeout=remaining())
+                    remaining()
+                    self._claim_ack=dict(challenge=challenge,scope_sha256=scope,manifest_sha256=digest,
+                        issued=issued,expires=expires,nonce=claim_nonce,authority_fingerprint=self._claim_pin,
+                        signature=signature.hex())
             self._nonces.add(nonce)
             if method=='identity':
                 result=self._adapter.identity(timeout=remaining())

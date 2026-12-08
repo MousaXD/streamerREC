@@ -715,3 +715,29 @@ now also require the original DELETE journal mode. Changing to WAL during
 verification is refused even when the main inode and consumed tuple match.
 No mode is automatically repaired or switched back; external rollback
 resistance and independent authority remain prerequisites.
+
+### Exact archive linking and optional signed collector admission
+
+Archive framing now requires the exact ASCII canonical header emitted by
+all historical encode() calls; signed receipt, manifest, observation, key,
+signature and transcript bytes are not normalized or rewritten. Linux
+publication holds the fsynced staging descriptor through the no-replace
+link using /proc/self/fd, samples the linked and staging inodes before
+cleanup, fsyncs the resulting one-link file and parent, and checks the
+public identity again after the short ledger guard exits. On non-Linux
+POSIX, the existing pathname link remains a sampled boundary; missing
+Linux descriptor-link support fails closed. A displaced stage or ambiguous
+post-link outcome is preserved, not repaired or overwritten.
+
+Scope-4 ScopedCollectorAuthority optionally requires a separately pinned
+Ed25519 collector-claim acknowledgement before any provider adapter call.
+Explicit require_signed_claim=True and both key/pin are required; omission,
+boolean fallback, evidence-key substitution and replay fail closed. The
+new domain binds the exact challenge, scope digest, manifest digest,
+issued/expiry and fresh nonce. A separately retainable original admission
+acknowledgement is available, without changing transcript or archive bytes.
+The existing legacy boolean adapter remains supported only when the signed
+mode is not requested. Actual durable one-use authority, provider identity,
+revocation after the last sample and independent key custody remain external
+requirements; the original collector claim is not part of v1 archive
+completion evidence and does not itself authorize deletion.

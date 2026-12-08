@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import stat
 import struct
+import sys
 import tempfile
 import time
 
@@ -72,8 +73,12 @@ def decode(raw):
         value = raw[pos:pos+size]
         pos += size
         return value
-    context = evidence.strict_json(take(HEADER_LIMIT))
+    header = take(HEADER_LIMIT)
+    context = evidence.strict_json(header)
     validate_context(context)
+    # Historical encode() always emitted this exact canonical header.
+    # Keep the signed payload bytes untouched; reject alternate framing.
+    evidence.require(header==json.dumps(context,sort_keys=True,separators=(',',':')).encode('ascii'))
     parts = {name: take(limit) for name, limit in LIMITS.items()}
     evidence.require(pos == len(raw))
     return context, parts
@@ -165,28 +170,43 @@ def publish(root, context, parts, remaining, *, with_identity=False, publication
                 info = os.fstat(stream.fileno())
                 private_file(info)
                 evidence.require(info.st_size == len(raw))
-            with (publication_guard() if publication_guard is not None else nullcontext()):
-                remaining()
-                current()
-                evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == identity(info))
-                os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-                evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == created)
-                os.unlink(temporary, dir_fd=fd)
-                owns_temp = False
-                os.fsync(fd)
-                current()
-                final = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                private_file(final)
-                evidence.require(identity(final) == identity(info) and final.st_size == len(raw)
-                                 and final.st_mtime_ns == info.st_mtime_ns)
-                # Re-read the exact bounded public inode. Link/unlink legitimately
-                # changes ctime, but replacement or modified bytes cannot be
-                # acknowledged as the snapshot we verified.
-                retained, observed = read_pinned(fd, name)
-                evidence.require(retained == raw and identity(observed) == identity(info))
-                current()
-                remaining()
-                published_identity=archive_identity(fd,observed)
+                with (publication_guard() if publication_guard is not None else nullcontext()):
+                    remaining()
+                    current()
+                    evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == identity(info))
+                    if sys.platform.startswith('linux'):
+                        # Link the exact fsynced descriptor, not a possibly
+                        # substituted source pathname at the last syscall.
+                        os.link(f'/proc/self/fd/{stream.fileno()}',name,dst_dir_fd=fd,follow_symlinks=True)
+                    else:
+                        os.link(temporary,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+                    linked=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    evidence.require(identity(linked)==created and linked.st_nlink==2)
+                    evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == created)
+                    os.unlink(temporary, dir_fd=fd)
+                    owns_temp = False
+                    os.fsync(stream.fileno())
+                    os.fsync(fd)
+                    current()
+                    final = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    private_file(final)
+                    evidence.require(identity(final) == identity(info) and final.st_size == len(raw)
+                                     and final.st_mtime_ns == info.st_mtime_ns)
+                    # Re-read the exact bounded public inode. Link/unlink legitimately
+                    # changes ctime, but replacement or modified bytes cannot be
+                    # acknowledged as the snapshot we verified.
+                    retained, observed = read_pinned(fd, name)
+                    evidence.require(retained == raw and identity(observed) == identity(info))
+                    current()
+                    remaining()
+                    published_identity=archive_identity(fd,observed)
+            # The publication guard may itself perform durable checks on
+            # exit. Sample the exact public inode again afterwards.
+            remaining()
+            current()
+            final=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            private_file(final)
+            evidence.require(archive_identity(fd,final)==published_identity)
         finally:
             if owns_temp and created is not None:
                 # Do not remove a substituted name even on a failed attempt.
