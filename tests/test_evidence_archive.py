@@ -342,6 +342,22 @@ with patch.object(a.os,'link',side_effect=crash):
         self.assertFalse(list(self.root.glob('*.srev')))
         self.assertFalse(completed)
 
+    def test_evidence_input_refuses_identical_path_replacement_during_read(self):
+        directory=self.root/'inputs';directory.mkdir()
+        part=directory/'part';part.write_bytes(b'fixture')
+        clone=self.root/'clone';clone.mkdir();(clone/'part').write_bytes(b'fixture')
+        original=os.fstat
+        changed=[]
+        def sample(fd):
+            info=original(fd)
+            if not changed:
+                directory.rename(self.root/'displaced');clone.rename(directory);changed.append(True)
+            return info
+        with patch.object(evidence.os,'fstat',side_effect=sample):
+            with self.assertRaises(ValueError):evidence.read_bytes(part,64)
+        self.assertTrue(changed)
+        self.assertEqual(part.read_bytes(),b'fixture')
+
     def test_consume_refuses_archive_replacement_during_final_ledger_sample(self):
         receipt=self.root/'receipt';receipt.write_text('{}')
         scope=self.root/'scope'

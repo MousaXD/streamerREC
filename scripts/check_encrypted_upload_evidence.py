@@ -35,7 +35,8 @@ def require(condition):
 
 
 def read_bytes(path, limit):
-    require(not path.is_symlink() and path.is_file())
+    named = path.lstat()
+    require(stat.S_ISREG(named.st_mode))
     fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
                  getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
     with os.fdopen(fd, 'rb') as stream:
@@ -44,7 +45,11 @@ def read_bytes(path, limit):
         raw = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
         identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-        require(len(raw) == before.st_size and identity(before) == identity(after))
+        # A renamed parent can preserve the opened inode and its ctime
+        # while substituting the public pathname. Sample both names.
+        final=path.lstat()
+        require(stat.S_ISREG(final.st_mode) and len(raw) == before.st_size
+                and identity(named)==identity(before)==identity(after)==identity(final))
     return raw
 
 
