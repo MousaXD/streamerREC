@@ -39,9 +39,9 @@ class UnixCollectorExchange:
     def __call__(self, request, *, timeout):
         evidence.require(isinstance(request, bytes) and 0 < len(request) <= 4096
                          and type(timeout) in (int, float) and 0 < timeout <= 5)
+        deadline = time.monotonic() + timeout
         before = os.lstat(self.path)
         evidence.require(stat.S_ISSOCK(before.st_mode) and before.st_uid == self.expected_uid)
-        deadline = time.monotonic() + timeout
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             def remaining():
                 seconds = deadline - time.monotonic()
@@ -98,7 +98,9 @@ class AuthenticatedCollectorAdapter:
                             'nonce':secrets.token_hex(32),'method':method,**args},
                            sort_keys=True,separators=(',',':')).encode('ascii')
         evidence.require(len(request)<=4096)
-        reply=self.exchange(request,timeout=timeout)
+        remaining=deadline-self.monotonic()
+        evidence.require(0<remaining<=timeout)
+        reply=self.exchange(request,timeout=remaining)
         evidence.require(isinstance(reply,bytes) and 64<len(reply)<=64+MAX_SIGNED_REPLY
                          and self.monotonic()<deadline)
         raw=reply[64:]
@@ -106,7 +108,7 @@ class AuthenticatedCollectorAdapter:
         evidence.require(0<remaining<=timeout)
         evidence.verify_signature(self.key,reply[:64],response_message(request,raw),timeout=remaining)
         result=evidence.strict_json(raw)
-        evidence.require(isinstance(result,dict) and self.monotonic()<=deadline)
+        evidence.require(isinstance(result,dict) and self.monotonic()<deadline)
         return result
 
     def identity(self, *, timeout):
@@ -120,19 +122,41 @@ class AuthenticatedCollectorAdapter:
 def collect_authenticated(receipt_path, manifest_path, scope_path, *, collector_key,
                           collector_fingerprint, exchange, **kwargs):
     """Use only authenticated per-call evidence; no implicit unsigned fallback."""
-    evidence.require(collector_fingerprint!=kwargs.get('manifest_fingerprint') and 'adapter' not in kwargs and 'recheck' not in kwargs)
+    evidence.require(collector_fingerprint!=kwargs.get('manifest_fingerprint') and 'adapter' not in kwargs
+                     and 'recheck' not in kwargs and '_window' not in kwargs)
+    clock=kwargs.get('clock',time.time)
+    monotonic=kwargs.get('monotonic',time.monotonic)
+    window=_collection_window(kwargs['issued'],kwargs['expires'],clock,monotonic)
     scope,actual_scope=evidence.read(scope_path)
     evidence.require(actual_scope==kwargs['scope_digest'] and isinstance(scope,dict))
     if scope.get('schema')==2:
         evidence.require(scope.get('collector_key_sha256')==collector_fingerprint)
     adapter=AuthenticatedCollectorAdapter(exchange=exchange,challenge=kwargs['challenge'],
         scope_digest=kwargs['scope_digest'],key=collector_key,fingerprint=collector_fingerprint,
-        monotonic=kwargs.get('monotonic',time.monotonic))
-    return collect(receipt_path,manifest_path,scope_path,adapter=adapter,recheck=True,**kwargs)
+        monotonic=monotonic)
+    return _collect(receipt_path,manifest_path,scope_path,adapter=adapter,recheck=True,_window=window,**kwargs)
+
+
+def _collection_window(issued,expires,clock,monotonic):
+    started=monotonic()
+    wall_started=clock()
+    evidence.require(evidence.timestamp(issued) and evidence.timestamp(expires)
+                     and issued<=wall_started<expires and 1<=expires-issued<=3600)
+    return wall_started,started
+
+
+def _authorization_budget(window,expires,clock,monotonic):
+    wall_started,started=window
+    current=clock()
+    elapsed=monotonic()-started
+    left=expires-wall_started-elapsed
+    evidence.require(wall_started<=current<expires and elapsed>=0 and left>0)
+    return min(5,left,expires-current)
 
 
 def _authorized_context(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
-                        manifest_key, manifest_fingerprint, manifest_signature):
+                        manifest_key, manifest_fingerprint, manifest_signature, remaining):
+    remaining()
     evidence.require(isinstance(challenge,str) and evidence.SHA.fullmatch(challenge) is not None)
     receipt,receipt_digest=evidence.read(receipt_path)
     scope,actual_scope=evidence.read(scope_path)
@@ -142,18 +166,15 @@ def _authorized_context(receipt_path, manifest_path, scope_path, *, challenge, s
     manifest,digest=evidence.read(manifest_path)
     key=evidence.verified_key(manifest_key,manifest_fingerprint)
     evidence.verify_signature(key,evidence.read_bytes(manifest_signature,64),
-                              evidence.signature_message('manifest',challenge,digest))
+                              evidence.signature_message('manifest',challenge,digest),timeout=remaining())
     expected=evidence.validate_manifest(receipt,receipt_digest,manifest,scope=scope,scope_digest=scope_digest)
+    remaining()
     return receipt,receipt_digest,scope,manifest,digest,expected
 
 
 def _parent_first(expected, root):
-    def depth(object_id):
-        count=0
-        while object_id!=root:
-            object_id=expected[object_id]['parents'][0];count+=1
-        return count
-    return sorted(expected,key=lambda i:(depth(i),i))
+    depths=evidence.ancestry_depths(expected,root)
+    return sorted(expected,key=lambda i:(depths[i],i))
 
 
 def _checked_metadata(response, identity, object_id, expected):
@@ -176,14 +197,14 @@ class ScopedCollectorAuthority:
     def __init__(self, receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
                  manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
                  adapter, claim_challenge, sign, clock=time.time, monotonic=time.monotonic):
-        wall_started=clock()
+        window=_collection_window(issued,expires,clock,monotonic)
+        wall_started,started=window
+        self._deadline=started+(expires-wall_started)
         current=int(wall_started)
-        evidence.require(evidence.timestamp(issued) and evidence.timestamp(expires)
-                         and issued <= wall_started < expires and 1 <= expires-issued <= 3600)
-        self._deadline=monotonic()+expires-wall_started
         _,_,scope,manifest,digest,expected=_authorized_context(receipt_path,manifest_path,scope_path,
             challenge=challenge,scope_digest=scope_digest,manifest_key=manifest_key,
-            manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature)
+            manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature,
+            remaining=lambda:_authorization_budget(window,expires,clock,monotonic))
         evidence.require(manifest['completed_at'] <= current and callable(claim_challenge) and callable(sign))
         self._identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
         self._expected=expected
@@ -219,9 +240,9 @@ class ScopedCollectorAuthority:
             end=min(self._deadline,started+timeout)
             def remaining():
                 current=self._clock(); left=end-self._monotonic()
-                evidence.require(self._last<=current<=expires and 0<left<=timeout)
+                evidence.require(self._last<=current<expires and 0<left<=timeout)
                 self._last=current
-                return left
+                return min(left,expires-current)
             # Claim before any adapter call. A restart cannot retry a claimed
             # challenge if the supplied durable authority really is independent.
             if self._position==0:
@@ -258,24 +279,32 @@ def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
     Adapter results are assertions of that trusted adapter, not independent
     provider signatures. It must actually enforce supplied timeout.
     """
-    wall_started=clock()
-    current=int(wall_started)
-    evidence.require(evidence.timestamp(issued) and evidence.timestamp(expires)
-                     and issued <= wall_started < expires and 1 <= expires-issued <= 3600)
-    deadline=monotonic()+expires-wall_started
+    return _collect(receipt_path,manifest_path,scope_path,challenge=challenge,scope_digest=scope_digest,
+                    manifest_key=manifest_key,manifest_fingerprint=manifest_fingerprint,
+                    manifest_signature=manifest_signature,issued=issued,expires=expires,adapter=adapter,
+                    clock=clock,monotonic=monotonic,recheck=recheck,
+                    _window=_collection_window(issued,expires,clock,monotonic))
+
+
+def _collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
+             manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
+             adapter, _window, clock=time.time, monotonic=time.monotonic, recheck=False):
+    wall_started,monotonic_started=_window
     receipt,receipt_digest,scope,manifest,digest,expected=_authorized_context(receipt_path,manifest_path,scope_path,
         challenge=challenge,scope_digest=scope_digest,manifest_key=manifest_key,
-        manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature)
+        manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature,
+        remaining=lambda:_authorization_budget(_window,expires,clock,monotonic))
     # No adapter invocation before uploader authentication, scope and complete
     # declared ancestry validation. Parent-first reads stop on foreign roots.
     identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
     last=wall_started
     def check_time():
         nonlocal last
-        current=clock(); remaining=deadline-monotonic()
-        evidence.require(last <= current <= expires and 0<remaining<=expires-wall_started)
+        current=clock(); elapsed=monotonic()-monotonic_started
+        remaining=expires-wall_started-elapsed
+        evidence.require(last <= current < expires and elapsed>=0 and remaining>0)
         last=current
-        return int(current),min(5,remaining)
+        return int(current),min(5,remaining,expires-current)
     def checked_call(call, *args, **kwargs):
         _,timeout=check_time()
         end=monotonic()+timeout

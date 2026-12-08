@@ -22,6 +22,23 @@ from scripts import collect_upload_observation as collector
 
 
 class EncryptedUploadEvidenceTests(unittest.TestCase):
+    def test_maximum_depth_ancestry_is_iterative_and_parent_first(self):
+        root='f0'
+        expected={f'f{i}':{'parents':[f'f{i-1}'] if i else [],
+                           'mimeType':evidence.FOLDER}
+                  for i in reversed(range(evidence.MAX_OBJECTS))}
+        ordered=collector._parent_first(expected,root)
+        self.assertEqual(ordered,[f'f{i}' for i in range(evidence.MAX_OBJECTS)])
+        self.assertEqual(evidence.ancestry_depths(expected,root)[ordered[-1]],evidence.MAX_OBJECTS-1)
+        for parent in ('f1023','missing'):
+            expected['f1']['parents']=[parent]
+            with self.assertRaises(ValueError):
+                collector._parent_first(expected,root)
+        expected['f1']['parents']=[root]
+        expected['f1']['mimeType']='application/octet-stream'
+        with self.assertRaises(ValueError):
+            collector._parent_first(expected,root)
+
     def setUp(self):
         fixture = tempfile.TemporaryDirectory()
         self.addCleanup(fixture.cleanup)
@@ -523,6 +540,20 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
                       manifest_signature=keys['manifest_signature'],issued=1000,expires=1060,clock=lambda:1010,
                       collector_key=keys['observation_key'],collector_fingerprint=pins[1],exchange=transport)
             return collector.collect_authenticated(self.receipt,self.manifest,scope_path,**{**args,**overrides})
+        # The authenticated wrapper's scope/key preflight must consume the
+        # same elapsed-time budget as signature and provider work.
+        elapsed=[0.]
+        original_key=evidence.verified_key
+        def late_key(*args):
+            result=original_key(*args)
+            elapsed[0]=.2
+            return result
+        with patch.object(evidence,'verified_key',side_effect=late_key), \
+             patch.object(evidence,'verify_signature',wraps=evidence.verify_signature) as verify:
+            with self.assertRaises(ValueError):
+                authenticated(clock=lambda:1059.9,monotonic=lambda:elapsed[0])
+            verify.assert_not_called()
+        self.assertFalse(signed_calls)
         observation=authenticated()
         self.assertEqual(len(signed_calls),13)
         self.assertEqual(len({r['nonce'] for r in signed_calls}),13)
@@ -554,6 +585,22 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
                       manifest_signature=keys['manifest_signature'],issued=1000,expires=1060,clock=lambda:1010,
                       adapter=adapter,claim_challenge=claim,sign=sign_response)
             return collector.ScopedCollectorAuthority(self.receipt,self.manifest,scope_path,**{**args,**overrides})
+        elapsed[0]=0.
+        with patch.object(evidence,'verified_key',side_effect=late_key), \
+             patch.object(evidence,'verify_signature',wraps=evidence.verify_signature) as verify:
+            with self.assertRaises(ValueError):
+                authority(Adapter(),clock=lambda:1059.9,monotonic=lambda:elapsed[0])
+            verify.assert_not_called()
+        elapsed[0]=0.
+        # A still-valid preflight receives only its remaining fractional
+        # deadline, not the default five-second signature allowance.
+        def timed_verify(*args,**kw):
+            self.assertGreater(kw['timeout'],0)
+            self.assertLess(kw['timeout'],.11)
+            elapsed[0]=.2
+        with patch.object(evidence,'verify_signature',side_effect=timed_verify):
+            with self.assertRaises(ValueError):
+                authority(Adapter(),clock=lambda:1059.9,monotonic=lambda:elapsed[0])
         for overrides in ({'manifest_fingerprint':'0'*64},{'scope_digest':'0'*64},{'clock':lambda:1061}):
             adapter=Adapter()
             with self.assertRaises(ValueError):authority(adapter,**overrides)

@@ -198,6 +198,29 @@ def compare(receipt_path, manifest_path, observation_path, *, manifest_digest, o
                           now=now, max_age=max_age)
 
 
+def ancestry_depths(expected, root):
+    """Validate each parent edge once; iterative even at maximum depth."""
+    require(root in expected and expected[root]['mimeType']==FOLDER
+            and not any(parent in expected for parent in expected[root]['parents']))
+    depths={root:0}
+    for object_id in expected:
+        trail=[]
+        visiting=set()
+        while object_id not in depths:
+            require(object_id not in visiting)
+            visiting.add(object_id)
+            trail.append(object_id)
+            parents=expected[object_id]['parents']
+            require(len(parents)==1 and parents[0] in expected
+                    and expected[parents[0]]['mimeType']==FOLDER)
+            object_id=parents[0]
+        depth=depths[object_id]
+        for child in reversed(trail):
+            depth+=1
+            depths[child]=depth
+    return depths
+
+
 def validate_manifest(receipt, receipt_digest, manifest, *, scope=None, scope_digest=None):
     require(isinstance(receipt, dict))
     for name, digest, size in (('media', 'md5', 'bytes'), ('metadata', 'metadata_md5', 'metadata_bytes')):
@@ -221,19 +244,9 @@ def validate_manifest(receipt, receipt_digest, manifest, *, scope=None, scope_di
         roles.add(role)
     require({'media','metadata','folder'} <= roles)
     root = manifest['root_id']
-    require(root in expected and expected[root]['mimeType'] == FOLDER)
-    require(not any(parent in expected for parent in expected[root]['parents']))
     # Every declared object must have a complete, acyclic folder chain to
     # the manifest root; never infer missing folders from a name match.
-    for object_id in expected:
-        visited = set()
-        while object_id != root:
-            require(object_id not in visited)
-            visited.add(object_id)
-            parents = expected[object_id]['parents']
-            require(len(parents) == 1 and parents[0] in expected
-                    and expected[parents[0]]['mimeType'] == FOLDER)
-            object_id = parents[0]
+    ancestry_depths(expected,root)
     if scope is not None:
         validate_scope(scope,receipt_digest)
         validate_mapping(receipt,manifest,expected,scope,scope_digest)
