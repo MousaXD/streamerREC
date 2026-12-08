@@ -129,6 +129,105 @@ except RuntimeError:
         rolled.verify(self.snapshot)
         with self.assertRaises(state_store.SnapshotConflict):rolled.require_anchor(current)
 
+    def test_checkpoint_tracks_invalidations_before_any_removal_witness(self):
+        import copy
+        clean=copy.deepcopy(self.snapshot)
+        clean['recordings']['r']['backup']={'destination':'fixture:remote','verified_at':1000}
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(clean)
+        state_store.save(self.path,clean)
+        old_db=self.path.with_suffix('.sqlite3').read_bytes()
+        old_export=json.dumps(clean)
+        changed=copy.deepcopy(clean)
+        changed['recordings']['r'].update(backup_error='negative proof',backup_checksum_required=True)
+        self.assertTrue(checkpoint.advance(changed))
+        state_store.save(self.path,changed)
+        self.path.write_text(json.dumps(changed))
+        self.path.with_suffix('.sqlite3').write_bytes(old_db)
+        self.path.write_text(old_export)
+        with self.assertRaises(state_store.SnapshotConflict):
+            state_store.load(self.path,verify=state_store.RemovalCheckpoint(self.path).verify)
+
+    def test_checkpoint_export_must_match_exact_claimed_projection(self):
+        import copy
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        before=self.removal_fixture()
+        before['recordings']['r']['backup_error']='pending'
+        checkpoint.advance(before)
+        after=copy.deepcopy(before)
+        after['recordings']['r']['backup_error']='revoked'
+        checkpoint.advance(after)
+        # A legitimate earlier export is an exact known prefix.
+        self.path.write_text(json.dumps(before))
+        state_store.require_removal_continuity(self.path,after,checkpoint=checkpoint)
+        for snapshot in (before,after):
+            substituted=copy.deepcopy(snapshot)
+            substituted['recordings']['r'].pop('backup_checksum_required')
+            for escaped in (False,True):
+                raw=json.dumps(substituted)
+                if escaped:
+                    raw=raw.replace('"backup_removal"','"backup_\\u0072emoval"').replace('"_removal_checkpoint"','"_removal_\\u0063heckpoint"')
+                self.path.write_text(raw)
+                with self.subTest(escaped=escaped,tip=snapshot['settings']),self.assertRaises(state_store.SnapshotConflict):
+                    state_store.require_removal_continuity(self.path,after,checkpoint=checkpoint)
+
+    def test_v1_projection_migrates_without_rewriting_chain(self):
+        import copy,hashlib
+        data=self.removal_fixture()
+        review=data['recordings']['r']
+        fields=('backup_removal','backup_error','backup_checksum_required','local_removed_at','filepath','backup','backup_copies')
+        row=json.dumps(['r',{k:review[k] for k in fields if k in review}],sort_keys=True,separators=(',',':')).encode('ascii')
+        projection=hashlib.sha256(b'StreamRec removal projection v1\0'+len(row).to_bytes(4,'big')+row).digest()
+        entry=state_store._REMOVAL_RECORD.pack(1,bytes(32),projection)
+        old=state_store._REMOVAL_MAGIC+entry
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.path.write_bytes(old);checkpoint.path.chmod(0o600)
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        pin=checkpoint.tip()
+        data['settings'][state_store.REMOVAL_CHECKPOINT_KEY]=pin
+        state_store.save(self.path,data)
+        self.path.write_text(json.dumps(data))
+        checkpoint.verify(data)
+        updated=copy.deepcopy(data)
+        state_store.save(self.path,updated,checkpoint=checkpoint)
+        self.assertTrue(checkpoint.path.read_bytes().startswith(old))
+        self.assertEqual(checkpoint.tip()['sequence'],2)
+        checkpoint.require_anchor(pin)
+        state_store.require_removal_continuity(self.path,updated,checkpoint=checkpoint)
+        state_store.RemovalCheckpoint(self.path).verify(updated)
+
+    def test_checkpoint_bearing_export_does_not_recreate_missing_database(self):
+        data=self.removal_fixture()
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(data)
+        state_store.save(self.path,data)
+        self.path.write_text(json.dumps(data))
+        db=self.path.with_suffix('.sqlite3')
+        db.unlink()
+        with self.assertRaisesRegex(state_store.SnapshotConflict,'database missing'):
+            state_store.load(self.path,verify=checkpoint.verify)
+        self.assertFalse(db.exists())
+
+    def test_checkpoint_save_refuses_same_revision_revocation_or_stale_cas(self):
+        import copy,sqlite3
+        data=copy.deepcopy(self.snapshot)
+        data['recordings']['r']['backup']={'destination':'fixture:remote'}
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        revision=state_store.save(self.path,data,checkpoint=checkpoint)
+        raw=checkpoint.path.read_bytes()
+        updated=copy.deepcopy(data)
+        updated['recordings']['r']['backup_error']='new attempt'
+        with self.assertRaisesRegex(state_store.SnapshotConflict,'revision changed'):
+            state_store.save(self.path,updated,checkpoint=checkpoint,expected_revision=revision-1)
+        self.assertEqual(checkpoint.path.read_bytes(),raw)
+        with sqlite3.connect(self.path.with_suffix('.sqlite3')) as db:
+            revoked={**data['recordings']['r'],'backup_error':'external invalidation','backup_checksum_required':True}
+            db.execute("UPDATE entities SET payload=? WHERE kind='recordings' AND id='r'",(json.dumps(revoked),))
+        with self.assertRaisesRegex(state_store.SnapshotConflict,'differs from metadata'):
+            state_store.save(self.path,updated,checkpoint=checkpoint,expected_revision=revision)
+        self.assertEqual(checkpoint.path.read_bytes(),raw)
+        self.assertEqual(state_store.load(self.path)['recordings']['r'],revoked)
+
     def test_checkpoint_process_exit_after_intent_before_metadata_commit(self):
         import subprocess,sys
         checkpoint=state_store.RemovalCheckpoint(self.path)
@@ -224,15 +323,15 @@ with application_owner(p):
     def test_migration_does_not_replace_a_concurrently_saved_snapshot(self):
         self.path.write_text(json.dumps(self.snapshot))
         newer = {**self.snapshot, 'recordings': {'new': {'id': 'new'}}}
-        read_text = Path.read_text
+        read_legacy = state_store._read_legacy
 
-        def read_and_commit(path, *args, **kwargs):
-            result = read_text(path, *args, **kwargs)
-            # Another writer commits between the legacy read and migration.
+        def read_and_commit(path):
+            result = read_legacy(path)
+            # Another writer commits between the stable legacy read and migration.
             state_store.save(self.path, newer)
             return result
 
-        with patch.object(Path, 'read_text', autospec=True, side_effect=read_and_commit):
+        with patch.object(state_store, '_read_legacy', side_effect=read_and_commit):
             self.assertEqual(state_store.load(self.path), newer)
         self.assertEqual(state_store.load(self.path), newer)
 
@@ -325,7 +424,7 @@ class StatePersistenceTests(unittest.IsolatedAsyncioTestCase):
                 self.record['backup_removal']=dict(schema=1,attempt='1'*32,mode='full',phase='pending',
                     path=str(self.path.parent/'sample.mp4'),file=[1,2,13,4,5],parent=[1,7],
                     receipt_sha256='2'*64,worker=None,started=1000)
-                with patch.object(state_store,'save',side_effect=OSError('fixture disk failure')):
+                with patch.object(state_store,'_save_snapshot',side_effect=OSError('fixture disk failure')):
                     self.assertFalse(main._save_state_sync(durable=True))
                 self.assertTrue(main._state_load_failed)
                 self.assertFalse(main._save_state_sync(durable=True))

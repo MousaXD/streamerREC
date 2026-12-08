@@ -229,3 +229,43 @@ authority is installed. The additional owner/checkpoint observations also
 fence backup playback, jobs, catalog recovery, retention, direct deletion and
 moves, and narrow (not eliminate) the final stat/unlink race. No evidence
 here authorizes a deletion or an actual production rollback.
+
+### Receipt projection continuity (twenty-fourth continuation)
+
+Projection v2 commits primary/mirror receipts, checksum-required and error
+invalidations, removal witnesses, removal timestamps, recording IDs, paths
+and sizes, even for records without an eviction attempt. The existing
+72-byte chain framing and historical v1 digests are unchanged. A v1 tip can
+be verified under its original domain; the next successful authoritative
+save appends a v2 projection, preserving all previous chain entries. Earlier
+v1 entries still attest only their narrower projection.
+
+Under the SQLite writer transaction, the revision CAS and the previously
+committed protected projection are checked before appending new intent.
+A same-revision conflicting receipt or stale writer cannot bless a new
+chain entry. An append followed by a failed metadata commit still requires
+reconciliation; it is never truncated automatically. A rollback export
+must match the projection at its own known tip, not merely contain a valid
+tip string. Unmarked legacy exports can match the initial baseline only.
+Startup parses a stable regular export with duplicate-key rejection and
+a 128 MiB byte limit, including escaped field names. An export carrying a
+checkpoint cannot automatically recreate a missing authoritative database:
+SQLite-only job and event history would be lost. Preserve all artifacts.
+
+Current worker sync, metadata update, and mirror publication additionally
+sample the returned instance/epoch before committing the receipt. Restore
+publication and each remote range delivery check the actual committed
+recording fields (bounded SQLite read contention) as well as the in-memory
+receipt and worker identity. A committed conflict stops further metadata
+writes; a late displaced parent is rejected before the final unlink.
+Legacy workers with absent proof identities retain their weaker protocol.
+Local collector ownership refusal preserves its existing 409 contract.
+
+The extra projection validation scans the library on save and startup;
+per-range checks read one SQLite row, not the whole library. These checks
+trade some I/O and stricter availability for continuity. Neither the byte
+limit nor the SQLite busy timeout bounds kernel/FUSE stalls; no throughput
+or same-UID atomicity claim follows. A hostile writer able to replace all
+local artifacts still needs an independently protected current anchor to
+be detected. Quiesce old binaries before migration/rollback; old v1-only
+implementations cannot validate the new v2 tip. No deletion authorization.

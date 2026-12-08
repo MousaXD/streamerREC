@@ -976,7 +976,8 @@ def _save_state_sync(*, durable=False, signer_append=None):
     for rid, rec in list(recordings.items()):
         if rec.get("status") in ("completed", "error", "archived", "recording", "starting"):
             saved_recordings[rid] = {k: v for k, v in rec.items() if k not in ("pid", "_viewer_probe_at", "_verified_room_observation")}
-    checkpoint_advanced = False
+    checkpoint = _state_removal_checkpoint
+    checkpoint_before = len(checkpoint.chain) if checkpoint is not None else None
     try:
         owner_args = {}
         if _state_owner_check is not None:
@@ -989,8 +990,8 @@ def _save_state_sync(*, durable=False, signer_append=None):
         if _maintenance_state["generation"]:
             saved_settings[_MAINTENANCE_KEY] = dict(_maintenance_state)
         data = {"channels": saved_channels, "settings": saved_settings, "recordings": saved_recordings}
-        if _state_removal_checkpoint is not None:
-            checkpoint_advanced = _state_removal_checkpoint.advance(data)
+        if checkpoint is not None:
+            owner_args["checkpoint"] = checkpoint
         if signer_append is None:
             if proof is not None and _state_export_identity() == proof[1]:
                 saved = state_store.save(STATE_FILE, data, reuse_revision=proof[0], **owner_args)
@@ -1002,7 +1003,8 @@ def _save_state_sync(*, durable=False, signer_append=None):
         if _state_owner_check is not None:
             _state_owner_revision = saved
     except Exception as e:
-        if checkpoint_advanced or isinstance(e,(state_store.SnapshotConflict,state_store.OwnerConflict)):
+        if ((checkpoint is not None and (checkpoint.failed or len(checkpoint.chain)!=checkpoint_before))
+                or isinstance(e,(state_store.SnapshotConflict,state_store.OwnerConflict))):
             _state_load_failed = True
         logger.warning("Failed to commit SQLite state: %s", e)
         return False
@@ -1059,7 +1061,9 @@ def _load_state():
             state_store.require_removal_continuity(STATE_FILE,data,checkpoint=_state_removal_checkpoint)
         if _state_removal_checkpoint is not None:
             _state_removal_checkpoint.verify(data)
-            _state_removal_checkpoint.advance(data)
+            # Upgrade the projection on the next matching authoritative commit.
+            if not _state_removal_checkpoint.chain:
+                _state_removal_checkpoint.advance(data)
         if data is None:
             return
         # Internal admission state is not editable through settings or import.
@@ -4843,6 +4847,8 @@ def _store_receipt(rec, ref, primary=False):
 
 def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "backup_error", "backup_checksum_required","backup_removal")):
     """Publish only a committed SQLite receipt; preserve missing fields on failure."""
+    if not _metadata_owner_current():
+        raise RuntimeError("Metadata ownership requires reconciliation")
     previous = {key:rec[key] for key in fields if key in rec}
     try:
         update()
@@ -4910,7 +4916,7 @@ async def _sync_mirrors(rec, primary, *, targets=None):
     metadata = deepcopy(_backup_metadata(rec))
     review = deepcopy(rec.get("backup_removal"))
     def check_owner():
-        if (recordings.get(rec.get("id")) is not rec or not _backup_eligible(rec)
+        if (not _metadata_owner_current() or recordings.get(rec.get("id")) is not rec or not _backup_eligible(rec)
                 or rec.get("backup_removal") != review
                 or rec.get("backup") is not primary or primary != expected
                 or rec.get("backup_copies", []) != copies or _mirror_targets() != config
@@ -4935,21 +4941,26 @@ async def _sync_mirrors(rec, primary, *, targets=None):
         check_owner()
         ref = _mirror_receipt(rec, target)
         if matches(ref, target):
-            result = await call_backup("verify", timeout=240, ref=deepcopy(ref))
+            result = await call_backup("verify", timeout=240, ref=deepcopy(ref), proof_identity=True)
             check_owner()
             if result.get("verified") is True:
+                await _require_worker_proof(_worker_proof_identity(result))
+                check_owner()
                 _commit_receipt_state(rec,lambda: store_mirror({**ref, "verified_at":time.time(),
                                                                "verification_method":"checksum"}))
                 copies = deepcopy(rec.get("backup_copies", []))
                 continue
         result = await call_backup("replicate", timeout=14800, ref=deepcopy(expected),
-                                   destination=target["destination"], destination_identity=target.get("identity"))
+                                   destination=target["destination"], destination_identity=target.get("identity"),
+                                   proof_identity=True)
         check_owner()
         candidate = result.get("ref")
         if not matches(candidate, target):
             raise RuntimeError("Secondary backup identity differs from verified primary")
         if not _receipt_proof_mode(candidate,False):
             raise RuntimeError("Secondary backup did not confirm checksum verification")
+        await _require_worker_proof(_worker_proof_identity(result))
+        check_owner()
         _commit_receipt_state(rec,lambda: store_mirror(candidate))
         copies = deepcopy(rec.get("backup_copies", []))
 
@@ -5293,6 +5304,30 @@ async def _require_published_eviction_proof(rec, receipt, expected, identity, *,
         raise
 
 
+def _require_committed_backup_state(rec):
+    """Sample the committed receipt before delivery/publication, not a lease."""
+    global _state_load_failed, _state_export_current, _state_export_proof
+    if not _metadata_owner_current():
+        raise RuntimeError("Metadata ownership requires reconciliation")
+    if _state_owner_check is None:
+        return
+    names=("backup","backup_copies","backup_error","backup_checksum_required","backup_removal",
+           "filepath","local_removed_at","bytes")
+    try:
+        if _state_owner_revision is None:
+            raise state_store.SnapshotConflict("Backup recording not committed")
+        state_store.require_recording_snapshot(STATE_FILE,rec["id"],
+            {k:rec[k] for k in names if k in rec},saved=_state_owner_revision,field_names=names,timeout=.25)
+    except (OSError,ValueError,sqlite3.Error) as exc:
+        if isinstance(exc,state_store.SnapshotConflict):
+            _state_load_failed=True
+            _state_export_current=False
+            _state_export_proof=None
+        raise RuntimeError("Committed backup evidence unavailable or changed") from None
+    if not _metadata_owner_current():
+        raise RuntimeError("Metadata ownership requires reconciliation")
+
+
 async def _backup_preview(rec, request):
     import copy
     ref = rec.get("backup")
@@ -5360,6 +5395,7 @@ async def _backup_preview(rec, request):
         return raw
     chunk = min(read_size,end-start+1)
     try:
+        _require_committed_backup_state(rec)
         first_data = await read(start,chunk)
         first_delivery_deadline = time.monotonic() + 5
     except (RuntimeError,ValueError,KeyError) as exc:
@@ -5371,6 +5407,7 @@ async def _backup_preview(rec, request):
             raise RuntimeError("Buffered backup range expired before delivery; retry")
         await _require_worker_proof(identity)
         require_current()
+        _require_committed_backup_state(rec)
         if time.monotonic()>=first_delivery_deadline:
             raise RuntimeError("Buffered backup range expired before delivery; retry")
         yield first_data
@@ -5380,6 +5417,7 @@ async def _backup_preview(rec, request):
             delivery_deadline = time.monotonic() + 5
             await _require_worker_proof(identity)
             require_current()
+            _require_committed_backup_state(rec)
             if time.monotonic() >= delivery_deadline:
                 raise RuntimeError("Buffered backup range expired before delivery; retry")
             yield raw
@@ -5719,7 +5757,8 @@ def _require_removal_export(rec, expected_export):
     fields = {k:rec[k] for k in names if k in rec}
     proof = _state_export_proof
     try:
-        state_store.require_recording_snapshot(STATE_FILE,rec["id"],fields,saved=proof[0],field_names=names)
+        state_store.require_recording_snapshot(STATE_FILE,rec["id"],fields,saved=proof[0],field_names=names,
+            checkpoint_tip=_state_removal_checkpoint.tip() if _state_removal_checkpoint is not None else None)
     except (OSError,ValueError,sqlite3.Error) as exc:
         if isinstance(exc,state_store.SnapshotConflict):
             # Do not let job-error cleanup overwrite an independently
@@ -5766,6 +5805,8 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
                 raise RuntimeError("Local recording changed before removal")
             if not _metadata_owner_current():
                 raise RuntimeError("Metadata ownership requires reconciliation")
+            if not parent_current():
+                raise RuntimeError("Local removal parent changed before unlink")
             require_time()
             latest = os.stat(local.name, dir_fd=fd, follow_symlinks=False)
             if (not stat.S_ISREG(latest.st_mode) or _restore_file_identity(latest) != expected_identity):
@@ -6036,6 +6077,8 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         expected_ref = copy.deepcopy(ref)
         expected_path = rec["filepath"]
         def check_restore_owner():
+            if not _metadata_owner_current():
+                raise RuntimeError("Metadata ownership requires reconciliation")
             if operation_job is not None and operation_job.get("state") != "running":
                 raise EvictionPolicyChanged("Restore paused or cancelled; output not published")
             if (recordings.get(rid) is not rec or not _backup_eligible(rec)
@@ -6060,12 +6103,14 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             check_restore_owner()
             if not _space_available():
                 raise RuntimeError("Recording reserve exhausted during restore copy; output not published")
+            check_restore_owner()
             check_review()
             if (state_store.valid_removal_review(historical_review)
                     and historical_review["phase"] in ("completed","reconciled_absent")
                     and (rec.get("backup_removal") != historical_review
                          or _removal_observation(rec,historical_review,historical=True) != "absent")):
                 raise RuntimeError("Local removal identity changed during restore")
+            _require_committed_backup_state(rec)
             _publish_prepared_restore(prepared, target)
             previous_fields = {key: rec[key] for key in ("local_removed_at", "backup_error","backup_checksum_required","backup_removal") if key in rec}
             if prior_review is not None:
@@ -6116,12 +6161,16 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     raise RuntimeError("Existing backup could not be verified; no duplicate media uploaded")
                 check_owner()
             # Metadata may be stale, but there is no reason to copy the video.
-            updated = (await call_backup("sync_metadata_fast" if fast else "sync_metadata", timeout=300, ref=candidate, metadata=metadata)).get("ref")
+            proof = await call_backup("sync_metadata_fast" if fast else "sync_metadata", timeout=300,
+                                      ref=candidate,metadata=metadata,proof_identity=True)
+            updated=proof.get("ref")
             check_owner()
             if (not _receipt_proof_mode(updated,fast) or not _receipt_metadata_matches(updated,metadata)
                     or any(updated.get(k)!=candidate.get(k) for k in ("destination","destination_identity","media","md5","bytes","signature"))
                     or (fast and candidate.get("remote_mtime_ns") is not None and updated["remote_mtime_ns"]!=candidate["remote_mtime_ns"])):
                 raise RuntimeError("Backup receipt changed during metadata synchronization")
+            await _require_worker_proof(_worker_proof_identity(proof))
+            check_owner()
             publish(updated)
             await _sync_mirrors(rec, updated)
             return
@@ -6140,7 +6189,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         # Old workers reused a digest based on signature alone. Preserve
         # prior timestamp evidence but never authorize that optimization.
         prior = {k:v for k,v in ref.items() if k != "signature"} if action == "sync" and ref else None
-        result = await call_backup("sync_fast" if fast else "sync_reuse" if legacy else "sync", timeout=7500, destination=destination, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), metadata=metadata, prior=prior, destination_identity=settings.get("backup_destination_identity"), **({"legacy":legacy} if legacy else {}))
+        result = await call_backup("sync_fast" if fast else "sync_reuse" if legacy else "sync", timeout=7500, destination=destination, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), metadata=metadata, prior=prior, destination_identity=settings.get("backup_destination_identity"), proof_identity=True, **({"legacy":legacy} if legacy else {}))
         if recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local() or _backup_signature(local) != result["signature"]:
             raise RuntimeError("Recording changed; local media retained")
         if not initial_receipts_current() or not config_current() or _backup_metadata(rec) != metadata:
@@ -6156,6 +6205,11 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                                 or t.get("identity") is None and destination.startswith("/"))
                            for t in approved)):
             raise RuntimeError("Backup returned unrelated receipt; local media retained")
+        await _require_worker_proof(_worker_proof_identity(result))
+        if (not _metadata_owner_current() or recordings.get(rid) is not rec or not _backup_eligible(rec)
+                or not same_local() or not initial_receipts_current() or not config_current()
+                or _backup_metadata(rec)!=metadata or _backup_signature(local)!=result["signature"]):
+            raise RuntimeError("Recording or backup changed before receipt publication")
         # Freeze original ownership and receipt in the same durable update.
         def update():
             nonlocal removal_review
@@ -6257,24 +6311,30 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     _store_receipt(rec,candidate,primary=True)
                     rec.pop("backup_checksum_required",None)
                 _commit_receipt_state(rec,update)
-            updated = (await call_backup("sync_metadata", timeout=300, ref=expected_ref, metadata=metadata))["ref"]
+            proof=await call_backup("sync_metadata",timeout=300,ref=expected_ref,metadata=metadata,proof_identity=True)
+            updated=proof["ref"]
             check_owner(ref, expected_ref, expected_copies)
             if (not _receipt_proof_mode(updated,False) or not _receipt_metadata_matches(updated,metadata)
                     or any(updated.get(k) != expected_ref.get(k)
                            for k in ("destination", "destination_identity", "media", "md5", "bytes"))):
                 raise RuntimeError("Backup media identity changed during metadata synchronization")
+            await _require_worker_proof(_worker_proof_identity(proof))
+            check_owner(ref,expected_ref,expected_copies)
             commit_receipt(updated)
             if destination and (destination!=updated["destination"] or updated.get("destination_identity")!=target_config[1]):
                 expected_updated = deepcopy(updated)
                 expected_copies = deepcopy(rec.get("backup_copies", []))
-                migrated = (await call_backup("replicate", timeout=14800, ref=expected_updated,
-                                             destination=destination, destination_identity=target_config[1]))["ref"]
+                proof=await call_backup("replicate",timeout=14800,ref=expected_updated,
+                                        destination=destination,destination_identity=target_config[1],proof_identity=True)
+                migrated=proof["ref"]
                 check_owner(updated, expected_updated, expected_copies)
                 if (not _receipt_proof_mode(migrated,False) or migrated.get("destination") != destination
                         or migrated.get("destination_identity") != target_config[1]
                         or any(migrated.get(k) != expected_updated.get(k)
                                for k in ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))):
                     raise RuntimeError("Backup identity changed during replication")
+                await _require_worker_proof(_worker_proof_identity(proof))
+                check_owner(updated,expected_updated,expected_copies)
                 commit_receipt(migrated)
             await _sync_mirrors(rec,rec["backup"])
             rec.pop("backup_error", None)
@@ -7362,12 +7422,15 @@ async def euler_status():
 
 def _local_collector_allowed():
     return (settings.get("engagement_input") is True and not _maintenance_enabled()
-            and not _state_load_failed and _signer_block is None
+            and _metadata_owner_current() and _signer_block is None
             and not settings.get("signer_enabled") and not settings.get("euler_enabled"))
 
 
 def _local_collector_target(rec_id):
-    _require_new_work_allowed()
+    # Preserve the collector's existing ineligible (409) contract while
+    # applying the new ownership fence to the same admission decision.
+    if _maintenance_enabled() or not _metadata_owner_current():
+        raise HTTPException(409,"Local collector is not eligible")
     if settings.get("engagement_input") is not True:
         raise HTTPException(403,"Local engagement input is disabled")
     if not _local_collector_allowed():

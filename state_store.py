@@ -292,7 +292,7 @@ def _append_signer_events(db, data, append):
 
 
 def save(state_file, data, *, signer_append=None, reuse_revision=None,
-         expected_revision=_UNSPECIFIED_REVISION, owner=None):
+         expected_revision=_UNSPECIFIED_REVISION, owner=None, checkpoint=None):
     with connect(state_file,owner=owner) as db:
         # Acquire the writer lock before reading the previous snapshot IDs.
         db.execute('BEGIN IMMEDIATE')
@@ -300,6 +300,21 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
             current = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
             if current != (None if expected_revision is None else (expected_revision,)):
                 raise SnapshotConflict('Snapshot revision changed before save')
+        if checkpoint is not None:
+            # Validate the previously committed protection projection under
+            # the same writer transaction, before appending any new intent.
+            # SQLite-only edits that did not advance the revision cannot
+            # silently erase committed revocations.
+            old={'settings':{},'recordings':{}}
+            marker=db.execute("SELECT payload FROM entities WHERE kind='settings' AND id=?",
+                              (REMOVAL_CHECKPOINT_KEY,)).fetchone()
+            if marker is not None:
+                old['settings'][REMOVAL_CHECKPOINT_KEY]=json.loads(marker[0])
+            predicate=' OR '.join("json_type(payload,'$."+key+"') IS NOT NULL" for key in _PROTECTED_BACKUP_FIELDS)
+            for rid,payload in db.execute("SELECT id,payload FROM entities WHERE kind='recordings' AND ("+predicate+")"):
+                old['recordings'][rid]=json.loads(payload)
+            checkpoint.verify(old)
+            checkpoint.advance(data)
         saved = _save_snapshot(db, data, reuse_revision=reuse_revision if signer_append is None else None)
         if signer_append is not None:
             _append_signer_events(db,data,signer_append)
@@ -313,16 +328,25 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
 
 
 @contextmanager
-def _committed_snapshot(state_file, saved):
+def _committed_snapshot(state_file, saved, *, timeout=5):
     path = Path(state_file).with_suffix('.sqlite3')
     if path.is_symlink():
         raise OSError('Unsafe database path')
-    db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=5)
+    opened=path.lstat()
+    def check():
+        named=path.lstat()
+        if (not stat.S_ISREG(named.st_mode) or named.st_nlink!=1
+                or (opened.st_dev,opened.st_ino)!=(named.st_dev,named.st_ino)):
+            raise SnapshotConflict('Committed database identity changed')
+    check()
+    db = sqlite3.connect(path.absolute().as_uri()+'?mode=ro', uri=True, timeout=timeout)
     try:
+        check()
         db.execute('BEGIN')
         if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
             raise SnapshotConflict('Snapshot revision changed before export')
         yield db
+        check()
     finally:
         db.close()
 
@@ -333,15 +357,20 @@ def require_snapshot_revision(state_file, *, saved):
         pass
 
 
-def require_recording_snapshot(state_file, rid, fields, *, saved, field_names):
-    """Check the exact committed removal boundary without loading the library."""
-    with _committed_snapshot(state_file,saved) as db:
+def require_recording_snapshot(state_file, rid, fields, *, saved, field_names, checkpoint_tip=None, timeout=5):
+    """Check the exact committed recording boundary without loading the library."""
+    with _committed_snapshot(state_file,saved,timeout=timeout) as db:
         row = db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id=?", (rid,)).fetchone()
         if row is None:
             raise SnapshotConflict('Removal recording missing from committed snapshot')
         rec = json.loads(row[0])
         if {k:rec[k] for k in field_names if k in rec} != fields:
             raise SnapshotConflict('Removal evidence changed in committed snapshot')
+        if checkpoint_tip is not None:
+            marker=db.execute("SELECT payload FROM entities WHERE kind='settings' AND id=?",
+                              (REMOVAL_CHECKPOINT_KEY,)).fetchone()
+            if marker is None or json.loads(marker[0])!=checkpoint_tip:
+                raise SnapshotConflict('Removal checkpoint changed in committed snapshot')
 
 
 def write_snapshot_json(state_file, out, *, saved):
@@ -418,7 +447,30 @@ def signer_event_page(state_file, rid, room, start, revision, count, offset, lim
         db.close()
 
 def _read_legacy(path):
-    data = json.loads(path.read_text(encoding='utf-8'))
+    """Read one stable bounded JSON name, rejecting duplicate/escaped aliases."""
+    path=Path(path)
+    if path.is_symlink():
+        raise OSError('Unsafe rollback export path')
+    fd=os.open(path,os.O_RDONLY | getattr(os,'O_NOFOLLOW',0) |
+               getattr(os,'O_NONBLOCK',0) | getattr(os,'O_BINARY',0))
+    with os.fdopen(fd,'rb') as stream:
+        before=os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0<before.st_size<=MAX_ROLLBACK_EXPORT_BYTES:
+            raise OSError('Rollback export type or size outside limit')
+        raw=stream.read(before.st_size+1)
+        def unique(pairs):
+            result={}
+            for key,value in pairs:
+                if key in result:
+                    raise ValueError('Duplicate rollback export field')
+                result[key]=value
+            return result
+        if len(raw)!=before.st_size:
+            raise OSError('Rollback export changed during continuity check')
+        data=json.loads(raw,object_pairs_hook=unique)
+        identity=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if identity(before)!=identity(os.fstat(stream.fileno())) or identity(before)!=identity(path.lstat()):
+            raise OSError('Rollback export changed during continuity check')
     if not isinstance(data, dict) or any(not isinstance(data.get(k, {}), dict) for k in ('channels','settings','recordings')):
         raise ValueError('Invalid legacy index')
     if any(not isinstance(value, dict) for kind in ('channels','recordings') for value in data.get(kind, {}).values()):
@@ -432,10 +484,20 @@ def load(state_file, *, with_revision=False, owner=None, verify=None):
         if verify is not None:
             verify(data)
         return (data,revision) if with_revision else data
+    def verify_legacy(data):
+        if verify is not None:
+            # A checkpoint-bearing export is not a complete SQLite backup:
+            # job and signer journals may have no equivalent JSON rows.
+            if REMOVAL_CHECKPOINT_KEY in data['settings']:
+                raise SnapshotConflict('Authoritative database missing; checkpoint-bearing export requires review')
+            verify(data)
     if not path.with_suffix('.sqlite3').exists():
-        if not path.exists(): return result(None)
+        if path.with_suffix('.sqlite3').is_symlink():
+            raise OSError('Unsafe database path')
+        if not path.exists() and not path.is_symlink(): return result(None)
         # Validate before creating a database for an invalid legacy index.
         legacy = _read_legacy(path)
+        verify_legacy(legacy)
     with connect(path,owner=owner) as db:
         # Check the revision and migrate under the same lock: a concurrent
         # writer may have committed a snapshot since the existence check.
@@ -449,10 +511,9 @@ def load(state_file, *, with_revision=False, owner=None, verify=None):
         # A job journal may exist before the first state save. Apply the same
         # validation and defaults as migration into a brand new database.
         if legacy is None:
-            if not path.exists(): return result(None)
+            if not path.exists() and not path.is_symlink(): return result(None)
             legacy = _read_legacy(path)
-        if verify is not None:
-            verify(legacy)
+        verify_legacy(legacy)
         revision = _save_snapshot(db, legacy)
         return result(legacy,revision)
 
@@ -493,16 +554,34 @@ MAX_REMOVAL_CHECKPOINTS = 65536
 REMOVAL_CHECKPOINT_KEY = "_removal_checkpoint"
 
 
-def removal_projection(data):
-    digest = hashlib.sha256(b'StreamRec removal projection v1\0')
-    reviews=((rid,rec) for rid,rec in (data or {}).get('recordings',{}).items() if 'backup_removal' in rec)
+_PROTECTED_BACKUP_FIELDS = ('backup','backup_copies','backup_removal','backup_error',
+                            'backup_checksum_required','local_removed_at')
+MAX_ROLLBACK_EXPORT_BYTES = 128*1024*1024
+
+
+def removal_projection(data, *, version=2):
+    """V1 covers old removal witnesses; V2 also covers all receipt invalidation.
+
+    Keep the exact V1 domain/encoding for historical entries. A V2 digest
+    cannot be downgraded to a V1 projection without finding a collision.
+    """
+    if version not in (1,2):
+        raise ValueError('Unknown removal projection version')
+    digest = hashlib.sha256(('StreamRec removal projection v%d\0' % version).encode('ascii'))
+    recordings=(data or {}).get('recordings',{})
+    if version==1:
+        reviews=((rid,rec) for rid,rec in recordings.items() if 'backup_removal' in rec)
+    else:
+        reviews=((rid,rec) for rid,rec in recordings.items() if any(k in rec for k in _PROTECTED_BACKUP_FIELDS))
     for rid, rec in sorted(reviews):
-        review = rec['backup_removal']
-        if not valid_removal_review(review):
+        if 'backup_removal' in rec and not valid_removal_review(rec['backup_removal']):
             raise SnapshotConflict('Invalid local removal witness')
-        fields = ('backup_removal','backup_error','backup_checksum_required','local_removed_at','filepath')
-        if review['phase'] in REMOVAL_ACTIVE:
-            fields += ('backup','backup_copies')
+        if version==1:
+            fields = ('backup_removal','backup_error','backup_checksum_required','local_removed_at','filepath')
+            if rec['backup_removal']['phase'] in REMOVAL_ACTIVE:
+                fields += ('backup','backup_copies')
+        else:
+            fields = _PROTECTED_BACKUP_FIELDS + ('filepath','id','bytes')
         raw = json.dumps([rid,{k:rec[k] for k in fields if k in rec}],sort_keys=True,
                          separators=(',',':'),allow_nan=False).encode('ascii')
         if len(raw)>256*1024:
@@ -525,6 +604,7 @@ class RemovalCheckpoint:
         self.parent=(parent.st_dev,parent.st_ino)
         self.stamp=None
         self.chain=[]
+        self.projections=[]
         self.projection=None
         self.failed=False
         try:
@@ -550,6 +630,7 @@ class RemovalCheckpoint:
                     raise SnapshotConflict('Invalid removal checkpoint chain')
                 previous=hashlib.sha256(_REMOVAL_MAGIC+entry).digest()
                 self.chain.append(previous)
+                self.projections.append(projection)
                 self.projection=projection
             if before!=self._identity(os.fstat(stream.fileno())):
                 raise SnapshotConflict('Removal checkpoint changed during read')
@@ -592,14 +673,31 @@ class RemovalCheckpoint:
                 raise SnapshotConflict('Metadata removal checkpoint is not the current tip')
         elif len(self.chain)>1 or REMOVAL_CHECKPOINT_KEY in (data or {}).get('settings',{}):
             raise SnapshotConflict('Metadata removal checkpoint missing')
-        if self.chain and removal_projection(data)!=self.projection:
+        if self.chain:
+            self._require_projection(data,len(self.chain))
+
+    def _require_projection(self,data,sequence):
+        expected=self.projections[sequence-1]
+        if (removal_projection(data)!=expected and removal_projection(data,version=1)!=expected):
             raise SnapshotConflict('Removal checkpoint differs from metadata; manual review required')
+
+    def verify_export(self,data):
+        """An export may lag, but must be the exact projection at its own tip."""
+        self.check()
+        settings=data.get('settings',{})
+        if REMOVAL_CHECKPOINT_KEY in settings:
+            marker=settings[REMOVAL_CHECKPOINT_KEY]
+            self.require_anchor(marker)
+            self._require_projection(data,marker['sequence'])
+        elif self.chain:
+            # Only the initial unmarked legacy baseline is eligible.
+            self._require_projection(data,1)
 
     def _bind(self,data):
         # No marker is needed for an empty initial projection. Once removal
         # history exists, the DB/export must reference the exact current tip.
         if data is not None and (len(self.chain)>1 or any(
-                'backup_removal' in rec for rec in data['recordings'].values())):
+                any(k in rec for k in _PROTECTED_BACKUP_FIELDS) for rec in data['recordings'].values())):
             data['settings'][REMOVAL_CHECKPOINT_KEY]=self.tip()
 
     def tip(self):
@@ -662,6 +760,7 @@ class RemovalCheckpoint:
                     os.close(fd)
             self.check()
             self.chain.append(hashlib.sha256(_REMOVAL_MAGIC+entry).digest())
+            self.projections.append(projected)
             self.projection=projected
             self._bind(data)
             return True
@@ -681,57 +780,19 @@ def require_removal_continuity(state_file, data, *, checkpoint=None):
         if 'backup_removal' in rec and not valid_removal_review(rec['backup_removal']):
             raise ValueError('Invalid local removal witness')
     path = Path(state_file)
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return
-    # Scan metadata only, with bounded scratch; parse the export only when
-    # it contains the new field. A valid current export is ASCII JSON.
-    needles = (b'"backup_removal"', b'"_removal_checkpoint"')
-    tail = b''
-    if path.is_symlink():
-        raise OSError('Unsafe rollback export path')
-    fd = os.open(path,os.O_RDONLY | getattr(os,'O_NOFOLLOW',0) | getattr(os,'O_NONBLOCK',0) | getattr(os,'O_BINARY',0))
-    with os.fdopen(fd,'rb') as stream:
-        before=os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode):
-            raise OSError('Unsafe rollback export path')
-        left=before.st_size
-        exported=None
-        while left:
-            chunk=stream.read(min(65536,left))
-            if not chunk:
-                raise OSError('Rollback export truncated')
-            left-=len(chunk)
-            window=tail+chunk
-            if any(needle in window for needle in needles):
-                stream.seek(0)
-                def unique(pairs):
-                    result={}
-                    for key,value in pairs:
-                        if key in result:
-                            raise ValueError('Duplicate rollback export field')
-                        result[key]=value
-                    return result
-                data_export=json.loads(stream.read(before.st_size+1),object_pairs_hook=unique)
-                exported=data_export['recordings']
-                if not isinstance(exported,dict):
-                    raise ValueError('Invalid local removal rollback export')
-                break
-            tail=window[-max(map(len,needles)):]
-        identity=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
-        if identity(before)!=identity(os.fstat(stream.fileno())) or identity(before)!=identity(path.lstat()):
-            raise OSError('Rollback export changed during continuity check')
-    if exported is None:
-        return
-    export_settings=data_export.get('settings',{})
-    if not isinstance(export_settings,dict):
-        raise ValueError('Invalid rollback export settings')
+    # Parse property names, not a lexical needle. Escaped keys are valid JSON.
+    data_export=_read_legacy(path)
+    exported=data_export['recordings']
+    export_settings=data_export['settings']
+    if checkpoint is not None:
+        checkpoint.verify_export(data_export)
     if REMOVAL_CHECKPOINT_KEY in export_settings:
         old_tip=export_settings[REMOVAL_CHECKPOINT_KEY]
         new_tip=data.get('settings',{}).get(REMOVAL_CHECKPOINT_KEY)
         if not isinstance(old_tip,dict) or not isinstance(new_tip,dict):
             raise SnapshotConflict('Conflicting rollback checkpoint marker')
-        if checkpoint is not None:
-            checkpoint.require_anchor(old_tip)
         if (type(old_tip.get('sequence')) is not int or type(new_tip.get('sequence')) is not int
                 or old_tip['sequence']>new_tip['sequence']
                 or (old_tip['sequence']==new_tip['sequence'] and old_tip!=new_tip)):
