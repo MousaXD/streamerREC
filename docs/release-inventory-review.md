@@ -81,3 +81,17 @@ image identity, or authorize a deployment. Preserve actual reviewed registry
 digests, complete native/host dependency evidence and independently verified
 rollback prerequisites before a separate deployment decision. Existing exact
 production revision and source-layer build-contract gates remain unchanged.
+
+### CI coverage is an explicit gate
+
+The canonical integration jobs now validate each recorder, proxy and signer
+inventory with the strict verifier after uploading the evidence. A job cannot
+pass solely because tests succeeded and a partial advisory report was
+generated. Upload precedes validation so a coverage failure remains
+inspectable. Transient OSV transport failures receive at most three attempts
+within the existing global 75-second budget; only the designated transient
+HTTP statuses are retried, not malformed responses, redirects or pagination.
+Counts are advanced once per successfully validated batch. Exhausted retries
+remain incomplete, never an advisory-free result. This does not change the
+separate publication or owner-approval gates, establish immutable image bytes,
+or repair any native dependency.

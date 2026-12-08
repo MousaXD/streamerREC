@@ -150,6 +150,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Require complete canonical recorder and proxy advisory evidence
+        run: |
+          python3 - <<'PY_GATE'
+          import os
+          from pathlib import Path
+          from scripts.verify_release_evidence import read_json, validate
+          for kind in ('recorder', 'ingress', 'egress'):
+              row, _ = read_json(Path(os.environ['RUNNER_TEMP']) / (kind + '-inventory.json'))
+              validate(row, kind, os.environ['GITHUB_SHA'], require_native=True, require_curl_policy=True)
+          PY_GATE
 
   signer:
     needs: source-review
@@ -237,6 +247,16 @@ jobs:
           path: ${{ runner.temp }}/signer-inventory.json
           if-no-files-found: error
           retention-days: 7
+
+      - name: Require complete canonical signer advisory evidence
+        run: |
+          python3 - <<'PY_GATE'
+          import os
+          from pathlib import Path
+          from scripts.verify_release_evidence import read_json, validate
+          row, _ = read_json(Path(os.environ['RUNNER_TEMP']) / 'signer-inventory.json')
+          validate(row, 'signer', os.environ['GITHUB_SHA'], require_signer_native=True)
+          PY_GATE
 
   test-windows:
     needs: source-review

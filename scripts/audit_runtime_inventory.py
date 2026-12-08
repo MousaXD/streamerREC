@@ -15,6 +15,7 @@ import subprocess
 import time
 import tomllib
 import urllib.request
+import urllib.error
 
 try:
     from . import build_candidate as images
@@ -415,7 +416,19 @@ def osv_query(queries, *, fetch=None):
         try:
             if time.monotonic() >= deadline:
                 break
-            rows = fetch(batch)['results']
+            # Retry only a transient transport failure, never malformed,
+            # redirected or paginated evidence. Keep one global deadline and
+            # commit matches only after validating the complete batch.
+            for attempt in range(3):
+                try:
+                    response = fetch(batch)
+                    break
+                except OSError as exc:
+                    if isinstance(exc,urllib.error.HTTPError) and exc.code not in (408,429,500,502,503,504):
+                        raise
+                    if attempt==2 or time.monotonic()>=deadline:
+                        raise
+            rows = response['results']
             if not isinstance(rows, list) or len(rows) != len(batch):
                 raise ValueError('Incomplete advisory response')
             pending = []

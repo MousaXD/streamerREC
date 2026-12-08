@@ -103,6 +103,29 @@ class RuntimeInventoryTests(unittest.TestCase):
         complete = audit.osv_query(queries[:1], fetch=lambda _: {'results': [{}]})
         self.assertTrue(complete['complete']); self.assertEqual(complete['matches'], [])
 
+    def test_transient_advisory_failure_retries_without_double_counting(self):
+        from urllib.error import HTTPError
+        queries=[('PyPI',f'fixture-{i:02}','1') for i in range(51)]
+        calls=[]
+        def fetch(batch):
+            calls.append(batch)
+            if len(calls)==2:
+                raise TimeoutError('fixture transient timeout')
+            return {'results':[{'vulns':[{'id':'FIXTURE-1'}]}]+[{}]*(len(batch)-1)}
+        report=audit.osv_query(queries,fetch=fetch)
+        self.assertEqual((report['checked'],report['total'],report['complete']),(51,51,True))
+        self.assertEqual(len(report['matches']),2)
+        self.assertEqual(calls[1],calls[2])
+        for code,count in ((429,3),(403,1)):
+            calls.clear()
+            def unavailable(batch):
+                calls.append(batch)
+                raise HTTPError('https://api.osv.dev/v1/querybatch',code,'fixture',None,None)
+            report=audit.osv_query(queries,fetch=unavailable)
+            self.assertFalse(report['complete'])
+            self.assertEqual(report['checked'],0)
+            self.assertEqual(len(calls),count)
+
     def test_advisory_deadline_and_unfinished_page_are_not_complete(self):
         queries = [('PyPI', 'fixture', '1')]
         with patch.object(audit.time, 'monotonic', side_effect=[0, 0, 76]):
