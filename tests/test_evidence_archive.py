@@ -81,6 +81,29 @@ class ArchivePublicationTests(unittest.TestCase):
             archive.confirm_checkpoint(self.path,self.ctx,publication['sha256'],adapter,lambda:5,purpose='unknown')
         adapter.assert_not_called()
 
+    def test_publication_rejects_context_drift_during_guard(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def guard():
+            self.ctx['verified_at']+=1
+            yield
+        with self.assertRaises(ValueError):
+            archive.publish(self.root,self.ctx,self.parts,lambda:5,publication_guard=guard)
+        self.assertFalse(self.path.exists())
+
+    def test_snapshot_rejects_earlier_input_replaced_during_later_read(self):
+        paths={}
+        for name in archive.LIMITS:
+            paths[name]=self.root/name;paths[name].write_bytes(b'fixture')
+        first=paths[next(iter(paths))]
+        original=evidence.read_bytes
+        def read(path,limit):
+            if path!=first:
+                clone=self.root/'clone';clone.write_bytes(b'fixture');clone.replace(first)
+            return original(path,limit)
+        with patch.object(evidence,'read_bytes',side_effect=read):
+            with self.assertRaises(ValueError):archive.snapshot(paths,lambda:5)
+
     def test_immutable_name_permissions_and_no_overwrite(self):
         result=self.publish()
         raw=archive.read_archive(self.path)

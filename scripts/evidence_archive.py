@@ -104,10 +104,19 @@ def materialize(parts, remaining):
 def snapshot(inputs, remaining):
     evidence.require(set(inputs) == set(LIMITS))
     parts = {}
+    evidence.require(all(inputs[name] is not None for name in LIMITS))
+    paths={name:Path(inputs[name]) for name in LIMITS}
+    def stamp(path):
+        info=path.lstat()
+        evidence.require(stat.S_ISREG(info.st_mode))
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+    remaining()
+    stamps={name:stamp(path) for name,path in paths.items()}
     for name, limit in LIMITS.items():
         remaining()
-        evidence.require(inputs[name] is not None)
-        parts[name] = evidence.read_bytes(Path(inputs[name]), limit)
+        evidence.require(stamp(paths[name])==stamps[name])
+        parts[name] = evidence.read_bytes(paths[name], limit)
+    evidence.require(all(stamp(path)==stamps[name] for name,path in paths.items()))
     remaining()
     return parts
 
@@ -153,9 +162,14 @@ def publish(root, context, parts, remaining, *, with_identity=False, publication
     Never overwrite or delete an existing evidence bundle on retry.
     """
     remaining()
-    raw = encode(context, parts)
+    # Freeze the context before encoding and reject drift at publication.
+    encoded_context = dict(context)
+    raw = encode(encoded_context, parts)
     checksum = digest(raw)
-    name = context['challenge'] + '.srev'
+    name = encoded_context['challenge'] + '.srev'
+    def require_context():
+        validate_context(context)
+        evidence.require(context==encoded_context)
     with directory(root) as (fd, current):
         temporary = '.srev-' + secrets.token_hex(16)
         output = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
@@ -172,6 +186,7 @@ def publish(root, context, parts, remaining, *, with_identity=False, publication
                 evidence.require(info.st_size == len(raw))
                 with (publication_guard() if publication_guard is not None else nullcontext()):
                     remaining()
+                    require_context()
                     current()
                     evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == identity(info))
                     if sys.platform.startswith('linux'):
@@ -217,7 +232,8 @@ def publish(root, context, parts, remaining, *, with_identity=False, publication
                         os.unlink(temporary, dir_fd=fd)
                 except FileNotFoundError:
                     pass
-    result={'name': name, 'sha256': checksum, 'context': dict(context)}
+    require_context()
+    result={'name': name, 'sha256': checksum, 'context': encoded_context}
     return (result,published_identity) if with_identity else result
 
 
