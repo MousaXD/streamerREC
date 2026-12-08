@@ -103,6 +103,34 @@ class RuntimeInventoryTests(unittest.TestCase):
         complete = audit.osv_query(queries[:1], fetch=lambda _: {'results': [{}]})
         self.assertTrue(complete['complete']); self.assertEqual(complete['matches'], [])
 
+    def test_advisory_deadline_and_unfinished_page_are_not_complete(self):
+        queries = [('PyPI', 'fixture', '1')]
+        with patch.object(audit.time, 'monotonic', side_effect=[0, 0, 76]):
+            report = audit.osv_query(queries, fetch=lambda _: {'results': [{}]})
+        self.assertEqual(report['checked'], 0)
+        self.assertFalse(report['complete'])
+        report = audit.osv_query(queries, fetch=lambda _: {'results': [{'next_page_token': 'more'}]})
+        self.assertFalse(report['complete'])
+
+    def test_advisory_transport_rejects_ambiguous_json_and_redirects(self):
+        from unittest.mock import MagicMock
+        queries = [('PyPI', 'fixture', '1')]
+        for raw in (b'{"results":[{"vulns":[{"id":"A"}],"vulns":[]}]}',
+                    b'{"results":[{}],"extra":1e999}',
+                    b'{"results":[{}],"extra":NaN}'):
+            with self.subTest(raw=raw), patch.object(audit.urllib.request, 'build_opener') as factory:
+                response = MagicMock()
+                response.__enter__.return_value.read.return_value = raw
+                factory.return_value.open.return_value = response
+                self.assertFalse(audit.osv_query(queries)['complete'])
+                with self.assertRaises(ValueError):
+                    factory.call_args.args[0].redirect_request(None, None, 302, None, None, 'https://example.invalid')
+        with patch.object(audit.urllib.request, 'build_opener') as factory:
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = b'{"results":[{}]}'
+            factory.return_value.open.return_value = response
+            self.assertTrue(audit.osv_query(queries)['complete'])
+
     def test_image_identity_and_digest_checks_fail_closed(self):
         identity = 'sha256:' + '1' * 64
         with patch.object(audit, 'command', return_value=identity + '\n') as command:

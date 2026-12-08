@@ -54,6 +54,25 @@ class ReleaseEvidenceTests(unittest.TestCase):
         self.assertNotEqual(result['publication_inventory_sha256'], self.digest)
         self.assertEqual(result['image_ids'], {k: 'sha256:' + 'f' * 64 for k in gate.KINDS})
 
+    def test_bundled_zstd_symbol_evidence_is_not_system_version_or_banner_only(self):
+        row={'native_runtime_versions':{'curl_cffi':'libcurl/8.23.0-IMPERSONATE BoringSSL zstd/1.5.7'},
+             'native_runtime_file_sha256':{'curl_cffi_extension':'a'*64},
+             'curl_native_zstd':{'schema':1,'version_number':10507,'extension_sha256':'a'*64,
+                                 'symbol_owner':'curl_cffi_extension','impersonation_exported':True}}
+        gate.validate_curl_native_zstd(row,'recorder')
+        with self.assertRaisesRegex(ValueError,'fixed zstd'):
+            gate.validate_curl_native_zstd(row,'recorder',require_fixed=True)
+        for fault in ({'version_number':10600},{'symbol_owner':'libzstd'},
+                      {'extension_sha256':'b'*64},{'schema':True},{'impersonation_exported':False}):
+            changed=copy.deepcopy(row);changed['curl_native_zstd'].update(fault)
+            with self.subTest(fault=fault),self.assertRaises(ValueError):
+                gate.validate_curl_native_zstd(changed,'recorder')
+        row['curl_native_zstd']['version_number']=10600
+        row['native_runtime_versions']['curl_cffi']=row['native_runtime_versions']['curl_cffi'].replace('1.5.7','1.6.0')
+        gate.validate_curl_native_zstd(row,'recorder',require_fixed=True)
+        with self.assertRaises(ValueError):gate.validate_curl_native_zstd(row,'ingress')
+        with self.assertRaises(ValueError):gate.load_bundle(self.reviewed,REVISION,require_fixed_native_zstd=True)
+
     def test_incomplete_or_wrong_reviewed_bundle(self):
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
             gate.compare(self.reviewed, self.actual, REVISION, '0' * 64)

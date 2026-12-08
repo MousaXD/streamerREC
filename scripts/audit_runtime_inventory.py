@@ -18,8 +18,10 @@ import urllib.request
 
 try:
     from . import build_candidate as images
+    from .verify_release_evidence import strict_json
 except ImportError:
     import build_candidate as images
+    from verify_release_evidence import strict_json
 
 ID = re.compile(r'sha256:[0-9a-f]{64}')
 SHA = re.compile(r'[0-9a-f]{64}')
@@ -395,23 +397,31 @@ def osv_query(queries, *, fetch=None):
             body = {'queries': [{'package': {'ecosystem': e, 'name': n}, 'version': v} for e, n, v in batch]}
             req = urllib.request.Request('https://api.osv.dev/v1/querybatch', json.dumps(body).encode(),
                                          {'Content-Type': 'application/json'})
-            with urllib.request.urlopen(req, timeout=6) as response:
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    raise ValueError('Unexpected advisory redirect')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError('Advisory deadline elapsed')
+            with urllib.request.build_opener(NoRedirect()).open(req, timeout=min(6, remaining)) as response:
                 raw = response.read(MAX_OUTPUT + 1)
             if len(raw) > MAX_OUTPUT:
                 raise ValueError('Advisory response exceeds limit')
-            return json.loads(raw)
+            return strict_json(raw)
     checked, matches = 0, []
     deadline = time.monotonic() + 75
     for i in range(0, len(queries), 50):
         batch = queries[i:i + 50]
         try:
-            if time.monotonic() > deadline:
+            if time.monotonic() >= deadline:
                 break
             rows = fetch(batch)['results']
             if not isinstance(rows, list) or len(rows) != len(batch):
                 raise ValueError('Incomplete advisory response')
             pending = []
             for (ecosystem, name, version), result in zip(batch, rows):
+                if not isinstance(result, dict) or result.get('next_page_token'):
+                    raise ValueError('Incomplete advisory page')
                 vulns = result.get('vulns', [])
                 if not isinstance(vulns, list) or any(not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', v['id']) for v in vulns):
                     raise ValueError('Invalid advisory response')
@@ -419,6 +429,8 @@ def osv_query(queries, *, fetch=None):
                     pending.append({'ecosystem': ecosystem, 'name': name, 'version': version,
                                     'advisories': sorted({v['id'] for v in vulns})})
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            break
+        if time.monotonic() >= deadline:
             break
         checked += len(batch)
         matches.extend(pending)
@@ -474,6 +486,14 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         report['native_runtime_versions'] = native_python_inventory(image, recorder=True)
         report['native_runtime_file_sha256'] = native_python_file_inventory(image, recorder=True)
         report['native_linked_library_sha256'] = native_linked_library_inventory(image)
+        # Historical exact revisions did not expose this observation.
+        if 'curl_content_policy.py' in files and b'def native_zstd_identity():' in policy:
+            try:
+                from .verify_release_evidence import validate_curl_native_zstd
+            except ImportError:
+                from verify_release_evidence import validate_curl_native_zstd
+            report['curl_native_zstd'] = json.loads(in_image(image,'python','-B','/app/curl_content_policy.py','--native-zstd-probe'))
+            validate_curl_native_zstd(report,'recorder')
     elif kind == 'signer':
         builder = immutable_id(builder or '')
         lock = images.source(revision, 'signer/Cargo.lock')

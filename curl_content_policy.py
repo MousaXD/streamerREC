@@ -70,6 +70,59 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def native_zstd_identity():
+    """Linux candidate-only observation of the actual bundled decoder.
+
+    Resolve symbols from the imported curl-cffi extension, not the system
+    libzstd or global loader namespace. A version banner by itself is not
+    evidence that the wheel was rebuilt against a reviewed source archive.
+    """
+    import ctypes
+    import os
+    import stat
+    from curl_cffi import _wrapper
+    path = Path(_wrapper.__file__).resolve(strict=True)
+    library = ctypes.CDLL(str(path))
+
+    class DlInfo(ctypes.Structure):
+        _fields_ = [('filename',ctypes.c_char_p),('base',ctypes.c_void_p),
+                    ('symbol',ctypes.c_char_p),('address',ctypes.c_void_p)]
+
+    locate = ctypes.CDLL(None).dladdr
+    locate.argtypes = [ctypes.c_void_p,ctypes.POINTER(DlInfo)]
+    locate.restype = ctypes.c_int
+    for name in ('curl_version','curl_easy_impersonate','ZSTD_versionNumber','ZSTD_decompressStream'):
+        symbol = getattr(library,name)
+        info = DlInfo()
+        if (not locate(ctypes.cast(symbol,ctypes.c_void_p),ctypes.byref(info))
+                or not info.filename or not os.path.samefile(os.fsdecode(info.filename),path)):
+            raise ValueError('Native symbol is not owned by the imported curl-cffi extension')
+    version = library.ZSTD_versionNumber
+    version.argtypes = []
+    version.restype = ctypes.c_uint
+    with path.open('rb') as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0<before.st_size<=64*1024**2:
+            raise ValueError('Unexpected curl-cffi extension size or type')
+        hashed=hashlib.sha256()
+        remaining=before.st_size
+        while remaining:
+            block=stream.read(min(remaining,1024*1024))
+            if not block:
+                raise ValueError('Incomplete curl-cffi extension')
+            hashed.update(block)
+            remaining-=len(block)
+        if stream.read(1):
+            raise ValueError('curl-cffi extension grew during native observation')
+        binary=hashed.hexdigest()
+        after = os.fstat(stream.fileno())
+        identity = lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if identity(before)!=identity(after) or identity(after)!=identity(path.stat()):
+            raise ValueError('curl-cffi extension changed during native observation')
+    return {'schema':1,'version_number':version(),'extension_sha256':binary,
+            'symbol_owner':'curl_cffi_extension','impersonation_exported':True}
+
+
 def transform(raw):
     if digest(raw) != UPSTREAM_SHA256:
         raise ValueError('Unexpected curl-cffi source; review mitigation against new dependency')
@@ -276,7 +329,10 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--probe']:
+    if sys.argv[1:] == ['--native-zstd-probe']:
+        import json
+        print(json.dumps(native_zstd_identity(),sort_keys=True))
+    elif sys.argv[1:] == ['--probe']:
         import json
         print(json.dumps(probe(), sort_keys=True))
     elif sys.argv[1:] == ['--apply-build-only']:

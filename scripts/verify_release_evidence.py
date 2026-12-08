@@ -38,6 +38,10 @@ def read_json(path):
         if len(raw) != before.st_size or identity(before) != identity(after):
             raise ValueError('Inventory changed during read')
 
+    return strict_json(raw), raw
+
+
+def strict_json(raw):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -52,10 +56,11 @@ def read_json(path):
             raise ValueError('Non-finite inventory number')
         return number
 
-    return json.loads(raw, object_pairs_hook=unique, parse_constant=finite, parse_float=finite), raw
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
 
 
-def validate(row, kind, revision, *, require_native=False, require_signer_native=False, require_curl_policy=False):
+def validate(row, kind, revision, *, require_native=False, require_signer_native=False, require_curl_policy=False,
+             require_fixed_native_zstd=False):
     if (not isinstance(row, dict) or type(row.get('schema')) is not int
             or row['schema'] != 1 or row.get('kind') != kind
             or row.get('revision') != revision
@@ -88,7 +93,7 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
     if (not isinstance(files, dict) or not required <= set(files)
             or any(not HASH.fullmatch(str(v)) for v in files.values())):
         raise ValueError('Missing verified file identity')
-    if 'curl_content_policy' in row or (require_curl_policy and kind == 'recorder'):
+    if 'curl_content_policy' in row or ((require_curl_policy or require_fixed_native_zstd) and kind == 'recorder'):
         policy = row.get('curl_content_policy')
         source = files.get('/usr/local/lib/python3.12/site-packages/curl_cffi/requests/utils.py')
         policy_name = policy.get('policy') if isinstance(policy,dict) else None
@@ -119,6 +124,8 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
                 or any(not isinstance(v,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._+:/()-]{0,511}',v)
                        for v in native.values())):
             raise ValueError('Incomplete native version identity')
+    if 'curl_native_zstd' in row or (require_fixed_native_zstd and kind=='recorder'):
+        validate_curl_native_zstd(row,kind,require_fixed=require_fixed_native_zstd)
     if 'native_linked_library_sha256' in row or (require_native and kind != 'signer'):
         native = row.get('native_linked_library_sha256')
         required = {'libc','libcrypto','libssl','libpython','libsqlite3','libz'}
@@ -174,24 +181,51 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
         matched.add(ident)
 
 
-def load_bundle(directory, revision, *, require_native=False, require_signer_native=False, require_curl_policy=False):
+def validate_curl_native_zstd(row,kind,*,require_fixed=False):
+    observed=row.get('curl_native_zstd')
+    files=row.get('native_runtime_file_sha256')
+    versions=row.get('native_runtime_versions')
+    banner=versions.get('curl_cffi','') if isinstance(versions,dict) else ''
+    match=re.findall(r'(?:^| )zstd/([0-9]{1,3})\.([0-9]{1,2})\.([0-9]{1,2})(?= |$)',banner) if isinstance(banner,str) else []
+    if (kind!='recorder' or not isinstance(observed,dict)
+            or set(observed)!={'schema','version_number','extension_sha256','symbol_owner','impersonation_exported'}
+            or type(observed['schema']) is not int or observed['schema']!=1
+            or type(observed['version_number']) is not int or not 0<observed['version_number']<10000000
+            or not isinstance(observed['extension_sha256'],str) or not HASH.fullmatch(observed['extension_sha256'])
+            or not isinstance(files,dict) or observed['extension_sha256']!=files.get('curl_cffi_extension')
+            or observed['symbol_owner']!='curl_cffi_extension' or observed['impersonation_exported'] is not True
+            or len(match)!=1 or 'IMPERSONATE' not in banner):
+        raise ValueError('Missing or inconsistent bundled zstd symbol identity')
+    major,minor,patch=map(int,match[0])
+    if observed['version_number']!=major*10000+minor*100+patch:
+        raise ValueError('Bundled zstd symbol version differs from curl banner')
+    if require_fixed and observed['version_number']!=10600:
+        raise ValueError('Experimental fixed zstd 1.6.0 native candidate required')
+
+
+def load_bundle(directory, revision, *, require_native=False, require_signer_native=False, require_curl_policy=False,
+                require_fixed_native_zstd=False):
     if not REV.fullmatch(revision):
         raise ValueError('Exact reviewed revision required')
     reports, digest = {}, hashlib.sha256()
     for kind in KINDS:
         row, raw = read_json(directory / (kind + '-inventory.json'))
-        validate(row, kind, revision, require_native=require_native, require_signer_native=require_signer_native, require_curl_policy=require_curl_policy)
+        validate(row, kind, revision, require_native=require_native, require_signer_native=require_signer_native,
+                 require_curl_policy=require_curl_policy,require_fixed_native_zstd=require_fixed_native_zstd)
         reports[kind] = row
         # Domain-separated, length-framed exact bytes, including image IDs.
         digest.update(kind.encode('ascii') + b'\0' + len(raw).to_bytes(8, 'big') + raw)
     return reports, digest.hexdigest()
 
 
-def compare(reviewed, actual, revision, approved, *, require_native=False, require_signer_native=False, require_curl_policy=False):
-    prior, digest = load_bundle(reviewed, revision, require_native=require_native, require_signer_native=require_signer_native, require_curl_policy=require_curl_policy)
+def compare(reviewed, actual, revision, approved, *, require_native=False, require_signer_native=False, require_curl_policy=False,
+            require_fixed_native_zstd=False):
+    options=dict(require_native=require_native,require_signer_native=require_signer_native,
+                 require_curl_policy=require_curl_policy,require_fixed_native_zstd=require_fixed_native_zstd)
+    prior, digest = load_bundle(reviewed, revision, **options)
     if not HASH.fullmatch(approved) or approved != digest:
         raise ValueError('Reviewed inventory bundle digest mismatch')
-    current, current_digest = load_bundle(actual, revision, require_native=require_native, require_signer_native=require_signer_native, require_curl_policy=require_curl_policy)
+    current, current_digest = load_bundle(actual, revision, **options)
     for kind in KINDS:
         # OCI publication labels legitimately change image IDs. Compare all
         # observed evidence except image IDs; no claim of full layer equality.
@@ -213,13 +247,14 @@ def main():
     parser.add_argument('--require-native', action='store_true', help='Require selected mapped libraries and native identities in new review bundles')
     parser.add_argument('--require-signer-native', action='store_true', help='Require new signer native source and notice identities')
     parser.add_argument('--require-curl-policy', action='store_true', help='Require recorder decoding policy source and successful isolated probe')
+    parser.add_argument('--require-fixed-native-zstd',action='store_true',help='Require experimental exact 1.6.0 bundled symbol evidence; not security clearance')
     args = parser.parse_args()
     try:
         if args.actual is None and args.approved_digest is None:
-            print(load_bundle(args.reviewed, args.revision, require_native=args.require_native, require_signer_native=args.require_signer_native, require_curl_policy=args.require_curl_policy)[1])
+            print(load_bundle(args.reviewed, args.revision, require_native=args.require_native, require_signer_native=args.require_signer_native, require_curl_policy=args.require_curl_policy,require_fixed_native_zstd=args.require_fixed_native_zstd)[1])
         elif args.actual is not None and args.approved_digest is not None:
             print(json.dumps(compare(args.reviewed, args.actual, args.revision, args.approved_digest,
-                                     require_native=args.require_native, require_signer_native=args.require_signer_native, require_curl_policy=args.require_curl_policy), sort_keys=True))
+                                     require_native=args.require_native, require_signer_native=args.require_signer_native, require_curl_policy=args.require_curl_policy,require_fixed_native_zstd=args.require_fixed_native_zstd), sort_keys=True))
         else:
             raise ValueError('Actual bundle and approved digest must be supplied together')
     except (ValueError, OSError, TypeError, RecursionError) as error:
