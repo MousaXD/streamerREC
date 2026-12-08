@@ -868,6 +868,27 @@ class FastMountedPlaybackTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,'changed|size or timestamp invalid'):self.recover_fast()
                 self.meta.write_bytes(metadata);self.media.write_bytes(self.payload)
 
+    def test_full_catalog_rejects_replaced_sidecar_after_read_and_revokes_all_caches(self):
+        raw=self.meta.read_bytes()
+        self.worker.read_range(self.ref,0,1)
+        self.worker.read_range_fast(self.ref,0,1)
+        self.worker.remote_cache[('fixture',)]=100.
+        epoch=self.worker.proof_snapshot()
+        verify=self.worker.verify
+        def replaced(ref):
+            clone=self.meta.with_suffix('.clone');clone.write_bytes(raw);clone.replace(self.meta)
+            return verify(ref)
+        with patch.object(self.worker,'verify',side_effect=replaced), \
+             patch.object(self.worker,'stat_matches',return_value=True):
+            with self.assertRaisesRegex(RuntimeError,'metadata changed'):
+                self.worker.execute({'op':'catalog_record','destination':str(self.dest),
+                    'destination_identity':self.ref['destination_identity'],'metadata':self.ref['metadata']})
+        self.assertGreater(self.worker.proof_snapshot(),epoch)
+        self.assertFalse(self.worker.playback_cache)
+        self.assertFalse(self.worker.fast_metadata_cache)
+        self.assertFalse(self.worker.remote_cache)
+        self.assertEqual(self.meta.read_bytes(),raw)
+
     def test_catalog_full_still_requires_verification(self):
         with patch.object(self.worker,'verify',return_value=False) as verify:
             with self.assertRaisesRegex(RuntimeError,'failed checksum verification'):

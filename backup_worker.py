@@ -761,10 +761,14 @@ class BackupWorker:
         parts=self.catalog_parts(relative)
         target,identity=self.checked_destination_snapshot(destination,identity)
         obj=self.target_file(target,relative)
+        metadata_identity=None
         if target.startswith('/'):
             path=Path(obj)
-            with pinned_file(path,limit=MAX_REQUEST) as (stream,_):
-                payload=stream.read(MAX_REQUEST+1)
+            with pinned_file(path,limit=MAX_REQUEST) as (stream,info):
+                metadata_identity=file_identity(info)
+                payload=stream.read(info.st_size+1)
+                if len(payload)!=info.st_size:
+                    raise RuntimeError('Backup metadata changed during catalog recovery')
         else:
             # Limit the provider response to the largest supported metadata document.
             payload=self._bounded_output(('cat','--count',str(MAX_REQUEST+1),'--',obj),timeout=120,limit=MAX_REQUEST)
@@ -772,6 +776,12 @@ class BackupWorker:
         result=self.parse_catalog_record(payload,relative,parts,target,identity)
         ref=result['ref'];ref['verified_at']=time.time()
         if not self.verify(ref): raise RuntimeError('Recovered media or metadata failed checksum verification')
+        if self.identity(target)!=identity:
+            raise RuntimeError('Destination filesystem changed during catalog recovery')
+        if metadata_identity is not None:
+            if (Path(self.target_file(target,relative))!=path
+                    or file_identity(path.lstat())!=metadata_identity):
+                raise RuntimeError('Backup metadata changed during catalog recovery')
         return result
 
     def catalog_record_fast(self, destination, relative, identity=None):
