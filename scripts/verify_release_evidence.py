@@ -60,7 +60,7 @@ def strict_json(raw):
 
 
 def validate(row, kind, revision, *, require_native=False, require_signer_native=False, require_curl_policy=False,
-             require_fixed_native_zstd=False):
+             require_fixed_native_zstd=False, require_curl_native_zstd=False):
     if (not isinstance(row, dict) or type(row.get('schema')) is not int
             or row['schema'] != 1 or row.get('kind') != kind
             or row.get('revision') != revision
@@ -125,7 +125,7 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
                 or any(not isinstance(v,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._+:/()-]{0,511}',v)
                        for v in native.values())):
             raise ValueError('Incomplete native version identity')
-    if 'curl_native_zstd' in row or (require_fixed_native_zstd and kind=='recorder'):
+    if 'curl_native_zstd' in row or ((require_fixed_native_zstd or require_curl_native_zstd) and kind=='recorder'):
         validate_curl_native_zstd(row,kind,require_fixed=require_fixed_native_zstd)
     if 'native_linked_library_sha256' in row or (require_native and kind != 'signer'):
         native = row.get('native_linked_library_sha256')
@@ -205,14 +205,15 @@ def validate_curl_native_zstd(row,kind,*,require_fixed=False):
 
 
 def load_bundle(directory, revision, *, require_native=False, require_signer_native=False, require_curl_policy=False,
-                require_fixed_native_zstd=False):
+                require_fixed_native_zstd=False, require_curl_native_zstd=False):
     if not REV.fullmatch(revision):
         raise ValueError('Exact reviewed revision required')
     reports, digest = {}, hashlib.sha256()
     for kind in KINDS:
         row, raw = read_json(directory / (kind + '-inventory.json'))
         validate(row, kind, revision, require_native=require_native, require_signer_native=require_signer_native,
-                 require_curl_policy=require_curl_policy,require_fixed_native_zstd=require_fixed_native_zstd)
+                 require_curl_policy=require_curl_policy,require_fixed_native_zstd=require_fixed_native_zstd,
+                 require_curl_native_zstd=require_curl_native_zstd)
         reports[kind] = row
         # Domain-separated, length-framed exact bytes, including image IDs.
         digest.update(kind.encode('ascii') + b'\0' + len(raw).to_bytes(8, 'big') + raw)
@@ -220,9 +221,10 @@ def load_bundle(directory, revision, *, require_native=False, require_signer_nat
 
 
 def compare(reviewed, actual, revision, approved, *, require_native=False, require_signer_native=False, require_curl_policy=False,
-            require_fixed_native_zstd=False):
+            require_fixed_native_zstd=False, require_curl_native_zstd=False):
     options=dict(require_native=require_native,require_signer_native=require_signer_native,
-                 require_curl_policy=require_curl_policy,require_fixed_native_zstd=require_fixed_native_zstd)
+                 require_curl_policy=require_curl_policy,require_fixed_native_zstd=require_fixed_native_zstd,
+                 require_curl_native_zstd=require_curl_native_zstd)
     prior, digest = load_bundle(reviewed, revision, **options)
     if not HASH.fullmatch(approved) or approved != digest:
         raise ValueError('Reviewed inventory bundle digest mismatch')
@@ -248,14 +250,15 @@ def main():
     parser.add_argument('--require-native', action='store_true', help='Require selected mapped libraries and native identities in new review bundles')
     parser.add_argument('--require-signer-native', action='store_true', help='Require new signer native source and notice identities')
     parser.add_argument('--require-curl-policy', action='store_true', help='Require recorder decoding policy source and successful isolated probe')
+    parser.add_argument('--require-curl-native-zstd', action='store_true', help='Require recorder bundled symbol identity, not a fixed-version or security clearance claim')
     parser.add_argument('--require-fixed-native-zstd',action='store_true',help='Require experimental exact 1.6.0 bundled symbol evidence; not security clearance')
     args = parser.parse_args()
     try:
         if args.actual is None and args.approved_digest is None:
-            print(load_bundle(args.reviewed, args.revision, require_native=args.require_native, require_signer_native=args.require_signer_native, require_curl_policy=args.require_curl_policy,require_fixed_native_zstd=args.require_fixed_native_zstd)[1])
+            print(load_bundle(args.reviewed, args.revision, require_native=args.require_native, require_signer_native=args.require_signer_native, require_curl_policy=args.require_curl_policy,require_fixed_native_zstd=args.require_fixed_native_zstd,require_curl_native_zstd=args.require_curl_native_zstd)[1])
         elif args.actual is not None and args.approved_digest is not None:
             print(json.dumps(compare(args.reviewed, args.actual, args.revision, args.approved_digest,
-                                     require_native=args.require_native, require_signer_native=args.require_signer_native, require_curl_policy=args.require_curl_policy,require_fixed_native_zstd=args.require_fixed_native_zstd), sort_keys=True))
+                                     require_native=args.require_native, require_signer_native=args.require_signer_native, require_curl_policy=args.require_curl_policy,require_fixed_native_zstd=args.require_fixed_native_zstd,require_curl_native_zstd=args.require_curl_native_zstd), sort_keys=True))
         else:
             raise ValueError('Actual bundle and approved digest must be supplied together')
     except (ValueError, OSError, TypeError, RecursionError) as error:

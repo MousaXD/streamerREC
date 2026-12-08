@@ -158,7 +158,7 @@ jobs:
           from scripts.verify_release_evidence import read_json, validate
           for kind in ('recorder', 'ingress', 'egress'):
               row, _ = read_json(Path(os.environ['RUNNER_TEMP']) / (kind + '-inventory.json'))
-              validate(row, kind, os.environ['GITHUB_SHA'], require_native=True, require_curl_policy=True)
+              validate(row, kind, os.environ['GITHUB_SHA'], require_native=True, require_curl_policy=True, require_curl_native_zstd=True)
           PY_GATE
 
   signer:

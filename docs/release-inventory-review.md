@@ -95,3 +95,15 @@ Counts are advanced once per successfully validated batch. Exhausted retries
 remain incomplete, never an advisory-free result. This does not change the
 separate publication or owner-approval gates, establish immutable image bytes,
 or repair any native dependency.
+
+### Mandatory bundled zstd observation in new workflow evidence
+
+Canonical CI and both manual publication evidence comparisons now explicitly
+require the recorder's bundled zstd symbol observation
+(--require-curl-native-zstd). Historical offline bundles can still be parsed
+without this option. This closes a missing-field gap in the native/containment
+gate: a mapped system library and curl version banner alone are insufficient.
+The observed extension-owned 10507 is valid evidence of the unresolved native
+dependency, not a patched version or security clearance. The separate
+--require-fixed-native-zstd gate remains an experimental exact-version test.
+No dependency, release permission, deployment or distribution approval changed.

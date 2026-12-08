@@ -73,6 +73,37 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):gate.validate_curl_native_zstd(row,'ingress')
         with self.assertRaises(ValueError):gate.load_bundle(self.reviewed,REVISION,require_fixed_native_zstd=True)
 
+    def test_new_review_requires_bundled_symbol_observation_without_claiming_fixed(self):
+        row=report('recorder')
+        row['native_runtime_versions']={'python':'3.12.16','python_ssl':'OpenSSL 3.5.10',
+            'python_sqlite':'3.46.1','python_zlib':'1.3.1','curl_cffi':'libcurl/8.23.0-IMPERSONATE zstd/1.5.7',
+            'lxml_libxml':'2.14.6','lxml_libxslt':'1.1.43'}
+        row['native_runtime_file_sha256']={k:'a'*64 for k in ('python','ssl_extension',
+            'sqlite_extension','zlib_extension','curl_cffi_extension','lxml_etree_extension')}
+        row['native_linked_library_sha256']={k:'b'*64 for k in ('libc','libcrypto','libssl','libpython','libsqlite3','libz','libzstd')}
+        source='713c47affd7394cdf9ad97cbae1eb9603df60f954fd19abce89f2ddcd9c7cfa4'
+        row['verified_file_sha256'].update({'/app/curl_content_policy.py':'a'*64,
+            '/usr/local/lib/python3.12/site-packages/curl_cffi/requests/utils.py':source})
+        row['curl_content_policy']={'policy':'identity-only-v3','checks':33,'source_sha256':source}
+        # Historical native+policy gate alone accepted this omission.
+        gate.validate(row,'recorder',REVISION,require_native=True,require_curl_policy=True)
+        with self.assertRaisesRegex(ValueError,'bundled zstd symbol'):
+            gate.validate(row,'recorder',REVISION,require_native=True,require_curl_policy=True,
+                          require_curl_native_zstd=True)
+        self.write(self.reviewed,row)
+        with self.assertRaisesRegex(ValueError,'bundled zstd symbol'):
+            gate.load_bundle(self.reviewed,REVISION,require_curl_native_zstd=True)
+        row['curl_native_zstd']={'schema':1,'version_number':10507,'extension_sha256':'a'*64,
+            'symbol_owner':'curl_cffi_extension','impersonation_exported':True}
+        self.write(self.reviewed,row);self.write(self.actual,row)
+        digest=gate.load_bundle(self.reviewed,REVISION,require_curl_native_zstd=True)[1]
+        gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_native_zstd=True)
+        with self.assertRaisesRegex(ValueError,'fixed zstd'):
+            gate.load_bundle(self.reviewed,REVISION,require_fixed_native_zstd=True)
+        del row['curl_native_zstd'];self.write(self.actual,row)
+        with self.assertRaisesRegex(ValueError,'bundled zstd symbol'):
+            gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_native_zstd=True)
+
     def test_incomplete_or_wrong_reviewed_bundle(self):
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
             gate.compare(self.reviewed, self.actual, REVISION, '0' * 64)
