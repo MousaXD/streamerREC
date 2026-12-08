@@ -517,6 +517,76 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.rec['backup'],self.ref)
         self.assertEqual(self.rec['backup_copies'],[other])
 
+    async def test_mirror_sync_rejects_stale_primary_or_target_and_rolls_back_failed_commit(self):
+        import copy
+        target={'destination':'mirror:fixture','identity':None}
+        for fault in ('primary','target','commit','wrong_receipt','success'):
+            primary=copy.deepcopy(self.ref)
+            self.rec['backup']=primary
+            self.rec.pop('backup_copies',None)
+            main.settings['backup_mirrors']=[dict(target)]
+            mirror={**primary,'destination':target['destination']}
+            async def call(op,**kw):
+                self.assertEqual(op,'replicate')
+                if fault=='primary':primary['verified_at']=999
+                elif fault=='target':main.settings['backup_mirrors'][0]['destination']='changed:fixture'
+                elif fault=='wrong_receipt':mirror['md5']='0'*32
+                return {'ref':mirror}
+            with self.subTest(fault=fault),patch.object(main,'call_backup',side_effect=call), \
+                 patch.object(main,'_save_state_sync',return_value=fault!='commit') as save:
+                if fault=='success':
+                    await main._sync_mirrors(self.rec,primary)
+                    self.assertEqual(self.rec['backup_copies'],[mirror])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        await main._sync_mirrors(self.rec,primary)
+                    self.assertNotIn('backup_copies',self.rec)
+                    if fault!='commit':save.assert_not_called()
+
+    async def test_full_check_does_not_refresh_any_receipt_if_later_mirror_fails(self):
+        import copy
+        self.media.unlink()
+        primary=copy.deepcopy(self.ref);self.rec['backup']=primary
+        first={**primary,'destination':'mirror:first'}
+        second={**primary,'destination':'mirror:second'}
+        self.rec['backup_copies']=[first,second]
+        main.settings['backup_mirrors']=[{'destination':v['destination']} for v in (first,second)]
+        before=copy.deepcopy(self.rec)
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'verified':True}]*3+[{'verified':False}])), \
+             patch.object(main,'_save_state') as save:
+            with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','check')
+            self.assertEqual(self.rec,before)
+            save.assert_not_called()
+
+    async def test_evict_rejects_receipt_changed_during_final_verification(self):
+        self.rec['backup']=self.ref
+        async def call(op,**kw):
+            if op=='sync':return self.result
+            self.assertEqual(op,'verify')
+            self.rec['backup']={**self.ref,'md5':'0'*32}
+            return {'verified':True}
+        with patch.object(main,'call_backup',side_effect=call):
+            with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertTrue(self.media.exists())
+
+    async def test_eviction_freezes_nested_metadata_across_worker_calls(self):
+        for quick in (False,True):
+            self.rec['viewer_samples']=[{'seconds':1,'viewers':9}]
+            if quick:
+                destination,ref,job=self.quick_removal_fixture()
+            else:
+                destination,ref,job='gdrive:fixture',self.ref,None
+                self.rec['backup']=ref
+            async def call(op,**kw):
+                if op=='sync':return self.result
+                if op=='check_local':return {'verified':True}
+                self.rec['viewer_samples'][0]['viewers']=10
+                return {'ref':ref} if quick else {'verified':True}
+            with self.subTest(quick=quick),patch.object(main,'call_backup',side_effect=call):
+                with self.assertRaisesRegex(RuntimeError,'metadata changed|Recording or backup changed'):
+                    await main._backup_one(self.rec,destination,'evict',eviction_job=job)
+            self.assertTrue(self.media.exists())
+
     async def test_backup_only_migration_rechecks_policy_and_preserves_committed_metadata(self):
         self.media.unlink()
         for failure in ('policy', 'commit', 'success'):

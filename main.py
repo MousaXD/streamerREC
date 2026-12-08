@@ -4687,20 +4687,51 @@ def _mirror_receipt(rec, target):
 
 
 async def _sync_mirrors(rec, primary, *, targets=None):
-    # Copies remain immutable and their receipts are independently persisted.
-    for target in _mirror_targets() if targets is None else targets:
-        if target["destination"]==primary["destination"]:
+    from copy import deepcopy
+    # Freeze the approved destination list and the exact primary/copy receipts.
+    # A worker reply must not overwrite newer state after an awaited operation.
+    config = deepcopy(_mirror_targets())
+    targets = deepcopy(config if targets is None else targets)
+    expected = deepcopy(primary)
+    copies = deepcopy(rec.get("backup_copies", []))
+    metadata = deepcopy(_backup_metadata(rec))
+    def check_owner():
+        if (recordings.get(rec.get("id")) is not rec or not _backup_eligible(rec)
+                or rec.get("backup") is not primary or primary != expected
+                or rec.get("backup_copies", []) != copies or _mirror_targets() != config
+                or _backup_metadata(rec) != metadata):
+            raise RuntimeError("Recording or mirror configuration changed during backup")
+    def matches(candidate, target):
+        return (isinstance(candidate, dict) and candidate.get("destination") == target["destination"]
+                and candidate.get("destination_identity") == target.get("identity")
+                and all(candidate.get(k) == expected.get(k) for k in
+                        ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes")))
+    for target in targets:
+        if target["destination"] == expected["destination"]:
             continue
-        ref=_mirror_receipt(rec,target)
-        if ref and ref.get("md5")==primary.get("md5") and ref.get("metadata_md5")==primary.get("metadata_md5") and ref.get("destination_identity")==target.get("identity"):
-            result=await call_backup("verify",timeout=240,ref=ref)
-            if result.get("verified"):
-                _store_receipt(rec,{**ref,"verified_at":time.time()})
+        check_owner()
+        ref = _mirror_receipt(rec, target)
+        if matches(ref, target):
+            result = await call_backup("verify", timeout=240, ref=deepcopy(ref))
+            check_owner()
+            if result.get("verified") is True:
+                _store_receipt(rec, {**ref, "verified_at":time.time()})
+                copies = deepcopy(rec.get("backup_copies", []))
                 continue
-        result=await call_backup("replicate",timeout=14800,ref=primary,destination=target["destination"],destination_identity=target.get("identity"))
-        _store_receipt(rec,result["ref"])
+        result = await call_backup("replicate", timeout=14800, ref=deepcopy(expected),
+                                   destination=target["destination"], destination_identity=target.get("identity"))
+        check_owner()
+        candidate = result.get("ref")
+        if not matches(candidate, target):
+            raise RuntimeError("Secondary backup identity differs from verified primary")
+        previous = {k:rec[k] for k in ("backup", "backup_copies") if k in rec}
+        _store_receipt(rec, candidate)
         if not _save_state_sync(durable=True):
+            for key in ("backup", "backup_copies"):
+                if key in previous: rec[key] = previous[key]
+                else: rec.pop(key, None)
             raise RuntimeError("Could not persist secondary backup receipt")
+        copies = deepcopy(rec.get("backup_copies", []))
 
 
 def _private_capture_indexed(rec):
@@ -5294,6 +5325,7 @@ def _check_eviction_policy(rec, job):
 
 
 async def _backup_one(rec, destination, action, *, eviction_job=None):
+    from copy import deepcopy
     rid = rec.get("id")
     if _private_capture_indexed(rec):
         raise RuntimeError("Publish staged capture in Operations first")
@@ -5303,6 +5335,12 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
     local_identity = _local_media_identity(local) if local else None
     ref = rec.get("backup")
     quick_mode = _fast_mounted_backup_enabled()
+    initial_ref = deepcopy(ref)
+    initial_copies = deepcopy(rec.get("backup_copies", []))
+
+    def initial_receipts_current():
+        return (rec.get("backup") is ref and ref == initial_ref
+                and rec.get("backup_copies", []) == initial_copies)
 
     def same_local():
         try:
@@ -5337,17 +5375,19 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         _check_eviction_policy(rec, eviction_job)
         if not _quick_removal_ready(rec):
             raise EvictionPolicyChanged("Current quick-checked backup and unchanged local file required; local media retained", stop=False)
-        metadata = _backup_metadata(rec)
-        location = _backup_receipt_location(ref)
-        if not same_local() or not await _check_local_receipt(local, ref, metadata, require_metadata=True):
+        metadata = deepcopy(_backup_metadata(rec))
+        location = deepcopy(_backup_receipt_location(ref))
+        if not same_local() or not await _check_local_receipt(local, initial_ref, metadata, require_metadata=True):
             raise RuntimeError("Local media or metadata differs; local media retained")
         _check_eviction_policy(rec, eviction_job)
+        if not initial_receipts_current() or _backup_metadata(rec) != metadata or _backup_receipt_location(ref) != location:
+            raise EvictionPolicyChanged("Recording or backup changed; local media retained", stop=False)
         # Refresh remote evidence after potentially lengthy local hashing.
-        updated = (await call_backup("check_fast", timeout=120, ref=ref))["ref"]
+        updated = (await call_backup("check_fast", timeout=120, ref=initial_ref))["ref"]
         _check_eviction_policy(rec, eviction_job)
         if (recordings.get(rid) is not rec or not _quick_removal_ready(rec)
                 or not same_local() or _backup_metadata(rec) != metadata
-                or rec.get("backup") != ref or _backup_receipt_location(ref) != location):
+                or not initial_receipts_current() or _backup_receipt_location(ref) != location):
             raise EvictionPolicyChanged("Recording or backup changed; local media retained", stop=False)
         if any(updated.get(k) != ref.get(k) for k in ("destination", "destination_identity", "media", "bytes", "md5", "metadata", "metadata_md5", "metadata_bytes", "signature", "remote_mtime_ns")) or updated.get("verification_method") != "size_and_metadata":
             raise RuntimeError("Backup receipt changed during check; local media retained")
@@ -5454,14 +5494,16 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             await _sync_mirrors(rec, updated)
             return
     if action in ("sync", "evict") and local:
-        metadata = _backup_metadata(rec)
-        legacy = settings.get("backup_legacy_nested_destination") if action == "sync" else None
+        metadata = deepcopy(_backup_metadata(rec))
+        legacy = deepcopy(settings.get("backup_legacy_nested_destination")) if action == "sync" else None
         # Old workers reused a digest based on signature alone. Preserve
         # prior timestamp evidence but never authorize that optimization.
         prior = {k:v for k,v in ref.items() if k != "signature"} if action == "sync" and ref else None
         result = await call_backup("sync_fast" if fast else "sync_reuse" if legacy else "sync", timeout=7500, destination=destination, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), metadata=metadata, prior=prior, destination_identity=settings.get("backup_destination_identity"), **({"legacy":legacy} if legacy else {}))
         if recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local() or _backup_signature(local) != result["signature"]:
             raise RuntimeError("Recording changed; local media retained")
+        if not initial_receipts_current() or _backup_metadata(rec) != metadata:
+            raise RuntimeError("Recording metadata changed; sync again before publishing receipt")
         # Freeze original ownership before deleting local data, even if the
         # monitored channel is later replaced or removed.
         meta = _backup_metadata(rec)
@@ -5485,12 +5527,20 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             # The host just verified BOTH objects. Persist receipt before unlink;
             # if interrupted, the existing file or the verified copy is retained.
             primary = rec["backup"]
-            required=[primary]+[_mirror_receipt(rec,t) for t in eviction_targets]
-            for copy in required:
-                if (not copy or copy.get("md5") != primary.get("md5") or
-                        copy.get("metadata_md5") != primary.get("metadata_md5") or
-                        not (await call_backup("verify", timeout=240, ref=copy))["verified"]):
+            expected_primary = deepcopy(primary)
+            expected_copies = deepcopy(rec.get("backup_copies", []))
+            required = deepcopy([primary]+[_mirror_receipt(rec,t) for t in eviction_targets])
+            def check_receipts():
+                if (rec.get("backup") is not primary or primary != expected_primary
+                        or rec.get("backup_copies", []) != expected_copies):
+                    raise RuntimeError("Backup receipts changed during verification; local media retained")
+            for proof in required:
+                check_receipts()
+                if (not proof or any(proof.get(k) != expected_primary.get(k) for k in
+                        ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))
+                        or (await call_backup("verify", timeout=240, ref=proof)).get("verified") is not True):
                     raise RuntimeError("Backup verification failed; local media retained")
+                check_receipts()
             _check_eviction_policy(rec, eviction_job)
             if recordings.get(rid) is not rec or not _backup_eligible(rec) or not same_local() or _backup_signature(local) != result["signature"]:
                 raise RuntimeError("Recording changed; local media retained")
@@ -5510,7 +5560,6 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         if action == "sync" and not local:
             if fast:
                 raise RuntimeError("Backup outside approved mounted folders; no video downloaded")
-            from copy import deepcopy
             metadata = deepcopy(_backup_metadata(rec))
             target_config = deepcopy((settings.get("backup_destination"), settings.get("backup_destination_identity")))
             expected_ref = deepcopy(ref)
@@ -5554,22 +5603,39 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             rec.pop("backup_error", None)
             _save_state()
             return
-        if not (await call_backup("verify", timeout=240, ref=ref))["verified"]:
+        expected_ref = deepcopy(ref)
+        expected_copies = deepcopy(rec.get("backup_copies", []))
+        metadata = deepcopy(_backup_metadata(rec))
+        targets = deepcopy(_mirror_targets())
+        def check_owner():
+            if (not same_local() or recordings.get(rid) is not rec or not _backup_eligible(rec)
+                    or rec.get("backup") is not ref or ref != expected_ref
+                    or rec.get("backup_copies", []) != expected_copies
+                    or _mirror_targets() != targets or _backup_metadata(rec) != metadata):
+                raise RuntimeError("Recording changed during verification")
+        if (await call_backup("verify", timeout=240, ref=expected_ref)).get("verified") is not True:
             raise RuntimeError("Backup media or metadata could not be verified")
+        check_owner()
         if local and action == "check":
             # Remote verification alone is insufficient: verify local bytes too.
-            check = await call_backup("check_local", timeout=900, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), ref=ref, metadata=_backup_metadata(rec))
-            if not check["verified"]:
+            check = await call_backup("check_local", timeout=900, source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())), ref=expected_ref, metadata=metadata)
+            if check.get("verified") is not True:
                 raise RuntimeError("Local media or metadata differs; sync required")
-        if not local and not (await call_backup("check_metadata", ref=ref, metadata=_backup_metadata(rec)))["verified"]:
+        if not local and (await call_backup("check_metadata", ref=expected_ref, metadata=metadata)).get("verified") is not True:
             raise RuntimeError("Recording metadata differs; sync required")
-        for target in _mirror_targets():
-            copy=_mirror_receipt(rec,target)
-            if not copy or copy.get("md5")!=ref.get("md5") or copy.get("metadata_md5")!=ref.get("metadata_md5") or not (await call_backup("verify",timeout=240,ref=copy))["verified"]:
+        check_owner()
+        checked_targets = []
+        for target in targets:
+            mirror = _mirror_receipt(rec,target)
+            if (not mirror or any(mirror.get(k) != expected_ref.get(k) for k in
+                    ("media", "md5", "bytes", "metadata", "metadata_md5", "metadata_bytes"))
+                    or (await call_backup("verify",timeout=240,ref=deepcopy(mirror))).get("verified") is not True):
                 raise RuntimeError("Secondary backup is missing, outdated or unavailable")
-            copy["verified_at"]=time.time()
-        if not same_local() or recordings.get(rid) is not rec or rec.get("backup") is not ref:
-            raise RuntimeError("Recording changed during verification")
+            check_owner()
+            checked_targets.append(target)
+        # Refresh only after the entire set passed; no partially refreshed state.
+        for target in checked_targets:
+            _mirror_receipt(rec,target)["verified_at"] = time.time()
         ref["verified_at"] = time.time()
         ref["verification_method"] = "checksum"
         ref.pop("remote_mtime_ns", None)

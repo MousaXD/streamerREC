@@ -852,6 +852,7 @@ class BackupWorker:
         separately; never reuse the full-media cache or retry a failed quick
         check with a checksum read.
         """
+        deadline=time.monotonic()+270
         if type(offset) is not int or type(count) is not int or offset<0 or not 1<=count<=512*1024:
             raise ValueError('Invalid playback range')
         self.validate_receipt(ref,playback=True)
@@ -871,8 +872,6 @@ class BackupWorker:
         media=Path(self.target_file(target,ref['media']))
         meta=Path(self.target_file(target,ref['metadata']))
         count=min(count,ref['bytes']-offset)
-        deadline=time.monotonic()+270
-
         def check_paths(media_info,meta_info):
             if (self.checked_destination(destination,expected)!=target
                     or Path(self.target_file(target,ref['media']))!=media
@@ -902,6 +901,8 @@ class BackupWorker:
                     raise RuntimeError('Backup metadata checksum mismatch')
                 verified_at=time.monotonic()
             check_paths(media_info,meta_info)
+            if time.monotonic()>=deadline:
+                raise RuntimeError('Backup playback timed out')
             # pread bypasses the buffered file object's read-ahead and never
             # requests bytes outside the explicitly bounded media range.
             data=os.pread(f.fileno(),count,offset)
@@ -911,11 +912,16 @@ class BackupWorker:
         with self.playback_lock:
             # Cache only after both pinned files, the mount and the range
             # passed all checks. Hits keep the original verification time.
-            if (generation==self.fast_metadata_generation
-                    and time.monotonic()-verified_at<FAST_METADATA_CACHE_TTL):
-                if key not in self.fast_metadata_cache and len(self.fast_metadata_cache)>=FAST_METADATA_CACHE_LIMIT:
-                    self.fast_metadata_cache.pop(min(self.fast_metadata_cache,key=self.fast_metadata_cache.get))
-                self.fast_metadata_cache[key]=max(verified_at,self.fast_metadata_cache.get(key,verified_at))
+            current=time.monotonic()
+            if generation!=self.fast_metadata_generation:
+                raise RuntimeError('Mounted metadata verification invalidated during playback')
+            if current>=deadline:
+                raise RuntimeError('Backup playback timed out')
+            if current-verified_at>=FAST_METADATA_CACHE_TTL:
+                raise RuntimeError('Mounted metadata verification expired during playback; retry')
+            if key not in self.fast_metadata_cache and len(self.fast_metadata_cache)>=FAST_METADATA_CACHE_LIMIT:
+                self.fast_metadata_cache.pop(min(self.fast_metadata_cache,key=self.fast_metadata_cache.get))
+            self.fast_metadata_cache[key]=max(verified_at,self.fast_metadata_cache.get(key,verified_at))
         return {'data':base64.b64encode(data).decode('ascii')}
 
     def local_read(self, ref, offset, count):
@@ -942,13 +948,13 @@ class BackupWorker:
             release_lane()
 
     def _local_read(self, ref, offset, count, release_lane):
+        deadline=time.monotonic()+270
         target,identity = self.checked_destination_snapshot(ref['destination'], ref.get('destination_identity'))
         if not target.startswith('/'):
             raise ValueError('Direct playback requires a mounted folder')
         media = Path(self.target_file(target,ref['media']))
         meta = Path(self.target_file(target,ref['metadata']))
         key=(str(media),str(meta),ref['md5'],ref['metadata_md5'],identity['device'],identity['inode'])
-        deadline=time.monotonic()+270
         def check_paths(before):
             if (self.checked_destination(target,identity)!=target
                     or Path(self.target_file(target,ref['media']))!=media
@@ -968,6 +974,8 @@ class BackupWorker:
                         raise RuntimeError('Backup checksum mismatch')
                     verified_at=time.monotonic()
                 check_paths(before)
+                if time.monotonic()>=deadline:
+                    raise RuntimeError('Backup playback timed out')
                 if verified_at is None:
                     # Warm requests have independently pinned and checked
                     # both files. Let another preflight proceed; a cold
@@ -978,7 +986,14 @@ class BackupWorker:
             if len(data)!=min(count,ref['bytes']-offset):
                 raise RuntimeError('Backup changed during playback')
             with self.playback_lock:
-                if generation==self.playback_generation and verified_at is not None and time.monotonic()-verified_at<300:
+                current=time.monotonic()
+                if generation!=self.playback_generation:
+                    raise RuntimeError('Mounted checksum verification invalidated during playback')
+                if current>=deadline:
+                    raise RuntimeError('Backup playback timed out')
+                if current-(verified_at if verified_at is not None else cached[1])>=300:
+                    raise RuntimeError('Mounted checksum verification expired during playback; retry')
+                if verified_at is not None:
                     if len(self.playback_cache)>=64:self.playback_cache.clear()
                     self.playback_cache[key]=(before,verified_at)
             return {'data':base64.b64encode(data).decode('ascii')}

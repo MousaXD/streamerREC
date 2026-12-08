@@ -1068,12 +1068,13 @@ class FastMountedPlaybackTests(unittest.TestCase):
             thread=threading.Thread(target=warm_read,daemon=True);thread.start()
             try:
                 self.assertTrue(reading.wait(2))
-                results.append(self.worker.read_range(self.ref,0,1))
+                with self.assertRaisesRegex(RuntimeError,'invalidated'):
+                    results.append(self.worker.read_range(self.ref,0,1))
             finally:fail.set();thread.join(4)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors,['Backup changed during playback'])
         self.assertEqual(calls,[self.ref['bytes'],self.ref['metadata_bytes']])
-        self.assertEqual(len(results),1)
+        self.assertEqual(len(results),0)
         self.assertFalse(self.worker.playback_cache)
 
     def test_cold_checksum_lane_rejects_duplicate_and_preserves_quick_and_status(self):
@@ -1204,6 +1205,26 @@ class FastMountedPlaybackTests(unittest.TestCase):
             self.worker.read_range(self.ref,0,1)
             self.assertEqual(hashed.call_count,4)
         self.assertFalse(self.worker.mounted_checksum_lane.locked())
+
+    def test_mounted_ranges_reject_expired_or_late_proof_before_delivery(self):
+        original=os.pread
+        for fast,ttl in ((False,300),(True,backup_worker.FAST_METADATA_CACHE_TTL)):
+            read=self.worker.read_range_fast if fast else self.worker.read_range
+            for fault in ('expiry','deadline'):
+                self.worker.playback_cache.clear();self.worker.fast_metadata_cache.clear()
+                elapsed=[100.]
+                with patch('backup_worker.time.monotonic',side_effect=lambda:elapsed[0]):
+                    read(self.ref,0,1)
+                    elapsed[0]=100.+ttl-1 if fault=='expiry' else 101.
+                    def slow(fd,count,offset):
+                        data=original(fd,count,offset)
+                        elapsed[0]+=2 if fault=='expiry' else 271
+                        return data
+                    with self.subTest(fast=fast,fault=fault),patch('backup_worker.os.pread',side_effect=slow):
+                        with self.assertRaisesRegex(RuntimeError,'expired|timed out'):
+                            read(self.ref,1,1)
+                self.assertFalse(self.worker.fast_metadata_cache if fast else self.worker.playback_cache)
+                self.assertFalse(self.worker.mounted_checksum_lane.locked())
 
     def test_restore_rejects_replacement_after_checksum(self):
         stage=self.control/'staging';token='c'*32
@@ -1531,7 +1552,7 @@ class FastMountedPlaybackTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.read(offset=-1)
             return original_read(fd,count,offset)
         with patch('backup_worker.os.pread',side_effect=interleaved):
-            self.assertEqual(self.read(),self.payload[11:211])
+            with self.assertRaisesRegex(RuntimeError,'invalidated'):self.read()
         self.assertFalse(self.worker.fast_metadata_cache)
         self.assertFalse(self.worker.playback_cache)
 
