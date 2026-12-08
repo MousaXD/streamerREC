@@ -428,12 +428,15 @@ def osv_query(queries, *, fetch=None):
                         raise
                     if attempt==2 or time.monotonic()>=deadline:
                         raise
+            if not isinstance(response, dict) or set(response) != {'results'}:
+                raise ValueError('Invalid advisory batch envelope')
             rows = response['results']
             if not isinstance(rows, list) or len(rows) != len(batch):
                 raise ValueError('Incomplete advisory response')
             pending = []
             for (ecosystem, name, version), result in zip(batch, rows):
-                if not isinstance(result, dict) or result.get('next_page_token'):
+                if (not isinstance(result, dict) or not set(result) <= {'vulns', 'next_page_token'}
+                        or result.get('next_page_token', '') != ''):
                     raise ValueError('Incomplete advisory page')
                 vulns = result.get('vulns', [])
                 if not isinstance(vulns, list) or any(not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', v['id']) for v in vulns):

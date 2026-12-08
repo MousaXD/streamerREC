@@ -103,6 +103,20 @@ class RuntimeInventoryTests(unittest.TestCase):
         complete = audit.osv_query(queries[:1], fetch=lambda _: {'results': [{}]})
         self.assertTrue(complete['complete']); self.assertEqual(complete['matches'], [])
 
+    def test_error_shaped_advisory_rows_cannot_claim_coverage(self):
+        queries=[('PyPI','fixture','1')]
+        for response in (
+            {'results':[{'error':{'code':429}}]},
+            {'results':[{}],'error':{'code':503}},
+            {'results':[{'next_page_token':False}]},
+            {'results':[{'next_page_token':None}]},
+            {'results':[{'vulns':[],'unknown':True}]},
+        ):
+            with self.subTest(response=response):
+                report=audit.osv_query(queries,fetch=lambda _:response)
+                self.assertEqual((report['checked'],report['complete']),(0,False))
+        self.assertTrue(audit.osv_query(queries,fetch=lambda _: {'results':[{'next_page_token':'','vulns':[]}]})['complete'])
+
     def test_transient_advisory_failure_retries_without_double_counting(self):
         from urllib.error import HTTPError
         queries=[('PyPI',f'fixture-{i:02}','1') for i in range(51)]
