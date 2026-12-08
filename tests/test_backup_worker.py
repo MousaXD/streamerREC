@@ -555,6 +555,14 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                     self.assertFalse(json.loads(client.makefile('rb').readline())['ok'])
                     self.assertLess(time.monotonic()-started,1)
                 execute.assert_not_called()
+                for payload in (b'{"op":"ping","op":"restore"}\n',
+                                b'{"op":"restore","receipt":{"size":1,"size":2}}\n',
+                                b'{"op":"restore","offset":NaN}\n',
+                                b'{"op":"restore"}\n{}\n'):
+                    with connect() as client:
+                        client.sendall(payload)
+                        self.assertFalse(json.loads(client.makefile('rb').readline())['ok'])
+                execute.assert_not_called()
                 with connect() as client:
                     client.sendall(b'{"op":"restore"}\n')
                     self.assertEqual(json.loads(client.makefile('rb').readline()),{'ok':True,'fixture':True})

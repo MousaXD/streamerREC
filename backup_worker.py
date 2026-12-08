@@ -1477,7 +1477,16 @@ class Handler(socketserver.StreamRequestHandler):
             if end>=0:
                 data.extend(block[:end+1])
                 if len(data)>MAX_REQUEST: raise ValueError('Backup request too large')
-                return json.loads(data)
+                if block[end+1:]: raise ValueError('Unexpected data after backup request')
+                def unique(pairs):
+                    result={}
+                    for key,value in pairs:
+                        if key in result: raise ValueError('Duplicate backup request field')
+                        result[key]=value
+                    return result
+                def invalid_constant(value):
+                    raise ValueError('Invalid backup request number')
+                return json.loads(data,object_pairs_hook=unique,parse_constant=invalid_constant)
             data.extend(block)
         raise ValueError('Backup request too large')
 
