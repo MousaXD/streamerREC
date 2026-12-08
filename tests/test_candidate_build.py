@@ -44,6 +44,14 @@ class CandidateBuildTests(unittest.TestCase):
                 candidate.build('streamerrec-streamrec:rollback-fixture','1234567','abcdef0')
             inspect.assert_not_called()
 
+    def test_native_build_input_change_requires_canonical_rebuild(self):
+        old={'Dockerfile':b'FROM fixture\nCOPY main.py index.html fixed_curl_build.py ./\n',
+             'requirements.lock':b'pin','requirements.txt':b'pin','fixed_curl_build.py':b'old'}
+        with patch.object(candidate,'source',side_effect=lambda rev,name:
+                          b'new' if rev=='new' and name=='fixed_curl_build.py' else old[name]):
+            with self.assertRaisesRegex(ValueError,'Native dependency build inputs'):
+                candidate.check_build_contract('old','new')
+
     def test_candidate_must_preserve_config_and_exact_layer_prefix(self):
         base={'RootFS':{'Layers':['fixture1','fixture2']},'Config':{'User':'fixture','Labels':{'title':'fixture'},'Cmd':['server']}}
         good={'RootFS':{'Layers':['fixture1','fixture2','source']},'Config':{'User':'fixture','Labels':{'title':'fixture','org.opencontainers.image.revision':'rev'},'Cmd':['server']}}

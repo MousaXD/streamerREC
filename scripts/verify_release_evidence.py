@@ -14,6 +14,11 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+
+if not __package__:
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from fixed_curl_build import validate_receipt
 
 KINDS = ('recorder', 'egress', 'ingress', 'signer')
 REV = re.compile(r'[0-9a-f]{40}')
@@ -161,6 +166,11 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
             raise ValueError('Incomplete native version identity')
     if 'curl_native_zstd' in row or ((require_fixed_native_zstd or require_curl_native_zstd) and kind=='recorder'):
         validate_curl_native_zstd(row,kind,require_fixed=require_fixed_native_zstd)
+    if 'curl_build_provenance' in row or (require_fixed_native_zstd and kind=='recorder'):
+        if (kind!='recorder' or not {'/app/fixed_curl_build.py','/app/fixed_curl_inputs.py'} <= set(files)
+                or not isinstance(row.get('curl_native_zstd'),dict)):
+            raise ValueError('Missing fixed-native build provenance')
+        validate_receipt(row.get('curl_build_provenance'),row['curl_native_zstd']['extension_sha256'])
     if 'native_linked_library_sha256' in row or (require_native and kind != 'signer'):
         native = row.get('native_linked_library_sha256')
         required = {'libc','libcrypto','libssl','libpython','libsqlite3','libz'}
@@ -241,7 +251,7 @@ def validate_curl_native_zstd(row,kind,*,require_fixed=False):
     if observed['version_number']!=major*10000+minor*100+patch:
         raise ValueError('Bundled zstd symbol version differs from curl banner')
     if require_fixed and observed['version_number']!=10600:
-        raise ValueError('Experimental fixed zstd 1.6.0 native candidate required')
+        raise ValueError('Verified fixed zstd 1.6.0 native candidate required')
 
 
 def load_bundle(directory, revision, *, require_native=False, require_signer_native=False, require_curl_policy=False,
@@ -302,7 +312,7 @@ def main():
     parser.add_argument('--require-signer-native', action='store_true', help='Require new signer native source and notice identities')
     parser.add_argument('--require-curl-policy', action='store_true', help='Require recorder decoding policy source and successful isolated probe')
     parser.add_argument('--require-curl-native-zstd', action='store_true', help='Require recorder bundled symbol identity, not a fixed-version or security clearance claim')
-    parser.add_argument('--require-fixed-native-zstd',action='store_true',help='Require experimental exact 1.6.0 bundled symbol evidence; not security clearance')
+    parser.add_argument('--require-fixed-native-zstd',action='store_true',help='Require exact 1.6.0 bundled symbol and build provenance evidence; not security clearance')
     args = parser.parse_args()
     try:
         if args.actual is None and args.approved_digest is None:

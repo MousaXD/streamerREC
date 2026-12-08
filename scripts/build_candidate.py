@@ -68,6 +68,11 @@ def check_build_contract(base_rev, rev):
     files, recipe = manifest(source(rev,'Dockerfile'))
     if base_recipe != recipe or any(source(base_rev,name) != source(rev,name) for name in ('requirements.lock','requirements.txt')):
         raise ValueError('Dependency/build recipe changed; canonical rebuild required')
+    # These source files also participate in compiling/installing the native
+    # dependency, not just the final application's source layer.
+    if any(name in files and (name not in base_files or source(base_rev,name)!=source(rev,name))
+           for name in ('fixed_curl_build.py','fixed_curl_inputs.py','curl_content_policy.py')):
+        raise ValueError('Native dependency build inputs changed; canonical rebuild required')
     if not set(base_files) <= set(files):
         raise ValueError('Runtime file removal requires canonical rebuild')
     return base_files, files

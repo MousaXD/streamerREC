@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from scripts import prepare_fixed_curl_wrapper as fixture
+import fixed_curl_inputs as fixture
 
 
 def tar_bytes(entries):

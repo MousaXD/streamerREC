@@ -103,10 +103,19 @@ require the recorder's bundled zstd symbol observation
 (--require-curl-native-zstd). Historical offline bundles can still be parsed
 without this option. This closes a missing-field gap in the native/containment
 gate: a mapped system library and curl version banner alone are insufficient.
-The observed extension-owned 10507 is valid evidence of the unresolved native
-dependency, not a patched version or security clearance. The separate
---require-fixed-native-zstd gate remains an experimental exact-version test.
-No dependency, release permission, deployment or distribution approval changed.
+Historical extension-owned 10507 is evidence of the unresolved native
+dependency, not a patched version or security clearance. The canonical Linux
+amd64 recorder recipe now builds a wheel from hash-pinned curl-cffi 0.17.0
+source and curl-impersonate 2.4.2's static archive, with pinned build tools and
+offline compilation. The upstream cross-platform dependency lock remains
+unchanged; the build substitutes only the locally hashed curl-cffi wheel.
+CI and both publication comparisons additionally require
+`--require-fixed-native-zstd`: exact extension-owned 10600, the build
+receipt bound to the imported extension, pinned input identities and the
+retained native release notices. Native behavior and HTTP containment are
+still tested independently. Unsupported target architectures fail closed
+rather than silently reverting to the vulnerable wheel. This is not an
+independent security, deployment or redistribution approval.
 
 Installed Python distributions must have unique normalized names, including
 when duplicate metadata advertises the same version. Duplicate distribution

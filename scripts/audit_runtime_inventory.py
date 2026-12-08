@@ -12,10 +12,15 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 import time
 import tomllib
 import urllib.request
 import urllib.error
+
+if not __package__:
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from fixed_curl_build import validate_receipt, RECEIPT
 
 try:
     from . import build_candidate as images
@@ -522,6 +527,15 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
                 from verify_release_evidence import validate_curl_native_zstd
             report['curl_native_zstd'] = json.loads(in_image(image,'python','-B','/app/curl_content_policy.py','--native-zstd-probe'))
             validate_curl_native_zstd(report,'recorder')
+        if 'fixed_curl_build.py' in files:
+            provenance='/app/fixed-curl-provenance/'
+            receipt=strict_json(in_image(image,'cat',provenance+RECEIPT))
+            validate_receipt(receipt,report['curl_native_zstd']['extension_sha256'])
+            expected_notices={provenance+'notices/'+name:digest for name,digest in receipt['notices'].items()}
+            if digest_files(image,list(expected_notices))!=expected_notices:
+                raise ValueError('Fixed-native notice bytes differ from build receipt')
+            validate_curl_native_zstd(report,'recorder',require_fixed=True)
+            report['curl_build_provenance']=receipt
     elif kind == 'signer':
         builder = immutable_id(builder or '')
         lock = images.source(revision, 'signer/Cargo.lock')

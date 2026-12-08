@@ -1,5 +1,13 @@
 # Fixed-native curl wrapper experiment (not a deployment candidate)
 
+The following records the earlier experimental overlay. The subsequent
+canonical amd64 Docker recipe uses the same verified source/native inputs
+through `fixed_curl_inputs.py` and `fixed_curl_build.py`, produces a proper
+locally hashed wheel, retains the native release's supplied notices, and
+requires exact fixed-native provenance in CI/publication evidence. The
+experimental commands below are not the canonical installation procedure.
+Neither procedure alone authorizes deployment or redistribution.
+
 The stable curl-cffi 0.17.0 Python release normally links curl-impersonate
 2.3.1. The separately released stable 2.4.2 native archive contains zstd
 1.6.0. The experiment below builds only the small CFFI wrapper against that

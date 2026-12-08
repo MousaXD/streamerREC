@@ -31,6 +31,8 @@
 !local_signer_events.py
 !chat_replay.py
 !curl_content_policy.py
+!fixed_curl_build.py
+!fixed_curl_inputs.py
 # Keep nested development worktrees out even if a later allowlist expands.
 .agent-worktrees
 **/.agent-worktrees

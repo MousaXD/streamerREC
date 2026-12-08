@@ -1,8 +1,11 @@
 """Build-time, exact-source HTTP decoding mitigation for curl-cffi 0.17.0.
 
-The native wheel still contains zstd 1.5.7. Scope: its shared high-level
-HTTP request setup (including yt-dlp's curl-cffi handler), not raw Curl or
-other native entry points. Preserve TLS impersonation and chunked framing.
+Upstream's original 0.17.0 wheel contains zstd 1.5.7; the canonical
+Linux amd64 build now requires an independently observed zstd 1.6.0
+extension. Keep this separate defense-in-depth policy for the shared
+high-level HTTP request setup (including yt-dlp's curl-cffi handler),
+not raw Curl or other native entry points. Preserve TLS impersonation
+and chunked framing.
 Refuse compressed responses rather than hand encoded bytes to extractors.
 Never run the installer against a live interpreter or production tree.
 """
