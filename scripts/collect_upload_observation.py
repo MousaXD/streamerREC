@@ -102,15 +102,11 @@ class AuthenticatedCollectorAdapter:
         evidence.require(isinstance(reply,bytes) and 64<len(reply)<=64+MAX_SIGNED_REPLY
                          and self.monotonic()<deadline)
         raw=reply[64:]
-        evidence.verify_signature(self.key,reply[:64],response_message(request,raw))
-        evidence.require(self.monotonic()<=deadline)
-        def unique(pairs):
-            result={}
-            for key,value in pairs:
-                evidence.require(key not in result);result[key]=value
-            return result
-        result=json.loads(raw,object_pairs_hook=unique)
-        evidence.require(isinstance(result,dict))
+        remaining=deadline-self.monotonic()
+        evidence.require(0<remaining<=timeout)
+        evidence.verify_signature(self.key,reply[:64],response_message(request,raw),timeout=remaining)
+        result=evidence.strict_json(raw)
+        evidence.require(isinstance(result,dict) and self.monotonic()<=deadline)
         return result
 
     def identity(self, *, timeout):
@@ -125,6 +121,10 @@ def collect_authenticated(receipt_path, manifest_path, scope_path, *, collector_
                           collector_fingerprint, exchange, **kwargs):
     """Use only authenticated per-call evidence; no implicit unsigned fallback."""
     evidence.require(collector_fingerprint!=kwargs.get('manifest_fingerprint') and 'adapter' not in kwargs and 'recheck' not in kwargs)
+    scope,actual_scope=evidence.read(scope_path)
+    evidence.require(actual_scope==kwargs['scope_digest'] and isinstance(scope,dict))
+    if scope.get('schema')==2:
+        evidence.require(scope.get('collector_key_sha256')==collector_fingerprint)
     adapter=AuthenticatedCollectorAdapter(exchange=exchange,challenge=kwargs['challenge'],
         scope_digest=kwargs['scope_digest'],key=collector_key,fingerprint=collector_fingerprint,
         monotonic=kwargs.get('monotonic',time.monotonic))
@@ -176,10 +176,11 @@ class ScopedCollectorAuthority:
     def __init__(self, receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
                  manifest_key, manifest_fingerprint, manifest_signature, issued, expires,
                  adapter, claim_challenge, sign, clock=time.time, monotonic=time.monotonic):
-        current=int(clock())
+        wall_started=clock()
+        current=int(wall_started)
         evidence.require(evidence.timestamp(issued) and evidence.timestamp(expires)
-                         and issued <= current < expires and 1 <= expires-issued <= 3600)
-        self._deadline=monotonic()+expires-current
+                         and issued <= wall_started < expires and 1 <= expires-issued <= 3600)
+        self._deadline=monotonic()+expires-wall_started
         _,_,scope,manifest,digest,expected=_authorized_context(receipt_path,manifest_path,scope_path,
             challenge=challenge,scope_digest=scope_digest,manifest_key=manifest_key,
             manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature)
@@ -190,18 +191,14 @@ class ScopedCollectorAuthority:
         self._sequence=[('identity',None)]+sweep+sweep
         self._context=(challenge,scope_digest,digest,issued,expires)
         self._adapter=adapter; self._claim=claim_challenge; self._sign=sign
-        self._clock=clock; self._monotonic=monotonic; self._last=current
+        self._clock=clock; self._monotonic=monotonic; self._last=wall_started
         self._lock=threading.Lock(); self._position=0; self._nonces=set(); self._failed=False
 
     def __call__(self, request, *, timeout):
+        started=self._monotonic()
         evidence.require(isinstance(request,bytes) and 0<len(request)<=4096
                          and type(timeout) in (int,float) and 0<timeout<=5)
-        def unique(pairs):
-            result={}
-            for key,value in pairs:
-                evidence.require(key not in result);result[key]=value
-            return result
-        decoded=json.loads(request,object_pairs_hook=unique)
+        decoded=evidence.strict_json(request)
         evidence.require(isinstance(decoded,dict))
         challenge,scope,digest,issued,expires=self._context
         nonce=decoded.get('nonce'); method=decoded.get('method')
@@ -219,10 +216,10 @@ class ScopedCollectorAuthority:
         try:
             evidence.require(not self._failed and self._position<len(self._sequence) and nonce not in self._nonces
                              and (method,decoded.get('object_id'))==self._sequence[self._position])
-            end=min(self._deadline,self._monotonic()+timeout)
+            end=min(self._deadline,started+timeout)
             def remaining():
-                current=int(self._clock()); left=end-self._monotonic()
-                evidence.require(self._last<=current<=expires and left>0)
+                current=self._clock(); left=end-self._monotonic()
+                evidence.require(self._last<=current<=expires and 0<left<=timeout)
                 self._last=current
                 return left
             # Claim before any adapter call. A restart cannot retry a claimed
@@ -261,23 +258,24 @@ def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
     Adapter results are assertions of that trusted adapter, not independent
     provider signatures. It must actually enforce supplied timeout.
     """
-    current=int(clock())
+    wall_started=clock()
+    current=int(wall_started)
     evidence.require(evidence.timestamp(issued) and evidence.timestamp(expires)
-                     and issued <= current <= expires and 1 <= expires-issued <= 3600)
-    deadline=monotonic()+max(0,expires-current)
+                     and issued <= wall_started < expires and 1 <= expires-issued <= 3600)
+    deadline=monotonic()+expires-wall_started
     receipt,receipt_digest,scope,manifest,digest,expected=_authorized_context(receipt_path,manifest_path,scope_path,
         challenge=challenge,scope_digest=scope_digest,manifest_key=manifest_key,
         manifest_fingerprint=manifest_fingerprint,manifest_signature=manifest_signature)
     # No adapter invocation before uploader authentication, scope and complete
     # declared ancestry validation. Parent-first reads stop on foreign roots.
     identity={k:scope[k] for k in ('provider','namespace_id','collector_principal')}
-    last=current
+    last=wall_started
     def check_time():
         nonlocal last
-        current=int(clock()); remaining=deadline-monotonic()
-        evidence.require(last <= current <= expires and remaining > 0)
+        current=clock(); remaining=deadline-monotonic()
+        evidence.require(last <= current <= expires and 0<remaining<=expires-wall_started)
         last=current
-        return current,min(5,remaining)
+        return int(current),min(5,remaining)
     def checked_call(call, *args, **kwargs):
         _,timeout=check_time()
         end=monotonic()+timeout
@@ -307,4 +305,5 @@ def collect(receipt_path, manifest_path, scope_path, *, challenge, scope_digest,
     evidence.compare_values(receipt,receipt_digest,manifest,digest,observation,now=completed,
                             max_age=expires-issued,scope=scope,scope_digest=scope_digest,not_before=issued)
     evidence.require(len(json.dumps(observation,ensure_ascii=True,separators=(',',':')).encode('ascii'))<=evidence.MAX_BYTES)
+    check_time()
     return observation

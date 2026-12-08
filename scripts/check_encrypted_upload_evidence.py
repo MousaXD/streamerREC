@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 from pathlib import Path
 import re
 import os
@@ -47,9 +48,7 @@ def read_bytes(path, limit):
     return raw
 
 
-def read(path):
-    raw = read_bytes(path, MAX_BYTES)
-
+def strict_json(raw):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -57,7 +56,16 @@ def read(path):
             result[key] = value
         return result
 
-    return json.loads(raw, object_pairs_hook=unique), hashlib.sha256(raw).hexdigest()
+    def finite(value):
+        number = float(value)
+        require(math.isfinite(number))
+        return number
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+
+
+def read(path):
+    raw = read_bytes(path, MAX_BYTES)
+    return strict_json(raw), hashlib.sha256(raw).hexdigest()
 
 
 def valid_id(value):
@@ -70,11 +78,17 @@ def timestamp(value):
 
 def validate_scope(scope, receipt_digest):
     """Verifier-owned context, not a claim obtained from either producer."""
-    require(isinstance(scope, dict) and set(scope) == {
+    require(isinstance(scope, dict) and type(scope.get('schema')) is int and scope['schema'] in (1,2))
+    fields = {
         'schema', 'provider', 'namespace_id', 'root_id', 'collector_principal',
-        'mapping_profile_sha256', 'receipt_sha256', 'plaintext_sha256'})
-    require(type(scope['schema']) is int and scope['schema'] == 1
-            and scope['provider'] == 'google_drive_v3'
+        'mapping_profile_sha256', 'receipt_sha256', 'plaintext_sha256'}
+    if scope['schema'] == 2:
+        fields |= {'object_set_sha256','collector_key_sha256'}
+    require(set(scope)==fields)
+    if scope['schema'] == 2:
+        require(all(isinstance(scope[k],str) and SHA.fullmatch(scope[k]) is not None
+                    for k in ('object_set_sha256','collector_key_sha256')))
+    require(scope['provider'] == 'google_drive_v3'
             and all(valid_id(scope[k]) for k in ('namespace_id','root_id','collector_principal'))
             and scope['receipt_sha256'] == receipt_digest
             and isinstance(scope['mapping_profile_sha256'], str)
@@ -149,6 +163,27 @@ def object_fields(row):
     return base
 
 
+def object_set_commitment(rows):
+    """Bind the complete independently reviewed normalized object set and roles.
+
+    This is an offline commitment, not a way to discover missing vault objects
+    or to infer encryption correctness from a producer-supplied list.
+    """
+    require(isinstance(rows,list) and 0<len(rows)<=MAX_OBJECTS)
+    objects={}
+    for row in rows:
+        entry=object_fields(row)
+        role=row.get('role')
+        require(role in ('media','metadata','ancillary','folder')
+                and (role=='folder')==(entry['mimeType']==FOLDER)
+                and entry['id'] not in objects)
+        objects[entry['id']]={**entry,'role':role}
+    raw=json.dumps([objects[i] for i in sorted(objects)],sort_keys=True,
+                   ensure_ascii=True,separators=(',',':'),allow_nan=False).encode('ascii')
+    require(len(raw)<=MAX_BYTES)
+    return hashlib.sha256(b'StreamRec scoped object set v1\0'+raw).hexdigest()
+
+
 def compare(receipt_path, manifest_path, observation_path, *, manifest_digest, observation_digest,
             now=None, max_age=300):
     require(isinstance(manifest_digest, str) and SHA.fullmatch(manifest_digest) is not None
@@ -202,6 +237,8 @@ def validate_manifest(receipt, receipt_digest, manifest, *, scope=None, scope_di
     if scope is not None:
         validate_scope(scope,receipt_digest)
         validate_mapping(receipt,manifest,expected,scope,scope_digest)
+        if scope['schema']==2:
+            require(hmac.compare_digest(scope['object_set_sha256'],object_set_commitment(rows)))
     return expected
 
 
@@ -247,8 +284,8 @@ def verified_key(path, fingerprint):
     return key
 
 
-def verify_signature(key, signature, message):
-    require(len(signature) == 64)
+def verify_signature(key, signature, message, *, timeout=5):
+    require(len(signature) == 64 and type(timeout) in (int,float) and 0<timeout<=5)
     # Use an existing trusted OpenSSL 3 CLI, not custom cryptography. Private
     # scratch contains only public keys, detached signatures and short messages.
     with tempfile.TemporaryDirectory(prefix='streamrec-evidence-') as folder:
@@ -260,7 +297,7 @@ def verify_signature(key, signature, message):
                                  '-inkey', str(root / 'key.der'), '-rawin', '-in', str(root / 'message'),
                                  '-sigfile', str(root / 'signature')],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=5, check=False)
+                                stderr=subprocess.DEVNULL, timeout=timeout, check=False)
         require(result.returncode == 0)
 
 
@@ -285,6 +322,10 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
     first = verified_key(manifest_key, manifest_fingerprint)
     second = verified_key(observation_key, observation_fingerprint)
     require(first != second)
+    if scope is not None:
+        validate_scope(scope,receipt_digest)
+        if scope['schema']==2:
+            require(hmac.compare_digest(scope['collector_key_sha256'],observation_fingerprint))
     verify_signature(first, read_bytes(manifest_signature, 64),
                      signature_message('manifest', challenge, manifest_digest))
     verify_signature(second, read_bytes(observation_signature, 64),

@@ -296,3 +296,34 @@ must be backed by an independently protected monotonic authority. Provider
 authentication, actual signing-key custody, independent mapping completeness,
 trusted clock and nonrollbackable persistence remain operator prerequisites.
 No provider client or credentials are installed.
+
+### Optional independent object-set and collector commitment (scope schema 2)
+
+A verifier can now supply the existing scope fields with `schema: 2` and
+two additional required lowercase SHA-256 hex fields:
+`object_set_sha256` and `collector_key_sha256`. Manifest and observation
+schemas are unchanged; existing scope schema 1 remains supported and does
+not imply the new commitments. The collector key commitment must match the
+independently pinned observation/collector public key at issue, authenticated
+collection, and final verification. A mismatching pin fails closed.
+
+The object-set commitment is SHA-256 over the ASCII domain
+`StreamRec scoped object set v1`, a NUL, and the canonical ASCII JSON array
+of normalized `object_fields` descriptors plus their declared `role`, sorted
+by unique object ID (sorted JSON keys, compact separators, ASCII escaping).
+It covers media, metadata, folders and ancillary objects, including their
+names, parents and revision/checksum where applicable. The verifier must obtain
+this commitment from an independently reviewed complete encryption mapping,
+not calculate its expected value from the untrusted uploader manifest. The
+check rejects omissions, additions, substitutions and role changes relative to
+that commitment; it cannot discover missing objects absent from the independently
+approved list or prove correct encryption or provider durability. No producer
+private key, provider authentication implementation, rollback-proof storage,
+deletion authorization or production integration is supplied.
+
+Collector exchanges and authority calls share their elapsed-time budgets;
+signature verification receives only the remaining bounded call budget.
+Fractional wall-clock deadlines are not rounded up, and the final comparison
+is fenced by the same deadline. A blocked external adapter or kernel operation
+still cannot be forcibly interrupted by this contract alone. Nested duplicate
+and nonfinite JSON values are rejected before acceptance.

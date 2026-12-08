@@ -60,6 +60,53 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         self.assertEqual(self.check(), {'comparison': 'matched_supplied_evidence', 'objects': 5,
                          'cloud_durability': 'unknown', 'deletion_authorized': False})
 
+    def test_evidence_json_rejects_nonfinite_nested_values(self):
+        for raw in (b'{"nested":{"v":NaN}}', b'{"nested":{"v":1e999}}',
+                    b'{"nested":{"v":-Infinity}}', b'{"nested":{"v":1,"v":2}}'):
+            self.manifest.write_bytes(raw)
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                evidence.read(self.manifest)
+
+    def test_independent_scope_binds_ancillary_objects_and_collector_pin(self):
+        # Compute the independently approved commitment without relying on
+        # the implementation under test. Object order is not an identity.
+        normalized=sorted(self.plan['objects'],key=lambda row:row['id'])
+        raw=json.dumps(normalized,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+        closure=hashlib.sha256(b'StreamRec scoped object set v1\0'+raw).hexdigest()
+        scope={'schema':2,'provider':'google_drive_v3','namespace_id':'fixture_namespace',
+               'root_id':'vault','collector_principal':'fixture_collector',
+               'mapping_profile_sha256':'c'*64,'receipt_sha256':self.plan['receipt_sha256'],
+               'plaintext_sha256':{'media':'d'*64,'metadata':'e'*64},
+               'object_set_sha256':closure,'collector_key_sha256':'b'*64}
+        scope_path=self.receipt.parent/'scope-v2.json'
+        scope_digest=self.write(scope_path,scope)
+        plan={**self.plan,'schema':2,'scope_sha256':scope_digest,'namespace_id':scope['namespace_id'],
+              'mapping_profile_sha256':scope['mapping_profile_sha256'],
+              'mapping':[{'role':'media','plaintext_sha256':'d'*64,'plaintext_bytes':10,'object_ids':['video']},
+                         {'role':'metadata','plaintext_sha256':'e'*64,'plaintext_bytes':20,'object_ids':['sidecar']}]}
+        receipt,_=evidence.read(self.receipt)
+        def validate(p):
+            return evidence.validate_manifest(receipt,self.plan['receipt_sha256'],p,
+                                              scope=scope,scope_digest=scope_digest)
+        self.assertEqual(len(validate(plan)),5)
+        self.assertEqual(validate({**plan,'objects':list(reversed(plan['objects']))}),validate(plan))
+        for fault in ('omit','add','revision','checksum','name','role','parent'):
+            changed=copy.deepcopy(plan)
+            ancillary=changed['objects'][-1]
+            if fault=='omit':changed['objects'].pop()
+            elif fault=='add':changed['objects'].append({**ancillary,'id':'extra'})
+            elif fault=='revision':ancillary['headRevisionId']='rev2'
+            elif fault=='checksum':ancillary['sha256Checksum']='f'*64
+            elif fault=='name':ancillary['name']='different.c9r'
+            elif fault=='role':ancillary['role']='metadata';changed['mapping'][1]['object_ids'].append('dirid')
+            elif fault=='parent':ancillary['parents']=['vault']
+            with self.subTest(fault=fault),self.assertRaises(ValueError):validate(changed)
+        ledger=self.receipt.parent/'independent.sqlite3'
+        with self.assertRaises(ValueError):
+            session.issue(ledger,self.receipt,'a'*64,'f'*64,now=1000,scope_path=scope_path)
+        self.assertFalse(ledger.exists())
+        self.assertIn('challenge',session.issue(ledger,self.receipt,'a'*64,'b'*64,now=1000,scope_path=scope_path))
+
     def test_missing_or_changed_ciphertext_metadata(self):
         for fault in ('missing', 'duplicate', 'checksum', 'revision', 'size', 'trashed', 'parent', 'name', 'no_checksum'):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
@@ -364,6 +411,16 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             return identity
         adapter.identity=slow_identity
         with self.assertRaises(ValueError):collect(adapter,monotonic=lambda:elapsed[0])
+        self.assertEqual(adapter.calls,[])
+        # A stalled wall clock must not round the final fractional second
+        # up to an extra full second of metadata access.
+        adapter=Adapter(); elapsed=[0]
+        def fractional_identity(*,timeout):
+            self.assertLess(timeout,0.11)
+            elapsed[0]+=0.2
+            return identity
+        adapter.identity=fractional_identity
+        with self.assertRaises(ValueError):collect(adapter,clock=lambda:1059.9,monotonic=lambda:elapsed[0])
         self.assertEqual(adapter.calls,[])
         adapter=Adapter();observation=collect(adapter)
         self.assertEqual(adapter.calls[:2],['vault','nested']);self.assertEqual(len(adapter.calls),5)

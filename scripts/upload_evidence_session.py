@@ -88,6 +88,8 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
     if scope_path is not None:
         scope, scope_digest = evidence.read(scope_path)
         evidence.validate_scope(scope,receipt_digest)
+        if scope['schema']==2:
+            evidence.require(scope['collector_key_sha256']==observation_fingerprint)
         commitment = evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
     challenge = secrets.token_hex(32)
     with ledger(path, create=True) as db:
