@@ -179,6 +179,19 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls),2)
         self.assertEqual([x['destination_identity']['inode'] for x in calls],[2,2])
 
+    async def test_backup_preview_rejects_invalid_worker_data_shape_before_decode(self):
+        from types import SimpleNamespace
+        ref={'destination':'/mnt/fixture','bytes':4}
+        rec={'id':'r','status':'completed','filename':'fixture.mp4','backup':ref}
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}):
+            for payload in (None,[],{'data':123},{'data':[]},{'data':'AAAA'*10000}):
+                with self.subTest(payload_type=type(payload)), \
+                     patch.object(main,'call_backup',AsyncMock(return_value=payload)), \
+                     patch.object(main.base64,'b64decode',side_effect=AssertionError('must not decode invalid payload')):
+                    with self.assertRaises(main.HTTPException) as error:
+                        await main._backup_preview(rec,SimpleNamespace(headers={}))
+                    self.assertEqual(error.exception.status_code,503)
+
     async def test_unreaped_child_preserves_active_ownership_until_exit(self):
         from types import SimpleNamespace
         release=asyncio.Event(); waiting=asyncio.Event()

@@ -5032,7 +5032,11 @@ async def _backup_preview(rec, request):
                 require_current()
                 await asyncio.sleep(delay)
         require_current()
-        raw = base64.b64decode(data["data"],validate=True)
+        # Reject malformed or oversized replies before allocating decoded media.
+        encoded = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(encoded, str) or len(encoded) != 4*((count+2)//3) or not encoded.isascii():
+            raise RuntimeError("Backup returned invalid data")
+        raw = base64.b64decode(encoded,validate=True)
         if len(raw) != count:
             raise RuntimeError("Backup returned incomplete data")
         return raw

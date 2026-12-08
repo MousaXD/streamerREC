@@ -78,6 +78,21 @@ WORKER_SOURCE_FINGERPRINT = _source_fingerprint()
 # Only returned on an explicit identity request within legacy-safe ping.
 WORKER_INSTANCE = os.urandom(16).hex()
 
+def _strict_json(raw):
+    def unique(pairs):
+        result={}
+        for key,value in pairs:
+            if key in result: raise ValueError('Duplicate backup JSON field')
+            result[key]=value
+        return result
+    def finite_float(value):
+        number=float(value)
+        if not math.isfinite(number):
+            raise ValueError('Invalid backup JSON number')
+        return number
+    return json.loads(raw,object_pairs_hook=unique,parse_constant=finite_float,
+                      parse_float=finite_float)
+
 
 def digest(path, *, expected=None):
     # Local hashing also needs a stable inode and a bounded read. The legacy
@@ -283,7 +298,7 @@ class BackupWorker:
                 if not complete: continue
                 try:
                     if dropping: continue
-                    stats=json.loads(pending).get('stats')
+                    stats=_strict_json(pending).get('stats')
                     if not isinstance(stats,dict):continue
                     def numeric(key):
                         v=stats.get(key)
@@ -450,7 +465,7 @@ class BackupWorker:
                 info=Path(target).lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_size!=size:
                     return False
-            data=json.loads(self.run('lsjson','--stat','--hash','--hash-type','MD5','--',target,timeout=90))
+            data=_strict_json(self.run('lsjson','--stat','--hash','--hash-type','MD5','--',target,timeout=90))
             if destination.startswith('/') and (self.target_file(destination,relative)!=target
                     or file_identity(Path(target).lstat())!=file_identity(info)):
                 return False
@@ -646,7 +661,7 @@ class BackupWorker:
         else:
             root=target+('' if target.endswith(':') else '/')+'StreamRec'
             try:
-                data=json.loads(self.run('lsjson','--recursive','--files-only','--include','recording-*.json','--',root,timeout=180))
+                data=_strict_json(self.run('lsjson','--recursive','--files-only','--include','recording-*.json','--',root,timeout=180))
             except (ValueError,RecursionError):
                 raise RuntimeError('Invalid backup catalog response') from None
             if not isinstance(data,list) or any(not isinstance(row,dict) or not isinstance(row.get('Path'),str)
@@ -670,14 +685,14 @@ class BackupWorker:
         md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
         if len(payload)>MAX_REQUEST or parts[5]!='recording-'+md5+'.json':
             raise ValueError('Metadata checksum mismatch')
-        try: data=json.loads(payload)
+        try: data=_strict_json(payload)
         except (ValueError,RecursionError): raise ValueError('Invalid recording metadata') from None
-        if not isinstance(data,dict) or data.get('schema')!=1 or not isinstance(data.get('recording'),dict):
+        if not isinstance(data,dict) or type(data.get('schema')) is not int or data['schema']!=1 or not isinstance(data.get('recording'),dict):
             raise ValueError('Unsupported metadata schema')
         media=data.get('media')
         if (data.get('md5')!=parts[4] or not isinstance(media,str) or media.rsplit('/',1)[0]!=relative.rsplit('/',1)[0]
             or data['recording'].get('id')!=parts[3] or Path(media).suffix.lower() not in MEDIA_SUFFIXES
-            or type(data.get('bytes')) is not int or data['bytes']<=0):
+            or type(data.get('bytes')) is not int or not 0<data['bytes']<=MAX_RECEIPT_BYTES):
             raise ValueError('Invalid recording metadata')
         ref={'destination':target,'destination_identity':identity,'media':media,'md5':data['md5'],'bytes':data['bytes'],
              'metadata':relative,'metadata_md5':md5,'metadata_bytes':len(payload)}
@@ -763,6 +778,7 @@ class BackupWorker:
                 if checked is not None and time.monotonic()-checked>=60:
                     self.remote_cache.pop(key,None)
                     checked=None
+            cached_proof=checked is not None
             if checked is None:
                 if not self._verify_target(ref,target):
                     raise RuntimeError('Remote backup failed verification')
@@ -776,10 +792,22 @@ class BackupWorker:
             # still has no independent per-block integrity proof.
             if offset==0 and count==ref['bytes'] and hashlib.md5(data,usedforsecurity=False).hexdigest()!=ref['md5']:
                 raise RuntimeError('Remote playback checksum mismatch')
+            # A provider-reported proof can expire during a slow range. Do
+            # not deliver that range on the strength of an expired observation.
+            # A refreshed stat still does not prove partial-range integrity.
+            if time.monotonic()-checked>=60:
+                # Never add a second pair of remote stat calls to a cold
+                # request (already up to 180 s verification + 60 s range).
+                if not cached_proof:
+                    raise RuntimeError('Remote verification expired during playback')
+                if not self._verify_target(ref,target):
+                    raise RuntimeError('Remote backup failed verification')
+                checked=time.monotonic()
             with self.playback_lock:
-                if generation==self.remote_generation and time.monotonic()-checked<60:
-                    if key not in self.remote_cache and len(self.remote_cache)>=32:self.remote_cache.clear()
-                    self.remote_cache[key]=max(checked,self.remote_cache.get(key,checked))
+                if generation!=self.remote_generation:
+                    raise RuntimeError('Remote verification invalidated during playback')
+                if key not in self.remote_cache and len(self.remote_cache)>=32:self.remote_cache.clear()
+                self.remote_cache[key]=max(checked,self.remote_cache.get(key,checked))
             return {'data':base64.b64encode(data).decode('ascii')}
         except BaseException:
             with self.playback_lock:
@@ -1479,19 +1507,7 @@ class Handler(socketserver.StreamRequestHandler):
                 data.extend(block[:end+1])
                 if len(data)>MAX_REQUEST: raise ValueError('Backup request too large')
                 if block[end+1:]: raise ValueError('Unexpected data after backup request')
-                def unique(pairs):
-                    result={}
-                    for key,value in pairs:
-                        if key in result: raise ValueError('Duplicate backup request field')
-                        result[key]=value
-                    return result
-                def finite_float(value):
-                    number=float(value)
-                    if not math.isfinite(number):
-                        raise ValueError('Invalid backup request number')
-                    return number
-                return json.loads(data,object_pairs_hook=unique,parse_constant=finite_float,
-                                  parse_float=finite_float)
+                return _strict_json(data)
             data.extend(block)
         raise ValueError('Backup request too large')
 

@@ -755,6 +755,23 @@ class FastMountedPlaybackTests(unittest.TestCase):
                         self.worker.metadata_payload({**self.ref,'bytes':2**63},{'id':'r1'}),
                         self.worker.metadata_payload(self.ref,{'id':'other'})):
             with self.subTest(payload=payload),self.assertRaises(ValueError):recover_payload(payload)
+        valid=self.worker.metadata_payload(self.ref,{'id':'r1'})
+        for payload in (valid.replace(b'"schema":1',b'"schema":true'),
+                        valid.replace(b'"id":"r1"',b'"id":"other","id":"r1"'),
+                        valid.replace(b'"id":"r1"',b'"id":"r1","value":1e999'),
+                        valid.replace(b'"id":"r1"',b'"id":"r1","value":NaN')):
+            with self.subTest(payload=payload),self.assertRaises(ValueError):recover_payload(payload)
+
+    def test_provider_stat_rejects_ambiguous_json_even_if_last_values_match(self):
+        raw=json.dumps({'IsDir':False,'Size':self.ref['bytes'],'Hashes':{'MD5':self.ref['md5']}})
+        target='fixture:folder'
+        with patch.object(self.worker,'run',return_value=raw):
+            self.assertTrue(self.worker.stat_matches(target,self.ref['media'],self.ref['md5'],self.ref['bytes']))
+        for data in (raw.replace('"IsDir": false','"IsDir": true, "IsDir": false'),
+                     raw.replace('"MD5":','"MD5": "wrong", "MD5":'),
+                     raw[:-1]+', "extra": 1e999}'):
+            with self.subTest(data=data),patch.object(self.worker,'run',return_value=data):
+                self.assertFalse(self.worker.stat_matches(target,self.ref['media'],self.ref['md5'],self.ref['bytes']))
 
     def test_catalog_fast_rejects_missing_wrong_size_and_symlink_media(self):
         self.media.unlink()
@@ -982,8 +999,26 @@ class FastMountedPlaybackTests(unittest.TestCase):
         with (patch.object(self.worker,'checked_destination',return_value=ref['destination']),
               patch.object(self.worker,'_verify_target',side_effect=verify),
               patch.object(self.worker,'_bounded_output',return_value=self.payload[:1])):
-            self.worker.read_range(ref,0,1)
+            with self.assertRaisesRegex(RuntimeError,'invalidated'):
+                self.worker.read_range(ref,0,1)
         self.assertEqual(calls,2)
+        self.assertFalse(self.worker.remote_cache)
+
+    def test_remote_range_expiring_during_read_rechecks_before_delivery(self):
+        ref={**self.ref,'destination':'fixture:folder','destination_identity':None}
+        elapsed=[100.]
+        def read(*args,**kwargs):
+            if elapsed[0]==159.:elapsed[0]=161.
+            return self.payload[:1]
+        with (patch.object(self.worker,'checked_destination',return_value=ref['destination']),
+              patch.object(self.worker,'_verify_target',side_effect=[True,False]) as verify,
+              patch.object(self.worker,'_bounded_output',side_effect=read),
+              patch('backup_worker.time.monotonic',side_effect=lambda:elapsed[0])):
+            self.worker.read_range(ref,0,1)
+            elapsed[0]=159.
+            with self.assertRaisesRegex(RuntimeError,'failed verification'):
+                self.worker.read_range(ref,0,1)
+        self.assertEqual(verify.call_count,2)
         self.assertFalse(self.worker.remote_cache)
 
     def test_remote_cache_only_publishes_after_successful_range(self):
