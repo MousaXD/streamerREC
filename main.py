@@ -4634,6 +4634,8 @@ def _recording_finalizing(rec_id: str, rec: dict) -> bool:
 # ── Recording backup management (host rclone bridge) ──────────────────────────
 _backup_task = None
 _backup_busy = set()
+_backup_operations = set()
+_EVICTION_PENDING = "Local removal pending or interrupted; check backup again"
 _backup_progress = {"running": False, "action": None, "done": 0, "total": 0, "last_finished": None, "error": None}
 _backup_job = None
 
@@ -4915,11 +4917,18 @@ def _backup_record_status(rec, *, ignore_working=False, local_path=_UNOBSERVED_M
     return "pending" if local else "missing_media"
 
 
-def _quick_removal_ready(rec):
+def _quick_removal_ready(rec, *, pending=False):
     """A current receipt and unchanged local media, not proof of cloud durability."""
     if not _fast_mounted_backup_enabled() or rec.get("is_favorite") or not _backup_eligible(rec):
         return False
     local = _library_media_path(rec)
+    # Only the already admitted in-process operation can inspect its own
+    # pending receipt. Public selection and playback never bypass this marker.
+    if pending:
+        if rec.get("backup_error") != _EVICTION_PENDING:
+            return False
+        rec = dict(rec)
+        rec.pop("backup_error")
     return _quick_removal_evidence(rec, local, _backup_record_status(rec, ignore_working=True, local_path=local))
 
 
@@ -5522,7 +5531,69 @@ def _check_eviction_policy(rec, job):
             raise EvictionPolicyChanged("Cleanup space target reached or unavailable; local media retained")
 
 
+def _complete_local_eviction(rec, local, expected_identity):
+    """Keep the committed unresolved marker until the removal is durable.
+
+    POSIX parent pinning narrows pathname replacement races; trusted local
+    directory ownership is still required (stat/unlink is not atomic).
+    """
+    if _local_media_identity(local) != expected_identity:
+        raise RuntimeError("Local recording changed before removal")
+    if os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        parent = local.parent.lstat()
+        parent_identity = (parent.st_dev, parent.st_ino)
+        fd = os.open(local.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            def parent_current():
+                opened = os.fstat(fd)
+                named = local.parent.lstat()
+                return parent_identity == (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino)
+            info = os.stat(local.name, dir_fd=fd, follow_symlinks=False)
+            if (not parent_current() or not stat.S_ISREG(info.st_mode)
+                    or _restore_file_identity(info) != expected_identity):
+                raise RuntimeError("Local recording changed before removal")
+            os.unlink(local.name, dir_fd=fd)
+            os.fsync(fd)
+            if not parent_current():
+                raise RuntimeError("Local removal parent changed; reconciliation required")
+            try:
+                os.stat(local.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise RuntimeError("Local recording path reappeared; reconciliation required")
+        finally:
+            os.close(fd)
+    else:
+        # Preserve historical Windows/local path support. No claim of
+        # directory fsync durability on platforms without this interface.
+        local.unlink()
+    def finish():
+        rec["local_removed_at"] = time.time()
+        rec.pop("backup_checksum_required", None)
+        rec.pop("backup_error", None)
+    _commit_receipt_state(rec, finish, fields=("local_removed_at", "backup_checksum_required", "backup_error"))
+    if not _state_export_current:
+        raise RuntimeError("Local removal committed; JSON rollback export requires reconciliation")
+
+
 async def _backup_one(rec, destination, action, *, eviction_job=None, operation_job=None):
+    rid = rec.get("id")
+    if rid in _backup_operations:
+        raise RuntimeError("Backup operation already owns this recording")
+    _backup_operations.add(rid)
+    owns_busy = rid not in _backup_busy
+    _backup_busy.add(rid)
+    try:
+        return await _backup_one_owned(rec, destination, action, eviction_job=eviction_job,
+                                       operation_job=operation_job)
+    finally:
+        _backup_operations.discard(rid)
+        if owns_busy:
+            _backup_busy.discard(rid)
+
+
+async def _backup_one_owned(rec, destination, action, *, eviction_job=None, operation_job=None):
     from copy import deepcopy
     rid = rec.get("id")
     if _private_capture_indexed(rec):
@@ -5605,8 +5676,21 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
             raise EvictionPolicyChanged("Current quick-checked backup and unchanged local file required; local media retained", stop=False)
         metadata = deepcopy(_backup_metadata(rec))
         location = deepcopy(_backup_receipt_location(ref))
-        if not same_local() or not await _check_local_receipt(local, initial_ref, metadata, require_metadata=True):
+        # Admit the entire destructive operation before even the local
+        # check, so a lost negative response cannot resurrect old evidence.
+        rec["backup_error"] = _EVICTION_PENDING
+        if not _save_state_sync(durable=True):
+            raise RuntimeError("Could not persist local removal admission")
+        if not _state_export_current:
+            raise RuntimeError("JSON rollback export unavailable; local media retained")
+        if not same_local():
             raise RuntimeError("Local media or metadata differs; local media retained")
+        checked_local = await call_backup("check_local", timeout=7500,
+            source=str(local.resolve().relative_to(RECORDINGS_DIR.resolve())),
+            ref=initial_ref, metadata=metadata, proof_identity=True)
+        if checked_local.get("verified") is not True:
+            raise RuntimeError("Local media or metadata differs; local media retained")
+        local_proof = _worker_proof_identity(checked_local)
         _check_eviction_policy(rec, eviction_job)
         if not initial_receipts_current() or _backup_metadata(rec) != metadata or _backup_receipt_location(ref) != location:
             raise EvictionPolicyChanged("Recording or backup changed; local media retained", stop=False)
@@ -5615,9 +5699,11 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
         proof_result = await call_backup("check_fast", timeout=120, ref=initial_ref, proof_identity=True)
         updated = proof_result.get("ref")
         identity = _worker_proof_identity(proof_result)
+        if identity != local_proof:
+            raise RuntimeError("Backup worker proof changed during quick removal")
         await _require_worker_proof(identity)
         _check_eviction_policy(rec, eviction_job)
-        if (recordings.get(rid) is not rec or not _quick_removal_ready(rec)
+        if (recordings.get(rid) is not rec or not _quick_removal_ready(rec,pending=True)
                 or not same_local() or _backup_metadata(rec) != metadata
                 or not initial_receipts_current() or _backup_receipt_location(ref) != location):
             raise EvictionPolicyChanged("Recording or backup changed; local media retained", stop=False)
@@ -5626,18 +5712,16 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
         if time.monotonic()-proof_started >= 120:
             raise RuntimeError("Backup proof expired; local media retained")
         expected_updated = deepcopy(updated)
-        publish(updated)
+        _commit_receipt_state(rec,lambda:_store_receipt(rec,updated,primary=True))
         if not _state_export_current:
             raise RuntimeError("JSON rollback export unavailable; local media retained")
         await _require_published_eviction_proof(rec, updated, expected_updated, identity, full=False)
         _check_eviction_policy(rec, eviction_job)
         if (recordings.get(rid) is not rec or rec.get("backup") is not updated or updated != expected_updated
                 or not config_current() or time.monotonic()-proof_started >= 120
-                or not _quick_removal_ready(rec) or not same_local() or _backup_metadata(rec) != metadata):
+                or not _quick_removal_ready(rec,pending=True) or not same_local() or _backup_metadata(rec) != metadata):
             raise EvictionPolicyChanged("Recording changed before removal; local media retained", stop=False)
-        local.unlink()
-        rec["local_removed_at"] = time.time()
-        _save_state_sync()
+        _complete_local_eviction(rec,local,local_identity)
         return
     if action == "evict":
         _check_eviction_policy(rec, eviction_job)
@@ -5733,6 +5817,14 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
             await _sync_mirrors(rec, updated)
             return
     if action in ("sync", "evict") and local:
+        # An existing receipt must not survive a crashed or failed
+        # revalidation as an apparently settled authorization.
+        if action == "evict" and ref:
+            rec["backup_checksum_required"] = True
+            if not _save_state_sync(durable=True):
+                raise RuntimeError("Could not persist local removal admission")
+            if not _state_export_current:
+                raise RuntimeError("JSON rollback export unavailable; local media retained")
         metadata = deepcopy(_backup_metadata(rec))
         legacy = deepcopy(settings.get("backup_legacy_nested_destination")) if action == "sync" else None
         # Old workers reused a digest based on signature alone. Preserve
@@ -5760,7 +5852,9 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
                 if not rec.get(key): rec[key] = metadata[key]
             _store_receipt(rec,candidate,primary=True)
             rec.pop("backup_error",None)
-            if not fast and action=="sync":
+            if action=="evict":
+                rec["backup_checksum_required"] = True
+            elif not fast:
                 rec.pop("backup_checksum_required",None)
         _commit_receipt_state(rec,update,fields=("backup","backup_copies","backup_error","backup_checksum_required","account_display_name","account_username"))
         if action == "evict":
@@ -5813,7 +5907,10 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
                 raise RuntimeError("Recording metadata changed; sync again before removing the local file")
             if time.monotonic()-proof_started >= 300:
                 raise RuntimeError("Backup proof window expired; local media retained")
-            _commit_receipt_state(rec,lambda:rec.pop("backup_checksum_required",None))
+            # Persist the final proof set with the unresolved marker intact.
+            # Clearing it is exclusively a post-unlink completion operation.
+            if not _save_state_sync(durable=True):
+                raise RuntimeError("Could not persist backup receipt")
             if not _state_export_current:
                 raise RuntimeError("JSON rollback export unavailable; local media retained")
             await _require_published_eviction_proof(rec, primary, expected_primary, identity, full=True)
@@ -5821,11 +5918,9 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
             _check_eviction_policy(rec,eviction_job)
             if time.monotonic()-proof_started >= 300:
                 raise RuntimeError("Backup proof window expired; local media retained")
-            if not same_local() or _backup_metadata(rec)!=metadata:
+            if rec.get("backup_checksum_required") is not True or not same_local() or _backup_metadata(rec)!=metadata:
                 raise RuntimeError("Recording changed before removal; local media retained")
-            local.unlink()
-            rec["local_removed_at"] = time.time()
-            _save_state_sync()
+            _complete_local_eviction(rec,local,local_identity)
         return
     if ref:
         if action == "sync" and not local:

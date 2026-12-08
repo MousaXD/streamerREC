@@ -62,7 +62,7 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
                 self.rec.pop('backup_error',None)
                 if quick:
                     dest,ref,job=self.quick_removal_fixture()
-                    responses={'check_local':{'verified':True},'check_fast':{'ref':ref,'proof_identity':ticket}}
+                    responses={'check_local':{'verified':True,'proof_identity':ticket},'check_fast':{'ref':ref,'proof_identity':ticket}}
                 else:
                     dest,job='gdrive:fixture',None
                     responses={'sync':self.result,'verify':{'verified':True,'proof_identity':ticket}}
@@ -127,6 +127,175 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.media.exists())
         self.assertIs(self.rec['backup'],replacement)
         self.assertNotIn('backup_error',self.rec)
+
+    async def test_final_eviction_sample_keeps_durable_unresolved_marker(self):
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        for quick in (False,True):
+            with self.subTest(quick=quick):
+                if not self.media.exists():
+                    self.media.write_bytes(b'fixture media')
+                    self.ref['signature']=main._backup_signature(self.media)
+                    self.result['signature']=self.ref['signature']
+                self.rec.pop('backup_checksum_required',None)
+                self.rec.pop('backup_error',None)
+                self.rec.pop('local_removed_at',None)
+                if quick:
+                    dest,ref,job=self.quick_removal_fixture()
+                    responses={'check_local':{'verified':True,'proof_identity':ticket},'check_fast':{'ref':ref,'proof_identity':ticket}}
+                else:
+                    dest,job='gdrive:fixture',None
+                    responses={'sync':self.result,'verify':{'verified':True,'proof_identity':ticket}}
+                pings=0
+                async def call(op,**kw):
+                    nonlocal pings
+                    if op!='ping':return responses[op]
+                    pings+=1
+                    if pings==2:
+                        # Read both persisted representations during the final
+                        # await, before any exception/finally cleanup can run.
+                        for state in (state_store.load(main.STATE_FILE),json.loads(main.STATE_FILE.read_text())):
+                            saved=state['recordings']['r1']
+                            self.assertTrue(saved.get('backup_checksum_required') or saved.get('backup_error'))
+                            self.assertNotIn('local_removed_at',saved)
+                        self.assertTrue(self.media.exists())
+                        self.assertFalse(main._quick_removal_ready(self.rec))
+                    return {'proof_identity':ticket}
+                with patch.object(main,'call_backup',side_effect=call):
+                    await main._backup_one(self.rec,dest,'evict',eviction_job=job)
+                self.assertFalse(self.media.exists())
+                self.assertEqual(pings,2)
+                self.assertNotIn('backup_checksum_required',self.rec)
+                self.assertNotIn('backup_error',self.rec)
+                self.assertIn('local_removed_at',self.rec)
+
+    async def test_eviction_completion_commit_failure_keeps_durable_fence(self):
+        original=main._save_state_sync
+        def save(*args,**kwargs):
+            if not self.media.exists():return False
+            return original(*args,**kwargs)
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])),patch.object(main,'_save_state_sync',side_effect=save):
+            with self.assertRaisesRegex(RuntimeError,'persist'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertFalse(self.media.exists())
+        for state in (state_store.load(main.STATE_FILE),json.loads(main.STATE_FILE.read_text())):
+            self.assertIs(state['recordings']['r1']['backup_checksum_required'],True)
+            self.assertNotIn('local_removed_at',state['recordings']['r1'])
+        self.assertIs(self.rec['backup_checksum_required'],True)
+        self.assertIsNone(main._backup_playback_policy(self.rec)[0])
+
+    async def test_concurrent_backup_operation_cannot_enter_eviction(self):
+        entered=asyncio.Event();release=asyncio.Event()
+        async def call(op,**kw):
+            if op=='sync':
+                entered.set();await release.wait();return self.result
+            return {'verified':True}
+        with patch.object(main,'call_backup',side_effect=call) as worker:
+            task=asyncio.create_task(main._backup_one(self.rec,'gdrive:fixture','evict'))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                with self.assertRaisesRegex(RuntimeError,'already owns'):
+                    await asyncio.wait_for(main._backup_one(self.rec,'gdrive:fixture','evict'),.2)
+                self.assertEqual(worker.await_count,1)
+                release.set();await asyncio.wait_for(task,2)
+            finally:
+                release.set()
+                if not task.done():task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertFalse(self.media.exists())
+
+    @unittest.skipUnless(main.os.name=='posix','POSIX directory durability')
+    async def test_eviction_parent_fsync_failure_keeps_unresolved_marker(self):
+        import stat
+        fsync=main.os.fsync
+        def fault(fd):
+            if not self.media.exists() and stat.S_ISDIR(main.os.fstat(fd).st_mode):
+                raise OSError('fixture removal sync failed')
+            return fsync(fd)
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])),patch.object(main.os,'fsync',side_effect=fault):
+            with self.assertRaisesRegex(OSError,'removal sync failed'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertFalse(self.media.exists())
+        self.assertIs(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_checksum_required'],True)
+        self.assertNotIn('local_removed_at',self.rec)
+
+    async def test_quick_removal_rejects_mixed_worker_identity_before_publication(self):
+        root,ref,job=self.quick_removal_fixture()
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        for other in (None,{**ticket,'epoch':4},{**ticket,'instance':'2'*32}):
+            with self.subTest(other=other):
+                if not self.media.exists():
+                    self.media.write_bytes(b'fixture media')
+                    self.ref['signature']=main._backup_signature(self.media)
+                    root,ref,job=self.quick_removal_fixture()
+                self.rec['backup']=ref
+                self.rec.pop('backup_error',None)
+                self.rec.pop('local_removed_at',None)
+                local={'verified':True,'proof_identity':ticket}
+                remote={'ref':{**ref,'quick_checked_at':999}}
+                replies=[local,remote]
+                if other is not None:
+                    remote['proof_identity']=other
+                    replies.extend([{'proof_identity':other}]*2)
+                with patch.object(main,'call_backup',AsyncMock(side_effect=replies)):
+                    with self.assertRaisesRegex(RuntimeError,'proof'):
+                        await main._backup_one(self.rec,root,'evict',eviction_job=job)
+                self.assertTrue(self.media.exists())
+                self.assertIs(self.rec['backup'],ref)
+                self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_error'],main._EVICTION_PENDING)
+
+    async def test_eviction_crash_before_final_sample_or_completion_keeps_durable_fence(self):
+        import copy,subprocess,sys
+        script = """
+import asyncio,json,os,sys
+from pathlib import Path
+from unittest.mock import patch
+import main
+root=Path(sys.argv[1]);phase=sys.argv[2]
+fixture=json.loads((root/'fixture.json').read_text())
+rec=fixture['record'];ref=fixture['ref'];job=fixture['job'];media=root/'test.mp4'
+rec['filepath']=str(media);ref['signature']=main._backup_signature(media)
+if job:rec['backup']=ref
+main.RECORDINGS_DIR=root;main.STATE_FILE=root/'state.json'
+main.recordings={'r1':rec};main.channels={'c1':fixture['channel']};main.settings=fixture['settings'];main.HARDENED=True
+main._state_load_failed=False
+ticket={'schema':1,'instance':'1'*32,'epoch':3};pings=0
+async def call(op,**kw):
+    global pings
+    if op=='sync':return {'ref':ref,'signature':ref['signature']}
+    if op in ('verify','check_local'):return {'verified':True,'proof_identity':ticket}
+    if op=='check_fast':return {'ref':ref,'proof_identity':ticket}
+    assert op=='ping';pings+=1
+    if pings==2 and phase=='sample':os._exit(73)
+    return {'proof_identity':ticket}
+save=main._save_state_sync
+def commit(*args,**kwargs):
+    if phase=='completion' and not media.exists():os._exit(74)
+    return save(*args,**kwargs)
+with patch.object(main,'call_backup',side_effect=call),patch.object(main,'_save_state_sync',side_effect=commit):
+    asyncio.run(main._backup_one(rec,fixture['destination'],'evict',eviction_job=job))
+raise AssertionError('crash point was not reached')
+"""
+        for quick in (False,True):
+            if quick:
+                dest,ref,job=self.quick_removal_fixture()
+            else:
+                dest,ref,job='gdrive:fixture',self.ref,None
+            for phase,code in (('sample',73),('completion',74)):
+                with self.subTest(quick=quick,phase=phase):
+                    root=self.root/('crash-'+str(quick)+'-'+phase);root.mkdir()
+                    media=root/'test.mp4';media.write_bytes(b'fixture media')
+                    fixture=dict(record=copy.deepcopy(self.rec),ref=ref,job=job,channel=self.channel,
+                                 settings=main.settings,destination=dest)
+                    (root/'fixture.json').write_text(json.dumps(fixture))
+                    child=subprocess.run([sys.executable,'-B','-c',script,str(root),phase],
+                                         timeout=10,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                    self.assertEqual(child.returncode,code,child.stderr.decode(errors='replace')[-2000:])
+                    self.assertEqual(media.exists(),phase=='sample')
+                    for state in (state_store.load(root/'state.json'),json.loads((root/'state.json').read_text())):
+                        saved=state['recordings']['r1']
+                        self.assertTrue(saved.get('backup_checksum_required') or saved.get('backup_error'))
+                        self.assertNotIn('local_removed_at',saved)
+                        self.assertEqual(saved['backup']['media'],ref['media'])
 
     async def test_full_eviction_accepts_current_worker_proof(self):
         ticket={'schema':1,'instance':'1'*32,'epoch':3}
@@ -345,7 +514,7 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         root,ref,job=self.quick_removal_fixture()
         ticket={'schema':1,'instance':'1'*32,'epoch':3}
         updated={**ref,'quick_checked_at':999}
-        replies=[{'verified':True},{'ref':updated,'proof_identity':ticket},
+        replies=[{'verified':True,'proof_identity':ticket},{'ref':updated,'proof_identity':ticket},
                  {'proof_identity':ticket},{'proof_identity':ticket}]
         with patch.object(main,'call_backup',AsyncMock(side_effect=replies)) as call:
             await main._backup_one(self.rec,root,'evict',eviction_job=job)
@@ -359,6 +528,11 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError,'size differs'):
                 await main._backup_one(self.rec,root,'evict',eviction_job=job)
         self.assertTrue(self.media.exists())
+        self.assertFalse(main._quick_removal_ready(self.rec))
+        # A failed admission requires an actual explicit check before retry.
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'ref':ref},{'verified':True}])):
+            await main._backup_one(self.rec,root,'check')
+        self.assertTrue(main._quick_removal_ready(self.rec))
         async def cancel(op,**kwargs):
             if op=='check_local':return {'verified':True}
             self.assertEqual(op,'check_fast');job['state']='cancelling';return {'ref':ref}
@@ -845,6 +1019,10 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_eviction_rejects_expired_final_proof_after_commit(self):
         for quick in (False,True):
+            # Independent scenario, not permission to downgrade a failed full proof.
+            if quick:
+                self.assertIs(self.rec['backup_checksum_required'],True)
+                self.rec.pop('backup_checksum_required')
             self.rec.pop('backup',None)
             self.rec.pop('backup_copies',None)
             if quick:

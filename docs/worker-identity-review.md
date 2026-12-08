@@ -96,3 +96,44 @@ but has not yet removed local media. Failed invalidation persistence
 requires operator reconciliation, not automatic reliance on old proofs.
 The existing legacy all-absent compatibility limitation remains. No
 claim of cloud durability or authorization to delete cloud objects follows.
+
+
+### Durable local removal admission and completion
+
+The full checksum marker is committed with any new eviction receipt, and
+before revalidating an existing receipt. Quick removal persists its pending
+error before the local check; both the SQLite commit and rollback export
+must be current before beginning that check. The already admitted quick
+operation alone may inspect its own exact pending marker without treating it
+as settled authorization. The quick local and remote proof identities must
+agree, including absence on legacy workers; the previous remote-only sample
+could miss a restart between local and remote checks.
+
+No unresolved marker is cleared before the final worker sample or unlink.
+The existing public receipt status/playback/selection checks see the marker.
+A failed quick removal requires an explicit successful check before another
+quick selection; an unresolved full check still cannot be downgraded to
+quick mode. Each in-process recording admits at most one backup operation,
+including direct internal callers, and retains the busy slot until cleanup.
+
+On POSIX with the required descriptor interfaces, local removal checks the
+exact file identity inside a pinned parent directory, unlinks that name,
+syncs the directory and confirms absence and unchanged parent identity.
+Only then does a durable completion transaction record local_removed_at
+and clear the marker. A crash before unlink retains the file; a crash or
+failed directory sync/state commit afterward may leave the local path
+absent and the durable receipt unresolved. Reconcile via fresh explicit
+verification or restore; never retry deletion of an unknown replacement.
+An export failure after the completion SQLite commit may leave the older
+JSON marker in place. This is conservative, not a successful rollback
+export. Windows retains historical path-based unlink behavior, without a
+claim of directory fsync durability. No new receipt fields or format.
+
+Neither directory pinning nor the proof sample is an atomic lease against
+an external writer, mount/provider change, arbitrary local same-user
+attacker, multiple independent application processes, rollback of both
+state stores, or uninterruptible kernel I/O. The owner must quiesce all
+writers and reconcile persisted markers and loaded worker identity before
+rollout/rollback. The old all-absent worker mode is weaker. The scope of
+local-removal authorization is unchanged; no cloud deletion or independent
+cloud-durability claim follows.
