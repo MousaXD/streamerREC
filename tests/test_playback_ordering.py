@@ -79,10 +79,15 @@ class PlaybackOrderingTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_failure_undoes_multiple_tentative_revisions(self):
         await self.write(10,expected_revision=0)
         before=dict(self.rec);old_export=main.STATE_FILE.read_bytes()
-        with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
-            db.execute("CREATE TRIGGER fail_batch BEFORE UPDATE ON entities WHEN NEW.kind='recordings' BEGIN SELECT RAISE(ABORT,'fixture'); END")
-        results=await asyncio.gather(self.write(20,expected_revision=1),self.write(30,expected_revision=2),
-                                     self.write(40,expected_revision=1),return_exceptions=True)
+        # Connection-local fault injection, not an unauthorized persistent schema.
+        connect=sqlite3.connect
+        def aborting_connect(*args,**kwargs):
+            db=connect(*args,**kwargs)
+            db.execute("CREATE TEMP TRIGGER fail_batch BEFORE UPDATE ON main.entities WHEN NEW.kind='recordings' BEGIN SELECT RAISE(ABORT,'fixture'); END")
+            return db
+        with patch.object(state_store.sqlite3,'connect',side_effect=aborting_connect):
+            results=await asyncio.gather(self.write(20,expected_revision=1),self.write(30,expected_revision=2),
+                                         self.write(40,expected_revision=1),return_exceptions=True)
         self.assertEqual([r.status_code for r in results],[507,507,507])
         self.assertEqual(self.rec,before)
         self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['fixture'],before)
@@ -206,18 +211,20 @@ class PlaybackOrderingTests(unittest.IsolatedAsyncioTestCase):
         before=state_store.load(main.STATE_FILE)
         old_export=main.STATE_FILE.read_bytes()
         main.settings['fixture_setting']='pending'
-        with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
-            db.execute("""CREATE TRIGGER fail_playback BEFORE UPDATE ON entities
+        connect=sqlite3.connect
+        def aborting_connect(*args,**kwargs):
+            db=connect(*args,**kwargs)
+            db.execute("""CREATE TEMP TRIGGER fail_playback BEFORE UPDATE ON main.entities
                 WHEN NEW.kind='recordings' BEGIN SELECT RAISE(ABORT,'fixture failure'); END""")
-        with self.assertRaises(main.HTTPException) as error:
-            await self.write(65,expected_revision=1)
+            return db
+        with patch.object(state_store.sqlite3,'connect',side_effect=aborting_connect):
+            with self.assertRaises(main.HTTPException) as error:
+                await self.write(65,expected_revision=1)
         self.assertEqual(error.exception.status_code,507)
         self.assertEqual(self.rec,before['recordings']['fixture'])
         self.assertEqual(main.settings['fixture_setting'],'pending')
         self.assertEqual(state_store.load(main.STATE_FILE),before)
         self.assertEqual(main.STATE_FILE.read_bytes(),old_export)
-        with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
-            db.execute('DROP TRIGGER fail_playback')
         self.assertEqual((await self.write(65,expected_revision=1))['playback_revision'],2)
         self.assertEqual(state_store.load(main.STATE_FILE)['settings']['fixture_setting'],'pending')
 
