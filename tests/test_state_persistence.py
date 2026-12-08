@@ -343,6 +343,33 @@ with application_owner(p):
         fresh=state_store.RemovalCheckpoint(self.path)
         self.assertTrue(fresh.advance(self.removal_fixture()))
 
+    def test_snapshot_refuses_unauthorized_trigger_before_save(self):
+        import sqlite3
+        state_store.save(self.path,self.snapshot)
+        path=self.path.with_suffix('.sqlite3')
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TRIGGER unexpected AFTER INSERT ON entities BEGIN UPDATE entities SET payload='{}' WHERE kind='recordings'; END")
+        before=path.read_bytes()
+        data={**self.snapshot,'settings':{'fixture':True}}
+        with self.assertRaises(state_store.SnapshotConflict):
+            state_store.save(self.path,data)
+        self.assertEqual(path.read_bytes(),before)
+
+    def test_checkpoint_noop_refuses_changed_name_during_projection(self):
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        original=state_store.removal_projection
+        raw=checkpoint.path.read_bytes()
+        def project(*args,**kwargs):
+            result=original(*args,**kwargs)
+            clone=checkpoint.path.with_suffix('.clone')
+            clone.write_bytes(raw);clone.chmod(0o600);clone.replace(checkpoint.path)
+            return result
+        with patch.object(state_store,'removal_projection',side_effect=project):
+            with self.assertRaises(state_store.SnapshotConflict):
+                checkpoint.advance(self.snapshot)
+        self.assertEqual(checkpoint.path.read_bytes(),raw)
+
     def test_checkpoint_append_refuses_changed_prefix_during_fsync(self):
         checkpoint=state_store.RemovalCheckpoint(self.path)
         checkpoint.advance(self.snapshot)

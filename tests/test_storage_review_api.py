@@ -83,6 +83,19 @@ class StorageReviewTests(unittest.IsolatedAsyncioTestCase):
             result=await main.storage_review()
         self.assertEqual(result['total'],1);self.assertTrue(result['truncated'])
 
+    async def test_pending_path_is_reported_as_unknown_without_reading_foreign_file(self):
+        foreign=self.root/'foreign.mp4';foreign.write_bytes(b'foreign')
+        self.records['pending']={'id':'pending','status':'completed','filepath':str(foreign),
+            'filename':'fixture.mp4','bytes':123,'backup_error':main._RECOVERY_PENDING}
+        with patch.object(main,'_save_state_sync') as save:
+            result=await main.storage_review()
+        save.assert_not_called()
+        self.assertEqual(result['indexed_local'],{'count':1,'known_bytes':0,'unknown_sizes':1})
+        self.assertEqual(result['items'],[{'kind':'pathname_review','filename':'fixture.mp4',
+            'reason':'pathname_requires_reconciliation','bytes':None}])
+        self.assertNotIn(str(self.root),repr(result))
+        self.assertEqual(foreign.read_bytes(),b'foreign')
+
     async def test_worker_status_whitelist_and_old_worker_fallback(self):
         self.socket.touch()
         raw={'protocol_version':1,'source_fingerprint':'f'*64,'busy':{'transfer':False,'transcription':False,'playback':True},

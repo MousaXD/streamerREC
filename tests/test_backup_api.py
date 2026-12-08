@@ -2414,6 +2414,141 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertIn('r1',main.recordings)
         self.assertEqual(self.media.read_bytes(),b'fixture media')
 
+    async def test_unmanaged_delete_crash_keeps_review_through_two_process_restarts(self):
+        import subprocess,sys
+        script = """
+import asyncio,os,sys
+from pathlib import Path
+from unittest.mock import patch
+import main,state_store
+root=Path(sys.argv[1]);phase=sys.argv[2];media=root/'test.mp4'
+main.RECORDINGS_DIR=root;main.STATE_FILE=root/'state.json'
+main.recordings={};main.channels={};main.settings={'backup_destination':''}
+main.HARDENED=True;main._state_load_failed=False
+with state_store.application_owner(main.STATE_FILE) as owner:
+    main._state_owner_check=owner
+    main._state_removal_checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+    if phase=='restart':
+        main._load_state()
+        rec=main.recordings['r1']
+        assert rec['backup_error']==main._UNMANAGED_DELETE_PENDING
+        assert main._library_media_path(rec) is None
+        try:asyncio.run(main.delete_recording('r1'))
+        except main.HTTPException as exc:assert exc.status_code==409
+        else:raise AssertionError('ambiguous removal retried')
+        sys.exit(0)
+    main.recordings['r1']={'id':'r1','status':'completed','filepath':str(media),
+        'filename':media.name,'bytes':13,'created_at':100}
+    assert main._save_state_sync(durable=True)
+    unlink=main._unlink_admitted_unmanaged_media
+    def crash(*args,**kwargs):
+        if phase=='after':unlink(*args,**kwargs)
+        os._exit(73)
+    with patch.object(main,'_unlink_admitted_unmanaged_media',side_effect=crash):
+        asyncio.run(main.delete_recording('r1'))
+raise AssertionError('crash point not reached')
+"""
+        for phase in ('before','after'):
+            with self.subTest(phase=phase):
+                root=self.root/phase;root.mkdir()
+                path=root/'test.mp4';path.write_bytes(b'fixture media')
+                child=subprocess.run([sys.executable,'-B','-c',script,str(root),phase],
+                                     timeout=10,capture_output=True)
+                self.assertEqual(child.returncode,73,child.stderr.decode(errors='replace')[-2000:])
+                self.assertEqual(path.exists(),phase=='before')
+                for state in (state_store.load(root/'state.json'),json.loads((root/'state.json').read_text())):
+                    self.assertEqual(state['recordings']['r1']['backup_error'],main._UNMANAGED_DELETE_PENDING)
+                if phase=='after':path.write_bytes(b'foreign')
+                for _ in range(2):
+                    child=subprocess.run([sys.executable,'-B','-c',script,str(root),'restart'],
+                                         timeout=10,capture_output=True)
+                    self.assertEqual(child.returncode,0,child.stderr.decode(errors='replace')[-2000:])
+                    self.assertEqual(path.read_bytes(),b'fixture media' if phase=='before' else b'foreign')
+
+    async def test_unmanaged_delete_success_is_committed_and_rollback_guarded(self):
+        main.settings['backup_destination']=''
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint):
+                self.assertTrue(main._save_state_sync(durable=True))
+                self.assertEqual(await main.delete_recording('r1'),{'ok':True})
+                self.assertFalse(self.media.exists())
+                self.assertNotIn('r1',main.recordings)
+                self.assertNotIn('r1',json.loads(main.STATE_FILE.read_text())['recordings'])
+                data=state_store.load(main.STATE_FILE,owner=owner,verify=checkpoint.verify)
+                self.assertNotIn('r1',data['recordings'])
+                self.assertEqual(len(checkpoint.chain),3)
+
+    async def test_unmanaged_delete_requires_durable_pending_before_unlink(self):
+        main.settings['backup_destination']=''
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint):
+                self.assertTrue(main._save_state_sync(durable=True))
+                with patch.object(state_store,'save',side_effect=OSError('fixture disk full')), \
+                     patch.object(main,'_schedule_save_state'):
+                    with self.assertRaises(main.HTTPException):
+                        await main.delete_recording('r1')
+                self.assertEqual(self.media.read_bytes(),b'fixture media')
+                self.assertIs(main.recordings['r1'],self.rec)
+
+    async def test_unmanaged_delete_preserves_post_unlink_conflict_and_restart_review(self):
+        import os,sqlite3
+        main.settings['backup_destination']=''
+        unlink=os.unlink
+        removed=False
+        def conflict(path,*args,**kw):
+            nonlocal removed
+            result=unlink(path,*args,**kw)
+            if str(path)==self.media.name:removed=True
+            return result
+        # Change the committed row after the short unlink writer fence exits.
+        original=main._unmanaged_writer_fence
+        from contextlib import contextmanager
+        @contextmanager
+        def fence(rec):
+            with original(rec):yield
+            if removed:
+                with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                    value=json.loads(db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id='r1'").fetchone()[0])
+                    value['is_favorite']=True
+                    db.execute("UPDATE entities SET payload=? WHERE kind='recordings' AND id='r1'",(json.dumps(value),))
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint):
+                self.assertTrue(main._save_state_sync(durable=True))
+                with patch.object(main.os,'unlink',side_effect=conflict), \
+                     patch.object(main,'_unmanaged_writer_fence',side_effect=fence),patch.object(main,'_schedule_save_state'):
+                    with self.assertRaises(main.HTTPException):await main.delete_recording('r1')
+                self.assertTrue(removed)
+                self.assertFalse(self.media.exists())
+                self.assertIn('r1',main.recordings)
+        for _ in range(2):
+            with state_store.application_owner(main.STATE_FILE) as owner:
+                fresh=state_store.RemovalCheckpoint(main.STATE_FILE)
+                data=state_store.load(main.STATE_FILE,owner=owner,verify=fresh.verify)
+                state_store.require_removal_continuity(main.STATE_FILE,data,checkpoint=fresh)
+                self.assertTrue(data['recordings']['r1']['backup_error'])
+                self.assertIs(data['recordings']['r1']['is_favorite'],True)
+
+    async def test_pending_recovery_blocks_direct_local_media_entrypoints(self):
+        self.rec['backup_error']=main._RECOVERY_PENDING
+        request=SimpleNamespace(headers={})
+        for endpoint in (main.download_recording,main.preview_recording):
+            with self.subTest(endpoint=endpoint.__name__),patch.object(main,'_local_media_response') as response:
+                with self.assertRaises(main.HTTPException) as exc:await endpoint('r1',request)
+                self.assertEqual(exc.exception.status_code,409)
+                response.assert_not_called()
+        with patch.object(main,'_space_available',return_value=False) as space:
+            with self.assertRaises(main.HTTPException) as exc:
+                await main.cut_recording('r1',main.CutRecordingRequest(start_time=0,end_time=1))
+            self.assertEqual(exc.exception.status_code,409)
+            space.assert_not_called()
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
     async def test_unmanaged_deletion_refuses_committed_path_alias_and_policy(self):
         import sqlite3
         for fault in ('alias','policy'):

@@ -3631,9 +3631,7 @@ def _unmanaged_writer_fence(rec):
     if _state_owner_check is None:
         yield
         return
-    names=("backup","backup_copies","backup_error","backup_checksum_required","backup_removal",
-           "filepath","local_removed_at","bytes","id","status","capture_recovery_review",
-           "capture_stage_review","capture_journal","is_favorite","created_at")
+    names=_UNMANAGED_DELETE_FIELDS
     checkpoint=_state_removal_checkpoint
     tip=(checkpoint.tip() if checkpoint is not None and
          (len(checkpoint.chain)>1 or checkpoint.projection!=state_store.removal_projection(None)) else None)
@@ -3654,16 +3652,78 @@ def _unmanaged_writer_fence(rec):
         raise RuntimeError("Committed recording evidence differs; reconciliation required") from None
 
 
+_UNMANAGED_DELETE_FIELDS = ("backup","backup_copies","backup_error","backup_checksum_required","backup_removal",
+    "filepath","local_removed_at","bytes","id","status","capture_recovery_review",
+    "capture_stage_review","capture_journal","is_favorite","created_at")
+_UNMANAGED_DELETE_PENDING = "Unmanaged local deletion pending or interrupted; manual review required"
+
+
+def _unmanaged_file_observation(rec):
+    if not rec.get("filepath"):
+        return None
+    path=_removal_path(rec)
+    _require_exclusive_removal_name(rec)
+    try:
+        info=path.lstat()
+    except FileNotFoundError:
+        return (path,None,None)
+    parent=path.parent.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or not stat.S_ISDIR(parent.st_mode):
+        raise RuntimeError("Recording pathname is not a private regular file")
+    return (path,_restore_file_identity(info),(parent.st_dev,parent.st_ino))
+
+
 def _remove_unmanaged_media(rec):
+    """Durably admit ordinary deletion, then remove index only on guarded commit.
+
+    The existing protected backup_error field is an interruption tripwire,
+    not a backup receipt or proof of remote durability. Never retry an
+    ambiguous admission automatically, including after restart.
+    """
+    from copy import deepcopy
+    rid=rec["id"]
+    if _unmanaged_removal_protected(rec):
+        raise RuntimeError("Recording requires backup or capture review")
+    with _unmanaged_writer_fence(rec):
+        observed=_unmanaged_file_observation(rec)
+    def precondition():
+        return (_state_owner_revision,rid,deepcopy({k:rec[k] for k in _UNMANAGED_DELETE_FIELDS if k in rec}),
+                _UNMANAGED_DELETE_FIELDS,_removal_path_key() if rec.get("filepath") else None)
+    owned=_state_owner_check is not None
+    policy=deepcopy(_removal_policy_snapshot()) if owned else None
+    _commit_receipt_state(rec,lambda:rec.update(backup_error=_UNMANAGED_DELETE_PENDING),
+        recording_precondition=precondition() if owned else None,backup_policy=policy)
+    proof=_state_export_proof
+    if not _metadata_owner_current() or not _state_export_current or proof is None:
+        raise RuntimeError("Deletion admission requires rollback export reconciliation")
+    fields={k:rec[k] for k in _UNMANAGED_DELETE_FIELDS if k in rec}
+    state_store.require_export_recording(STATE_FILE,rid,fields,field_names=_UNMANAGED_DELETE_FIELDS,
+        checkpoint=_state_removal_checkpoint,path_key=_removal_path_key() if rec.get("filepath") else None,policy=policy)
+    completion=precondition() if owned else None
+    _unlink_admitted_unmanaged_media(rec,observed,proof)
+    if not _metadata_owner_current() or recordings.get(rid) is not rec:
+        raise RuntimeError("Deletion requires reconciliation")
+    recordings.pop(rid)
+    if not _save_state_sync(durable=True,recording_precondition=completion,backup_policy=policy,previous_export=proof):
+        recordings[rid]=rec
+        raise RuntimeError("Deletion completion requires reconciliation")
+    if not _metadata_owner_current() or not _state_export_current:
+        raise RuntimeError("Deletion committed; rollback export requires reconciliation")
+
+
+def _unlink_admitted_unmanaged_media(rec,observed,proof):
     """Remove only the admitted regular name, never a resolved descendant alias.
 
     Preserve the legacy missing-file behavior. Sample the pathname and inode
     before unlink, with no await. A hostile same-UID rename still cannot be
     excluded atomically by these filesystem primitives.
     """
-    if _unmanaged_removal_protected(rec):
-        raise RuntimeError("Recording requires backup or capture review")
+    if rec.get("backup_error")!=_UNMANAGED_DELETE_PENDING:
+        raise RuntimeError("Deletion admission unavailable")
     with _unmanaged_writer_fence(rec):
+        if (_state_export_proof!=proof or _state_export_identity()!=proof[1]
+                or _unmanaged_file_observation(rec)!=observed):
+            raise RuntimeError("Deletion admission changed; manual review required")
         if not rec.get("filepath"):
             return
         path=_removal_path(rec)
@@ -3672,14 +3732,18 @@ def _remove_unmanaged_media(rec):
         try:
             info=path.lstat()
         except FileNotFoundError:
+            if observed[1] is not None:
+                raise RuntimeError("Admitted recording disappeared; manual review required")
             return
         if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:
             raise RuntimeError("Recording pathname is not a private regular file")
-        expected=_restore_file_identity(info)
+        expected=observed[1]
         parent=path.parent.lstat()
         if not stat.S_ISDIR(parent.st_mode):
             raise RuntimeError("Recording parent changed")
-        parent_id=(parent.st_dev,parent.st_ino)
+        parent_id=observed[2]
+        if (parent.st_dev,parent.st_ino)!=parent_id:
+            raise RuntimeError("Deletion parent changed")
         if os.name=="posix" and hasattr(os,"O_DIRECTORY") and hasattr(os,"O_NOFOLLOW"):
             fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
             try:
@@ -3730,7 +3794,6 @@ def _prune_channel_recordings(ch_id: str):
     ch_recs.sort(key=lambda x: x[1].get("created_at", 0), reverse=True)
     
     kept = 0
-    changed = False
     for rid, r in ch_recs:
         if r.get("is_favorite") or _unmanaged_removal_protected(r) or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
             continue  # Backup-managed media and metadata require explicit removal.
@@ -3740,10 +3803,7 @@ def _prune_channel_recordings(ch_id: str):
                 _remove_unmanaged_media(r)
             except (OSError,ValueError,RuntimeError,TypeError,sqlite3.Error):
                 continue
-            recordings.pop(rid, None)
-            changed = True
-    if changed:
-        _save_state()
+
 
 
 async def _run_retention_cleanup():
@@ -3765,8 +3825,6 @@ async def _run_retention_cleanup():
             _remove_unmanaged_media(rec)
         except (OSError,ValueError,RuntimeError,TypeError,sqlite3.Error):
             continue
-        recordings.pop(rec_id, None)
-    _save_state()
 
 async def _check_one_channel(ch_id: str) -> None:
     """Check a single channel's live state and auto-record if needed.
@@ -4592,7 +4650,7 @@ async def bulk_edit(req: BulkEditRequest):
 
 def _library_media_path(rec: dict) -> Optional[Path]:
     fp = rec.get("filepath")
-    if not fp or rec.get("backup_error")==_RECOVERY_PENDING:
+    if not fp or _local_path_requires_review(rec):
         return None
     try:
         path = _media_path(fp) if HARDENED else Path(fp)
@@ -4820,6 +4878,15 @@ _backup_operations = set()
 _EVICTION_PENDING = "Local removal pending or interrupted; check backup again"
 _SYNC_PENDING = "Backup synchronization pending or interrupted; check again"
 _RECOVERY_PENDING = "Catalog recovery pending or interrupted; check again"
+
+
+def _local_path_requires_review(rec):
+    return rec.get("backup_error") in (_RECOVERY_PENDING,_UNMANAGED_DELETE_PENDING)
+
+
+def _require_local_path_reviewed(rec):
+    if _local_path_requires_review(rec):
+        raise HTTPException(409,"Local pathname requires reconciliation")
 _backup_progress = {"running": False, "action": None, "done": 0, "total": 0, "last_finished": None, "error": None}
 _backup_job = None
 
@@ -8151,6 +8218,7 @@ async def download_recording(rec_id: str, request: Request):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    _require_local_path_reviewed(rec)
     fp = rec.get("filepath")
     try:
         path = _media_path(fp) if HARDENED else Path(fp)
@@ -8182,8 +8250,6 @@ async def delete_recording(rec_id: str):
         raise HTTPException(409, "Recording ownership changed; reconciliation required") from None
     except (OSError, ValueError, TypeError,sqlite3.Error):
         raise HTTPException(500, "Could not delete recording file") from None
-    recordings.pop(rec_id, None)
-    _save_state()
     return {"ok": True}
 
 
@@ -8272,6 +8338,7 @@ async def preview_recording(rec_id: str, request: Request):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    _require_local_path_reviewed(rec)
     if _recording_finalizing(rec_id, rec):
         raise HTTPException(409, "Recording is still being finalized")
     fp = rec.get("filepath")
@@ -8779,6 +8846,7 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
     rec = recordings.get(rec_id)
     if not rec:
         raise HTTPException(404, "Not found")
+    _require_local_path_reviewed(rec)
     fp = rec.get("filepath")
     if HARDENED and fp:
         try:
@@ -9479,6 +9547,10 @@ def _storage_indexed_totals():
             break
         if rec.get("status") not in FINISHED:
             continue
+        if _local_path_requires_review(rec):
+            if rec.get("filepath"):
+                local.append(None)
+            continue
         # Even compatibility mode must not inspect an arbitrary indexed path.
         # A missing local path is distinct from a path we cannot verify.
         found = False
@@ -9632,7 +9704,16 @@ async def storage_review():
     items, seen = [], set()
     workspaces = 0
     truncated = False
-    for rid, rec in recordings.items():
+    for index, (rid, rec) in enumerate(recordings.items()):
+        if index >= _STORAGE_MAX_INDEXED or len(items) >= _STORAGE_MAX_ROWS:
+            truncated = True
+            break
+        if _local_path_requires_review(rec):
+            name = rec.get("filename")
+            if not isinstance(name, str) or not re.fullmatch(r"[\w.-]{1,255}", name) or name in (".", ".."):
+                name = None
+            items.append({"kind": "pathname_review", "filename": name,
+                          "reason": "pathname_requires_reconciliation", "bytes": None})
         for key, kind in (("capture_journal", "active_capture"), ("capture_recovery_review", "recovery_review"),
                           ("capture_stage_review", "retained_capture")):
             journal = rec.get(key)

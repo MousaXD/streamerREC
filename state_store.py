@@ -85,6 +85,14 @@ def _strict_snapshot_json(raw):
 def _exact_json(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)
 
+def _require_safe_schema(db):
+    # StreamRec has no views or triggers in any supported metadata schema.
+    # Reject executable schema additions before any mutation. This is not
+    # a complete authentication of a locally writable database.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view') LIMIT 1").fetchone():
+        raise SnapshotConflict('Unauthorized metadata schema object')
+
+
 @contextmanager
 def connect(state_file, *, owner=None):
     path = Path(state_file).with_suffix('.sqlite3')
@@ -123,6 +131,7 @@ def connect(state_file, *, owner=None):
         check()
         db = sqlite3.connect(path, timeout=5)
         check()
+        _require_safe_schema(db)
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA journal_mode=DELETE')
         db.executescript("""
@@ -138,8 +147,10 @@ def connect(state_file, *, owner=None):
             payload TEXT NOT NULL, PRIMARY KEY(recording_id,seq), UNIQUE(recording_id,event_key));
         """)
         check()
+        _require_safe_schema(db)
         yield db
         check()
+        _require_safe_schema(db)
         db.commit()
         check()
     except BaseException:
@@ -352,6 +363,7 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
     with connect(state_file,owner=owner) as db:
         # Acquire the writer lock before reading the previous snapshot IDs.
         db.execute('BEGIN IMMEDIATE')
+        _require_safe_schema(db)
         if expected_revision is not _UNSPECIFIED_REVISION:
             current = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
             if current != (None if expected_revision is None else (expected_revision,)):
@@ -415,6 +427,7 @@ def _committed_snapshot(state_file, saved, *, timeout=5, writer_fence=False):
         # Hold a reserved SQLite writer lock across the short irreversible
         # local namespace operation; never create a missing database.
         db.execute('BEGIN IMMEDIATE' if writer_fence else 'BEGIN')
+        _require_safe_schema(db)
         if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
             raise SnapshotConflict('Snapshot revision changed before export')
         yield db
@@ -598,6 +611,7 @@ def load(state_file, *, with_revision=False, owner=None, verify=None):
         # Check the revision and migrate under the same lock: a concurrent
         # writer may have committed a snapshot since the existence check.
         db.execute('BEGIN IMMEDIATE')
+        _require_safe_schema(db)
         revision = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
         if revision:
             data = {k:{} for k in ('channels','settings','recordings')}
@@ -838,7 +852,9 @@ class RemovalCheckpoint:
             self.check()
             projected=removal_projection(data)
             if self.chain and projected==self.projection:
+                self.check()
                 self._bind(data)
+                self.check()
                 return False
             if len(self.chain)>=MAX_REMOVAL_CHECKPOINTS:
                 raise SnapshotConflict('Removal checkpoint capacity exhausted')
@@ -960,6 +976,8 @@ def require_removal_continuity(state_file, data, *, checkpoint=None):
 
 def write_job(state_file, job, *, owner=None):
     with connect(state_file,owner=owner) as db:
+        db.execute('BEGIN IMMEDIATE')
+        _require_safe_schema(db)
         db.execute('INSERT OR REPLACE INTO jobs VALUES(?,?,?)',(job['id'],time.time(),_encode(job)))
         # Retain the latest 100 terminal jobs; unfinished jobs remain recoverable.
         db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE json_extract(payload,'$.state') IN ('completed','cancelled') ORDER BY updated DESC, id DESC LIMIT -1 OFFSET 100)")
