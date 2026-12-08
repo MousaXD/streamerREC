@@ -173,6 +173,7 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
                         or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',component['native_version'])
                         or any(not isinstance(component[k],str) or not HASH.fullmatch(component[k]) for k in ('crate_sha256','source_header_sha256'))):
                     raise ValueError('Invalid signer native source evidence')
+            registry_stems={n+'-'+v for e,n,v in identities if e=='crates.io'}
             notices=row.get('signer_notices')
             if (not isinstance(notices,dict) or set(notices)!={'index_sha256','registry_packages','notice_files','notice_bytes','notice_gaps','distribution_approved'}
                     or notices['distribution_approved'] is not False or not HASH.fullmatch(str(notices['index_sha256']))
@@ -180,7 +181,9 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
                            (('registry_packages',MAX_PACKAGES),('notice_files',1000),('notice_bytes',8*1024*1024)))
                     or not isinstance(notices['notice_gaps'],list) or len(notices['notice_gaps'])>notices['registry_packages']
                     or any(not isinstance(g,str) or not re.fullmatch(r'[A-Za-z0-9_.+\-]{1,256}',g) for g in notices['notice_gaps'])
-                    or len(set(notices['notice_gaps']))!=len(notices['notice_gaps'])):
+                    or len(set(notices['notice_gaps']))!=len(notices['notice_gaps'])
+                    or not len({n+'-'+v['crate_version'] for n,v in native.items()} | set(notices['notice_gaps']))<=notices['registry_packages']<=len(registry_stems)
+                    or not set(notices['notice_gaps'])<=registry_stems):
                 raise ValueError('Missing or invalid signer notice evidence')
     elif 'signer_native_source' in row or 'signer_notices' in row:
         raise ValueError('Unexpected signer evidence on non-signer image')

@@ -221,6 +221,19 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'native artifact identity'):
             self.compare()
 
+    def test_signer_notice_counts_and_gaps_must_match_registry_identities(self):
+        row=report('signer')
+        for name,version,native in (('rquickjs-sys','0.15.0','0.18.0'),('aws-lc-sys','0.47.0','5.12.0')):
+            row['public_package_versions'].append(['crates.io',name,version])
+            row.setdefault('signer_native_source',{})[name]={'crate_version':version,'native_version':native,'crate_sha256':'a'*64,'source_header_sha256':'b'*64}
+        row['osv'].update(checked=3,total=3)
+        row['signer_notices']={'index_sha256':'c'*64,'registry_packages':2,'notice_files':2,'notice_bytes':10,'notice_gaps':[],'distribution_approved':False}
+        gate.validate(row,'signer',REVISION,require_signer_native=True)
+        for fault in ({'registry_packages':1},{'notice_gaps':['unobserved-1']}):
+            with self.subTest(fault=fault):
+                altered=copy.deepcopy(row);altered['signer_notices'].update(fault)
+                with self.assertRaises(ValueError):gate.validate(altered,'signer',REVISION,require_signer_native=True)
+
     def test_coverage_counts_do_not_accept_ambiguous_package_identity(self):
         for extra in ([['PyPI','curl-cffi','0.17.0'],['PyPI','curl_cffi','0.17.0']],
                       [['PyPI','curl-cffi','0.17.0'],['PyPI','curl-cffi','0.18.0']],

@@ -360,8 +360,13 @@ def signer_notice_inventory(builder, image, lock):
         if key in seen or not checksum or row.get('registry_checksum')!=checksum:
             raise ValueError('Signer notice package differs from lock')
         seen.add(key);stem=name+'-'+version
-        if 'notice_gap' in row:gaps.append(stem)
-        if not isinstance(row.get('files'),list):raise ValueError('Invalid signer notice files')
+        if 'notice_gap' in row:
+            if not isinstance(row['notice_gap'],str) or not row['notice_gap'].strip() or len(row['notice_gap'])>1024:
+                raise ValueError('Invalid signer notice gap')
+            gaps.append(stem)
+        if (not isinstance(row.get('files'),list)
+                or (not row['files'] and 'notice_gap' not in row)):
+            raise ValueError('Invalid signer notice files')
         for file in row['files']:
             relative=file['path'];path=PurePosixPath(relative)
             if (not relative or not path.parts or path.is_absolute() or str(path)!=relative or '..' in path.parts
@@ -372,6 +377,10 @@ def signer_notice_inventory(builder, image, lock):
             if key in paths:raise ValueError('Duplicate signer notice path')
             paths[key]=file['sha256'];total+=file['bytes']
             if len(paths)>1001 or total>8*1024*1024:raise ValueError('Signer notices exceed bounds')
+    # The index selects a build graph, not the whole lockfile. However,
+    # independently inventoried native crates must be in that selection.
+    if not {key for key in locked if key[0] in SIGNER_NATIVE_HEADERS} <= seen:
+        raise ValueError('Missing signer native crate notice row')
     count=len(paths)-1
     if (index.get('registry_packages')!=len(seen) or index.get('notice_files')!=count
             or index.get('notice_bytes')!=total or index.get('notice_gaps')!=gaps):

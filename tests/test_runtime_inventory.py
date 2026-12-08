@@ -244,6 +244,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             with self.assertRaisesRegex(ValueError,'notice path'):audit.signer_notice_inventory('builder','runtime',lock)
             digest.assert_not_called()
 
+    def test_signer_notice_index_rejects_missing_native_and_unmarked_empty_rows(self):
+        lock=b''.join((f'[[package]]\nname="{name}"\nversion="1"\n'
+            'source="registry+https://github.com/rust-lang/crates.io-index"\n'
+            f'checksum="{"a"*64}"\n').encode() for name in ('rquickjs-sys','aws-lc-sys','fixture'))
+        rows=[{'package':name,'version':'1','registry_checksum':'a'*64,
+               'files':[{'path':'LICENSE','bytes':3,'sha256':hashlib.sha256(b'MIT').hexdigest()}]}
+              for name in ('rquickjs-sys','aws-lc-sys','fixture')]
+        for fault in ('omitted_native','empty_unmarked'):
+            selected=[dict(row) for row in rows]
+            if fault=='omitted_native':selected.pop(0)
+            else:selected[-1]['files']=[]
+            count=sum(len(row['files']) for row in selected)
+            index={'distribution_approved':False,'lock_sha256':hashlib.sha256(lock).hexdigest(),
+                   'registry_packages':len(selected),'notice_files':count,'notice_bytes':3*count,
+                   'notice_gaps':[],'packages':selected}
+            raw=json.dumps(index)
+            def digests(image,paths):
+                return {p:hashlib.sha256(raw.encode() if p.endswith('INDEX.json') else b'MIT').hexdigest() for p in paths}
+            with self.subTest(fault=fault),patch.object(audit,'in_image',return_value=raw), \
+                    patch.object(audit,'digest_files',side_effect=digests):
+                with self.assertRaises(ValueError):
+                    audit.signer_notice_inventory('builder','runtime',lock)
+
     def test_native_observations_are_bounded_and_separate_from_package_queries(self):
         identity = 'sha256:' + '1' * 64
         base = {'python': '3.12.16', 'python_ssl': 'OpenSSL 3.5.10 29 Sep 2026',
