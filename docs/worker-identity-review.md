@@ -359,3 +359,38 @@ before appending checkpoint intent. A competing committed row is preserved,
 and stale metadata ownership requires reconciliation. No full-media reads
 or extra filesystem walks on playback. These checks are linear in the index
 at publication, not an atomic lease of a future filesystem pathname.
+
+### Completion preimages and authenticated current-tip lookup
+
+The short SQLite writer fence through physical unlink or restore publication
+does not extend across the following metadata commit. That commit now has
+an exact selected recording preimage, revision, selected policy and exclusive
+pathname precondition checked in the new writer transaction before journal
+append. Queued synchronization completion checks its own committed recording
+preimage after the final worker sample (without an index-wide path scan).
+Restore and eviction completion sample the previous rollback export before
+commit and before replacing it. A conflict after irreversible unlink leaves
+the prepared removal witness, or, if SQLite already committed completion,
+the completed witness and conflicting export for review. Never infer local
+retention after unlink. Restore preserves the verified published output.
+Database UID/private-mode checks now apply at owner and read/writer fences,
+not only writes; an exposed inode is not silently chmod-repaired.
+
+Each actual removal-checkpoint append now rereads and hashes the entire
+bounded journal on the opened descriptor (up to about 4.5 MiB), compares
+the prior-byte digest plus exact entry, and samples its identity. A valid
+tail alone was insufficient to detect a concurrent prefix modification.
+No change to the on-disk chain format, no truncation or auto-repair. This
+adds bounded synchronous I/O on actual projection changes and requires
+capacity review; ordinary playback does not reread the journal.
+
+The offline scripts/removal_checkpoint_witness.py interface optionally
+checks a fresh independently pinned Ed25519 response to a current-tip
+lookup. It binds the installation identifier, nonce and exact tip under a
+separate domain, and compares against the unchanged local tip. The
+callback receives no proposed tip to endorse. The operator must independently
+authenticate the installation identifier and key/rotation policy and supply
+an external service with genuinely protected monotonic state. Synthetic
+signatures, local journal comparisons and callback timeouts do not establish
+this service or a provider lease. The interface is not wired to production
+deletion, and its results explicitly grant no deletion authorization.

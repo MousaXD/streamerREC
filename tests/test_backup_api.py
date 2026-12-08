@@ -515,6 +515,102 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertEqual(self.media.read_bytes(),b'fixture media')
         self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_removal']['phase'],'prepared')
 
+    @unittest.skipUnless(main.os.name=='posix','POSIX private database mode')
+    async def test_eviction_refuses_database_permission_drift_before_unlink(self):
+        original=main._require_removal_export
+        db=main.STATE_FILE.with_suffix('.sqlite3')
+        def exposed(*args,**kwargs):
+            original(*args,**kwargs)
+            db.chmod(0o666)
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint), \
+                 patch.object(main,'_require_removal_export',side_effect=exposed), \
+                 patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+                self.assertTrue(main._save_state_sync(durable=True))
+                try:
+                    with self.assertRaises(RuntimeError):
+                        await main._backup_one(self.rec,'gdrive:fixture','evict')
+                    self.assertTrue(self.media.exists())
+                    self.assertTrue(main._state_load_failed)
+                    self.assertEqual(db.stat().st_mode & 0o777,0o666)
+                finally:db.chmod(0o600)
+                self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_removal']['phase'],'prepared')
+
+    async def test_eviction_completion_preserves_post_unlink_committed_conflict(self):
+        import sqlite3
+        from contextlib import contextmanager
+        original=main._removal_writer_fence
+        @contextmanager
+        def conflict(*args,**kw):
+            with original(*args,**kw):
+                yield
+            self.assertFalse(self.media.exists())
+            with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                db.execute("INSERT INTO entities(kind,id,payload) VALUES('recordings','other',?)",
+                           (json.dumps({'id':'other','filepath':str(self.media),'status':'completed'}),))
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint), \
+                 patch.object(main,'_removal_writer_fence',side_effect=conflict), \
+                 patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+                self.assertTrue(main._save_state_sync(durable=True))
+                with self.assertRaisesRegex(RuntimeError,'persist backup receipt'):
+                    await main._backup_one(self.rec,'gdrive:fixture','evict')
+                self.assertTrue(main._state_load_failed)
+                self.assertEqual(self.rec['backup_removal']['phase'],'prepared')
+                saved=state_store.load(main.STATE_FILE)
+                self.assertIn('other',saved['recordings'])
+                self.assertEqual(saved['recordings']['r1']['backup_removal']['phase'],'prepared')
+                checkpoint.verify(saved)
+        for _ in range(2):
+            with state_store.application_owner(main.STATE_FILE) as owner:
+                fresh=state_store.RemovalCheckpoint(main.STATE_FILE)
+                data=state_store.load(main.STATE_FILE,owner=owner,verify=fresh.verify)
+                state_store.require_removal_continuity(main.STATE_FILE,data,checkpoint=fresh)
+                self.assertEqual(data['recordings']['r1']['backup_removal']['phase'],'prepared')
+                self.assertIn('other',data['recordings'])
+        self.assertFalse(self.media.exists())
+
+    async def test_eviction_completion_refuses_export_replaced_during_final_write(self):
+        original=state_store.write_snapshot_json
+        replacement=b'{"fixture":"replacement during completion export"}'
+        def conflict(state_file,out,*,saved):
+            original(state_file,out,saved=saved)
+            rec=state_store.load(state_file)['recordings']['r1']
+            if rec.get('backup_removal',{}).get('phase')=='completed':
+                path=main.STATE_FILE.with_name('replacement.json')
+                path.write_bytes(replacement);path.replace(main.STATE_FILE)
+        with patch.object(state_store,'write_snapshot_json',side_effect=conflict), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+            with self.assertRaisesRegex(RuntimeError,'reconciliation'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertTrue(main._state_load_failed)
+        self.assertEqual(main.STATE_FILE.read_bytes(),replacement)
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_removal']['phase'],'completed')
+        self.assertFalse(self.media.exists())
+
+    async def test_eviction_completion_preserves_replaced_export_after_unlink(self):
+        from contextlib import contextmanager
+        original=main._removal_writer_fence
+        replacement=b'{"fixture":"independent export replacement"}'
+        @contextmanager
+        def conflict(*args,**kw):
+            with original(*args,**kw):
+                yield
+            self.assertFalse(self.media.exists())
+            path=main.STATE_FILE.with_name('replacement.json')
+            path.write_bytes(replacement);path.replace(main.STATE_FILE)
+        with patch.object(main,'_removal_writer_fence',side_effect=conflict), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
+            with self.assertRaisesRegex(RuntimeError,'reconciliation'):
+                await main._backup_one(self.rec,'gdrive:fixture','evict')
+        self.assertTrue(main._state_load_failed)
+        self.assertEqual(main.STATE_FILE.read_bytes(),replacement)
+        self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_removal']['phase'],'prepared')
+
     async def test_final_removal_holds_sqlite_writer_fence_through_unlink(self):
         import sqlite3
         unlink=main.os.unlink
@@ -1307,6 +1403,42 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertNotIn('backup_error',state_store.load(main.STATE_FILE)['recordings']['r1'])
         self.assertNotIn('backup_checksum_required',self.rec)
 
+    async def test_sync_completion_refuses_changed_committed_record_after_sample(self):
+        import sqlite3
+        self.rec['backup']=self.ref
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        job={'id':'job','state':'running','action':'sync','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        pings=0
+        async def call(op,**kw):
+            nonlocal pings
+            if op=='sync':return {**self.result,'proof_identity':ticket}
+            self.assertEqual(op,'ping');pings+=1
+            return {'proof_identity':ticket}
+        original=main._require_committed_backup_state
+        def compete(rec):
+            original(rec)
+            if pings==2:
+                with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                    row=json.loads(db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id='r1'").fetchone()[0])
+                    row['status']='error'
+                    db.execute("UPDATE entities SET payload=? WHERE kind='recordings' AND id='r1'",(json.dumps(row),))
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'_journal_backup'), \
+                 patch.object(main,'_backup_progress',{}),patch.object(main,'call_backup',side_effect=call), \
+                 patch.object(main,'_require_committed_backup_state',side_effect=compete):
+                self.assertTrue(main._save_state_sync(durable=True))
+                await main._run_backup(job)
+                self.assertEqual(job['succeeded'],0)
+                self.assertTrue(main._state_load_failed)
+                saved=state_store.load(main.STATE_FILE)['recordings']['r1']
+                self.assertEqual(saved['status'],'error')
+                self.assertEqual(saved['backup_error'],main._SYNC_PENDING)
+                self.assertIs(saved['backup_checksum_required'],True)
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
     async def test_sync_final_sample_preserves_committed_policy_change(self):
         import sqlite3
         self.rec['backup']=self.ref
@@ -1902,6 +2034,44 @@ with state_store.application_owner(main.STATE_FILE) as owner:
                 self.assertTrue(main._state_load_failed)
                 self.assertIn('other',state_store.load(main.STATE_FILE)['recordings'])
         self.assertFalse(self.media.exists())
+        self.assertFalse(list(stage.iterdir()))
+
+    async def test_restore_completion_preserves_post_publication_committed_conflict(self):
+        import sqlite3
+        from contextlib import contextmanager
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir()
+        async def call(op,**kw):
+            p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True}
+            self.assertEqual(op,'discard_stage');p.unlink();return {}
+        original=main._committed_backup_guard
+        @contextmanager
+        def conflict(rec,**kw):
+            with original(rec,**kw):
+                yield
+            if kw.get('writer_fence'):
+                self.assertEqual(self.media.read_bytes(),payload)
+                with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                    db.execute("UPDATE entities SET payload=? WHERE kind='settings' AND id='backup_destination'",
+                               (json.dumps('independent:fixture'),))
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'), \
+                 patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',side_effect=call), \
+                 patch.object(main,'_committed_backup_guard',side_effect=conflict):
+                self.assertTrue(main._save_state_sync(durable=True))
+                old=json.loads(json.dumps(self.ref))
+                with self.assertRaisesRegex(RuntimeError,'metadata commit failed'):
+                    await main._backup_one(self.rec,'gdrive:fixture','restore')
+                self.assertTrue(main._state_load_failed)
+                saved=state_store.load(main.STATE_FILE)
+                self.assertEqual(saved['settings']['backup_destination'],'independent:fixture')
+                self.assertEqual(saved['recordings']['r1']['backup'],old)
+                self.assertEqual(self.rec['backup'],old)
+                checkpoint.verify(saved)
+        self.assertEqual(self.media.read_bytes(),payload)
         self.assertFalse(list(stage.iterdir()))
 
     async def test_restore_fences_competing_metadata_writer_through_publication(self):

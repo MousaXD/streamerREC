@@ -181,7 +181,8 @@ def application_owner(state_file):
             if database_identity is not None:
                 raise OwnerConflict('Metadata database disappeared')
             return
-        if not stat.S_ISREG(named.st_mode) or named.st_nlink != 1:
+        if (not stat.S_ISREG(named.st_mode) or named.st_nlink != 1
+                or (os.name=='posix' and (named.st_uid!=os.getuid() or named.st_mode & 0o077))):
             raise OwnerConflict('Unsafe metadata database identity')
         if database_identity is None:
             database_identity = identity(named)
@@ -334,9 +335,20 @@ def _require_exclusive_path(db, rid, target, path_key):
             raise SnapshotConflict('Shared or invalid committed recording pathname')
 
 
+def _require_recording_preimage(db, rid, fields, field_names, path_key=None):
+    row = db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id=?", (rid,)).fetchone()
+    if row is None:
+        raise SnapshotConflict('Removal recording missing from committed snapshot')
+    rec = _strict_snapshot_json(row[0])
+    if not isinstance(rec,dict) or _exact_json({k:rec[k] for k in field_names if k in rec}) != _exact_json(fields):
+        raise SnapshotConflict('Removal evidence changed in committed snapshot')
+    if path_key is not None:
+        _require_exclusive_path(db,rid,path_key(rec['filepath']),path_key)
+
+
 def save(state_file, data, *, signer_append=None, reuse_revision=None,
          expected_revision=_UNSPECIFIED_REVISION, owner=None, checkpoint=None,
-         backup_policy=None, new_record=None):
+         backup_policy=None, new_record=None, recording_precondition=None):
     with connect(state_file,owner=owner) as db:
         # Acquire the writer lock before reading the previous snapshot IDs.
         db.execute('BEGIN IMMEDIATE')
@@ -345,6 +357,11 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
             if current != (None if expected_revision is None else (expected_revision,)):
                 raise SnapshotConflict('Snapshot revision changed before save')
         _require_policy(db,backup_policy)
+        if recording_precondition is not None:
+            revision,rid,fields,names,path_key=recording_precondition
+            if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (revision,):
+                raise SnapshotConflict('Publication revision changed before completion')
+            _require_recording_preimage(db,rid,fields,names,path_key)
         if new_record is not None:
             rid,path_key=new_record
             if db.execute("SELECT 1 FROM entities WHERE kind='recordings' AND id=?",(rid,)).fetchone():
@@ -387,6 +404,7 @@ def _committed_snapshot(state_file, saved, *, timeout=5, writer_fence=False):
     def check():
         named=path.lstat()
         if (not stat.S_ISREG(named.st_mode) or named.st_nlink!=1
+                or (os.name=='posix' and (named.st_uid!=os.getuid() or named.st_mode & 0o077))
                 or (opened.st_dev,opened.st_ino)!=(named.st_dev,named.st_ino)):
             raise SnapshotConflict('Committed database identity changed')
     check()
@@ -421,20 +439,13 @@ def recording_snapshot_guard(state_file, rid, fields, *, saved, field_names,
     invoke another state write while holding the short writer fence.
     """
     with _committed_snapshot(state_file,saved,timeout=timeout,writer_fence=writer_fence) as db:
-        row = db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id=?", (rid,)).fetchone()
-        if row is None:
-            raise SnapshotConflict('Removal recording missing from committed snapshot')
-        rec = _strict_snapshot_json(row[0])
-        if not isinstance(rec,dict) or _exact_json({k:rec[k] for k in field_names if k in rec}) != _exact_json(fields):
-            raise SnapshotConflict('Removal evidence changed in committed snapshot')
+        _require_recording_preimage(db,rid,fields,field_names,path_key)
         if checkpoint_tip is not None:
             marker=db.execute("SELECT payload FROM entities WHERE kind='settings' AND id=?",
                               (REMOVAL_CHECKPOINT_KEY,)).fetchone()
             if marker is None or _exact_json(_strict_snapshot_json(marker[0]))!=_exact_json(checkpoint_tip):
                 raise SnapshotConflict('Removal checkpoint changed in committed snapshot')
         _require_policy(db,policy)
-        if path_key is not None:
-            _require_exclusive_path(db,rid,path_key(rec['filepath']),path_key)
         yield
 
 
@@ -696,6 +707,7 @@ class RemovalCheckpoint:
         self.chain=[]
         self.projections=[]
         self.projection=None
+        self._journal_hash=hashlib.sha256()
         self.failed=False
         try:
             self.path.lstat()
@@ -724,6 +736,7 @@ class RemovalCheckpoint:
                 self.projection=projection
             if before!=self._identity(os.fstat(stream.fileno())):
                 raise SnapshotConflict('Removal checkpoint changed during read')
+            self._journal_hash.update(raw)
             self.stamp=before
             self.check()
 
@@ -832,6 +845,10 @@ class RemovalCheckpoint:
             previous=self.chain[-1] if self.chain else bytes(32)
             entry=_REMOVAL_RECORD.pack(len(self.chain)+1,previous,projected)
             creating=not self.chain
+            expected_hash=self._journal_hash.copy()
+            if creating:
+                expected_hash.update(_REMOVAL_MAGIC)
+            expected_hash.update(entry)
             flags=os.O_RDWR | os.O_APPEND | (os.O_CREAT | os.O_EXCL if creating else 0)
             with self._open(flags) as stream:
                 before=self._identity(os.fstat(stream.fileno()))
@@ -845,8 +862,20 @@ class RemovalCheckpoint:
                 after=self._identity(os.fstat(stream.fileno()))
                 if after[:2]!=before[:2] or after[2]!=before[2]+len(entry)+(len(_REMOVAL_MAGIC) if creating else 0):
                     raise SnapshotConflict('Removal checkpoint changed during append')
-                stream.seek(-len(entry),os.SEEK_END)
-                if stream.read(len(entry))!=entry or self._identity(os.fstat(stream.fileno()))!=after:
+                # The tail alone cannot establish prefix continuity during
+                # append. Hash the complete bounded journal on this same
+                # descriptor, with a stable identity sample around the read.
+                stream.seek(0)
+                observed=hashlib.sha256()
+                remaining=after[2]
+                while remaining:
+                    block=stream.read(min(remaining,256*1024))
+                    if not block:
+                        raise SnapshotConflict('Incomplete removal checkpoint reread')
+                    observed.update(block)
+                    remaining-=len(block)
+                if (observed.digest()!=expected_hash.digest()
+                        or self._identity(os.fstat(stream.fileno()))!=after):
                     raise SnapshotConflict('Removal checkpoint append mismatch')
                 self.stamp=after
             if creating and os.name=='posix':
@@ -859,6 +888,7 @@ class RemovalCheckpoint:
                 finally:
                     os.close(fd)
             self.check()
+            self._journal_hash=expected_hash
             self.chain.append(hashlib.sha256(_REMOVAL_MAGIC+entry).digest())
             self.projections.append(projected)
             self.projection=projected

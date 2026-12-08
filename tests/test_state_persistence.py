@@ -329,6 +329,34 @@ with application_owner(p):
         clone.write_bytes(raw);clone.chmod(0o600);clone.replace(fresh.path)
         with self.assertRaises(state_store.SnapshotConflict):fresh.check()
 
+    def test_checkpoint_append_refuses_changed_prefix_during_fsync(self):
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        raw=checkpoint.path.read_bytes()
+        fsync=state_store.os.fsync
+        changed=False
+        def corrupt(fd):
+            nonlocal changed
+            if not changed:
+                changed=True
+                with checkpoint.path.open('r+b') as stream:
+                    stream.seek(len(raw)-1)
+                    stream.write(bytes([raw[-1]^1]))
+                    stream.flush()
+                    fsync(stream.fileno())
+            fsync(fd)
+        with patch.object(state_store.os,'fsync',side_effect=corrupt):
+            with self.assertRaises(state_store.SnapshotConflict):
+                checkpoint.advance(self.removal_fixture())
+        self.assertTrue(changed)
+        self.assertTrue(checkpoint.failed)
+        self.assertEqual(len(checkpoint.chain),1)
+        damaged=checkpoint.path.read_bytes()
+        for _ in range(2):
+            with self.assertRaises(state_store.SnapshotConflict):
+                state_store.RemovalCheckpoint(self.path)
+            self.assertEqual(checkpoint.path.read_bytes(),damaged)
+
     def test_checkpoint_sync_failure_retains_ambiguous_bytes(self):
         checkpoint=state_store.RemovalCheckpoint(self.path)
         checkpoint.advance(self.snapshot)

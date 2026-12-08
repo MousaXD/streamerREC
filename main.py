@@ -903,7 +903,7 @@ def _write_state_json(out, data):
     out.write("\n}\n")
 
 
-def _export_state_json(data, *, durable, saved=None):
+def _export_state_json(data, *, durable, saved=None, previous_export=None):
     # A private, unique temporary file avoids following an existing .tmp
     # symlink and leaves the previous compatibility export intact on failure.
     tmp = None
@@ -928,6 +928,8 @@ def _export_state_json(data, *, durable, saved=None):
             raise OSError("JSON rollback staging identity changed")
         if _state_owner_check is not None:
             _state_owner_check()
+        if previous_export is not None and _state_export_identity()!=previous_export[1]:
+            raise state_store.SnapshotConflict("Rollback export changed before completion publication")
         tmp.replace(STATE_FILE)
         if durable and not IS_WINDOWS:
             fd = os.open(str(STATE_FILE.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -950,7 +952,8 @@ def _export_state_json(data, *, durable, saved=None):
             except FileNotFoundError:
                 pass
 
-def _save_state_sync(*, durable=False, signer_append=None, backup_policy=None, new_record=None):
+def _save_state_sync(*, durable=False, signer_append=None, backup_policy=None, new_record=None,
+                     recording_precondition=None, previous_export=None):
     """Return whether the authoritative SQLite snapshot committed."""
     global _state_export_current, _state_export_proof, _state_owner_revision, _state_load_failed
     # A redundant, non-durable debounce may reuse only the same export
@@ -960,6 +963,10 @@ def _save_state_sync(*, durable=False, signer_append=None, backup_policy=None, n
     _state_export_current = False
     _state_export_proof = None
     if _state_load_failed:
+        return False
+    if previous_export is not None and _state_export_identity()!=previous_export[1]:
+        _state_load_failed=True
+        logger.warning("Rollback export changed before metadata completion; reconciliation required")
         return False
     saved_channels = {}
     for cid, ch in list(channels.items()):
@@ -996,6 +1003,8 @@ def _save_state_sync(*, durable=False, signer_append=None, backup_policy=None, n
             owner_args["backup_policy"] = backup_policy
         if new_record is not None:
             owner_args["new_record"] = new_record
+        if recording_precondition is not None:
+            owner_args["recording_precondition"] = recording_precondition
         if signer_append is None:
             if proof is not None and _state_export_identity() == proof[1]:
                 saved = state_store.save(STATE_FILE, data, reuse_revision=proof[0], **owner_args)
@@ -1014,7 +1023,8 @@ def _save_state_sync(*, durable=False, signer_append=None, backup_policy=None, n
         return False
     try:
         if proof is None or saved != proof[0] or _state_export_identity() != proof[1]:
-            identity = _export_state_json(data, durable=durable, saved=saved)
+            export_options={"previous_export":previous_export} if previous_export is not None else {}
+            identity = _export_state_json(data, durable=durable, saved=saved,**export_options)
         else:
             # Preserve the export-time revision fence even on a no-op save.
             # As with a new export, another process is not authorized to
@@ -4950,14 +4960,16 @@ def _store_receipt(rec, ref, primary=False):
         rec["backup_copies"]=[c for c in copies if key(c)!=key(old_primary)]+[ref]
 
 
-def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "backup_error", "backup_checksum_required","backup_removal"), backup_policy=None):
+def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "backup_error", "backup_checksum_required","backup_removal"), backup_policy=None,
+                          recording_precondition=None, previous_export=None):
     """Publish only a committed SQLite receipt; preserve missing fields on failure."""
     if not _metadata_owner_current():
         raise RuntimeError("Metadata ownership requires reconciliation")
     previous = {key:rec[key] for key in fields if key in rec}
     try:
         update()
-        options = {"backup_policy":backup_policy} if backup_policy is not None else {}
+        options = {k:v for k,v in (("backup_policy",backup_policy),
+            ("recording_precondition",recording_precondition),("previous_export",previous_export)) if v is not None}
         if _save_state_sync(durable=True,**options):
             return
     except BaseException:
@@ -5441,15 +5453,16 @@ def _committed_backup_guard(rec, *, writer_fence=False, exclusive_path=False):
     if _state_owner_check is None:
         yield
         return
-    names=("backup","backup_copies","backup_error","backup_checksum_required","backup_removal",
-           "filepath","local_removed_at","bytes","id","status")
+    names=(_REMOVAL_RECORD_FIELDS if exclusive_path else ("backup","backup_copies","backup_error",
+           "backup_checksum_required","backup_removal","filepath","local_removed_at","bytes","id","status"))
     try:
         if _state_owner_revision is None:
             raise state_store.SnapshotConflict("Backup recording not committed")
         with state_store.recording_snapshot_guard(STATE_FILE,rec["id"],
                 {k:rec[k] for k in names if k in rec},saved=_state_owner_revision,field_names=names,timeout=.25,
                 checkpoint_tip=_state_removal_checkpoint.tip() if _state_removal_checkpoint is not None else None,
-                writer_fence=writer_fence,path_key=_removal_path_key() if exclusive_path else None):
+                writer_fence=writer_fence,path_key=_removal_path_key() if exclusive_path else None,
+                policy=_removal_policy_snapshot() if exclusive_path else None):
             if not _metadata_owner_current():
                 raise RuntimeError("Metadata ownership requires reconciliation")
             yield
@@ -5824,6 +5837,16 @@ _REMOVAL_POLICY_FIELDS = ("backup_destination", "backup_destination_identity", "
     "backup_keep_local_days", "minimum_free_gib", "retention_days")
 
 
+_REMOVAL_RECORD_FIELDS = ("backup_removal","backup","backup_checksum_required","backup_error","backup_copies",
+    "filepath","local_removed_at","bytes","id","status","is_favorite","created_at")
+
+
+def _publication_precondition(rec,revision,*,exclusive_path=True):
+    from copy import deepcopy
+    return (revision,rec["id"],deepcopy({k:rec[k] for k in _REMOVAL_RECORD_FIELDS if k in rec}),
+            _REMOVAL_RECORD_FIELDS,_removal_path_key() if exclusive_path else None)
+
+
 def _removal_policy_snapshot():
     return _REMOVAL_POLICY_FIELDS, {k:settings[k] for k in _REMOVAL_POLICY_FIELDS if k in settings}
 
@@ -5932,8 +5955,7 @@ def _require_removal_export(rec, expected_export):
         raise RuntimeError("JSON rollback export unavailable or changed; local media retained")
     if _state_owner_check is not None:
         _state_owner_check()
-    names = ("backup_removal","backup","backup_checksum_required","backup_error","backup_copies",
-             "filepath","local_removed_at","bytes","id","status","is_favorite","created_at")
+    names = _REMOVAL_RECORD_FIELDS
     fields = {k:rec[k] for k in names if k in rec}
     proof = _state_export_proof
     try:
@@ -5965,8 +5987,7 @@ def _require_removal_export(rec, expected_export):
 def _removal_writer_fence(rec, expected_export):
     """Exclude SQLite writers between the last committed sample and unlink."""
     global _state_load_failed, _state_export_current, _state_export_proof
-    names=("backup_removal","backup","backup_checksum_required","backup_error","backup_copies",
-           "filepath","local_removed_at","bytes","id","status","is_favorite","created_at")
+    names=_REMOVAL_RECORD_FIELDS
     try:
         with state_store.recording_snapshot_guard(STATE_FILE,rec["id"],
                 {k:rec[k] for k in names if k in rec},saved=expected_export[0],field_names=names,
@@ -5990,6 +6011,7 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
     POSIX parent pinning narrows pathname replacement races; trusted local
     directory ownership is still required (stat/unlink is not atomic).
     """
+    global _state_load_failed, _state_export_current, _state_export_proof
     review = rec.get("backup_removal")
     if (not isinstance(review,dict) or review != expected_review or review.get("phase") != "prepared"
             or _removal_observation(rec,review) != "present"
@@ -5999,6 +6021,9 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
     def require_time():
         if time.monotonic() >= deadline:
             raise RuntimeError("Backup proof expired before local removal")
+    from copy import deepcopy
+    precondition=_publication_precondition(rec,expected_export[0])
+    policy=deepcopy(_removal_policy_snapshot())
     with _removal_writer_fence(rec,expected_export):
         if os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
             parent = local.parent.lstat()
@@ -6044,12 +6069,20 @@ def _complete_local_eviction(rec, local, expected_identity, *, deadline, expecte
                 raise RuntimeError("Local removal ownership changed")
             require_time()
             local.unlink()
+    # The physical operation is irreversible; a failed completion must
+    # retain the prepared witness, not overwrite competing metadata/export.
+    if _state_export_identity()!=expected_export[1]:
+        _state_load_failed=True
+        _state_export_current=False
+        _state_export_proof=None
+        raise RuntimeError("Local removal requires reconciliation; rollback export changed")
     def finish():
         rec["local_removed_at"] = time.time()
         rec["backup_removal"] = {**review,"phase":"completed"}
         rec.pop("backup_checksum_required", None)
         rec.pop("backup_error", None)
-    _commit_receipt_state(rec, finish, fields=("local_removed_at", "backup_checksum_required", "backup_error","backup_removal"))
+    _commit_receipt_state(rec, finish, fields=("local_removed_at", "backup_checksum_required", "backup_error","backup_removal"),
+                          recording_precondition=precondition,backup_policy=policy,previous_export=expected_export)
     if not _state_export_current:
         raise RuntimeError("Local removal committed; JSON rollback export requires reconciliation")
 
@@ -6209,13 +6242,15 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         await _sync_mirrors(rec,primary,primary_proof=identity,
                             admission_check=check_sync_admission,backup_policy=sync_policy)
         check_sync_admission()
+        precondition=(_publication_precondition(rec,_state_owner_revision,exclusive_path=False)
+                      if _state_owner_check is not None else None)
         _require_committed_backup_state(rec)
         def finish():
             rec.pop("backup_error",None)
             if rec.get("backup",{}).get("verification_method","checksum")=="checksum":
                 rec.pop("backup_checksum_required",None)
         # No await between the last sample and the guarded SQLite commit.
-        _commit_receipt_state(rec,finish,backup_policy=sync_policy)
+        _commit_receipt_state(rec,finish,backup_policy=sync_policy,recording_precondition=precondition)
         if not _metadata_owner_current():
             raise RuntimeError("Synchronization commit requires reconciliation")
 
@@ -6372,6 +6407,11 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     and (rec.get("backup_removal") != historical_review
                          or _removal_observation(rec,historical_review,historical=True) != "absent")):
                 raise RuntimeError("Local removal identity changed during restore")
+            completion_guard={}
+            if _state_owner_check is not None:
+                completion_guard=dict(recording_precondition=_publication_precondition(rec,_state_owner_revision),
+                    backup_policy=deepcopy(_removal_policy_snapshot()),
+                    previous_export=(_state_owner_revision,_state_export_identity()))
             with _committed_backup_guard(rec,writer_fence=True,exclusive_path=True):
                 _require_exclusive_removal_name(rec)
                 _publish_prepared_restore(prepared, target)
@@ -6385,7 +6425,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             rec.pop("local_removed_at", None)
             rec.pop("backup_error", None)
             ref["verified_at"] = time.time()
-            if not _save_state_sync(durable=True):
+            if not _save_state_sync(durable=True,**completion_guard):
                 # The verified file is already published and must be retained.
                 # Do not leave uncommitted receipt changes looking durable in
                 # memory. A later library read can observe the local file.
@@ -6394,6 +6434,8 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     if key in previous_fields: rec[key] = previous_fields[key]
                     else: rec.pop(key,None)
                 raise RuntimeError("Restored media retained; metadata commit failed")
+            if not _metadata_owner_current():
+                raise RuntimeError("Restored media retained; metadata requires reconciliation")
         finally:
             if prepared is not None:
                 _discard_prepared_restore(prepared)
