@@ -153,6 +153,21 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate public package'):
             self.compare()
 
+    def test_nonfinite_and_nonregular_inventory_rejected(self):
+        path = self.actual / 'egress-inventory.json'
+        for raw in (b'{"value":NaN}', b'{"value":Infinity}', b'{"value":1e999}'):
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                gate.read_json(path)
+        path.unlink()
+        target = self.reviewed / 'egress-inventory.json'
+        try:
+            path.symlink_to(target)
+        except (OSError, NotImplementedError):
+            return
+        with self.assertRaises(ValueError):
+            gate.read_json(path)
+
     def test_new_publication_requires_native_versions_extensions_and_mapped_libraries(self):
         with self.assertRaisesRegex(ValueError,'native artifact'):
             gate.load_bundle(self.reviewed,REVISION,require_native=True)

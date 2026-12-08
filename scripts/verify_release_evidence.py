@@ -9,8 +9,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import re
+import stat
 
 KINDS = ('recorder', 'egress', 'ingress', 'signer')
 REV = re.compile(r'[0-9a-f]{40}')
@@ -23,10 +26,17 @@ MAX_PACKAGES = 2000
 def read_json(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError('Expected a regular inventory file')
-    with path.open('rb') as stream:
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                 | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_BYTES:
+            raise ValueError('Inventory size or file type outside limit')
         raw = stream.read(MAX_BYTES + 1)
-    if not raw or len(raw) > MAX_BYTES:
-        raise ValueError('Inventory size outside limit')
+        after = os.fstat(stream.fileno())
+        identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if len(raw) != before.st_size or identity(before) != identity(after):
+            raise ValueError('Inventory changed during read')
 
     def unique(pairs):
         result = {}
@@ -36,7 +46,13 @@ def read_json(path):
             result[key] = value
         return result
 
-    return json.loads(raw, object_pairs_hook=unique), raw
+    def finite(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError('Non-finite inventory number')
+        return number
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=finite, parse_float=finite), raw
 
 
 def validate(row, kind, revision, *, require_native=False, require_signer_native=False, require_curl_policy=False):
@@ -57,12 +73,12 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
     if not isinstance(os_packages, list) or not 0 < len(os_packages) <= MAX_PACKAGES:
         raise ValueError('Missing OS inventory')
     names = set()
+    debian_sources = {(n,v) for e,n,v in identities if e.startswith('Debian:')}
     for package in os_packages:
         if (not isinstance(package, dict) or set(package) != {'binary', 'version', 'source', 'source_version'}
                 or any(not isinstance(v, str) or not v for v in package.values())
                 or package['binary'] in names
-                or not any(e.startswith('Debian:') and n == package['source'] and v == package['source_version']
-                           for e, n, v in identities)):
+                or (package['source'],package['source_version']) not in debian_sources):
             raise ValueError('OS package/source inventory inconsistent')
         names.add(package['binary'])
     files = row.get('verified_file_sha256')
