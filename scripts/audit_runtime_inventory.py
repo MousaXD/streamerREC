@@ -105,8 +105,8 @@ def python_inventory(raw, lock=None):
     for name, version in rows:
         _, name, version = package('PyPI', name, version)
         name = normalize(name)
-        if name in installed and installed[name] != version:
-            raise ValueError('Conflicting installed Python versions')
+        if name in installed:
+            raise ValueError('Ambiguous installed Python distribution identity')
         installed[name] = version
     if lock is not None:
         # Extras are requested features of the same installed distribution;

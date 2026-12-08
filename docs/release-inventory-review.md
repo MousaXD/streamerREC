@@ -107,3 +107,9 @@ The observed extension-owned 10507 is valid evidence of the unresolved native
 dependency, not a patched version or security clearance. The separate
 --require-fixed-native-zstd gate remains an experimental exact-version test.
 No dependency, release permission, deployment or distribution approval changed.
+
+Installed Python distributions must have unique normalized names, including
+when duplicate metadata advertises the same version. Duplicate distribution
+metadata makes import/installation provenance ambiguous; do not collapse it
+into one apparently checked identity. This check does not prove the loaded
+module came from the exact reviewed wheel or establish native clearance.

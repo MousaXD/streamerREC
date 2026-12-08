@@ -44,6 +44,12 @@ class RuntimeInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.python_inventory(extra, 'uvicorn[standard]==0.54.0\nuvicorn==0.53.0')
 
+    def test_duplicate_normalized_distribution_identity_is_ambiguous(self):
+        for rows in ([['curl_cffi','0.17.0'],['curl-cffi','0.17.0']],
+                     [['pip','26.3'],['pip','26.3']]):
+            with self.subTest(rows=rows),self.assertRaisesRegex(ValueError,'installed Python'):
+                audit.python_inventory(json.dumps(rows))
+
     def test_proxy_inventory_verifies_exact_source_and_observes_unlocked_python_extras(self):
         revision = 'a' * 40
         identity = 'sha256:' + '1' * 64
