@@ -109,6 +109,7 @@ def _session_row_guard(path, identity, challenge, expected, remaining, *, writer
     try:
         evidence.require(_ledger_identity(path)==identity)
         db.execute('BEGIN IMMEDIATE' if writer_fence else 'BEGIN')
+        evidence.require(db.execute('PRAGMA journal_mode').fetchone()==('delete',))
         evidence.require(db.execute('PRAGMA application_id').fetchone()==(APPLICATION_ID,)
                          and db.execute('PRAGMA user_version').fetchone()==(1,))
         row=db.execute('SELECT receipt,manifest_pin,observation_pin,issued,expires,consumed '

@@ -709,3 +709,9 @@ claim key, fingerprint and nonce for v2, and returns the statement digest.
 Historical v1 remains supported explicitly; callers expecting v2 must not
 infer policy from an untrusted archive. No provider durability, freshness of
 the original upload or deletion authorization is established by historical review.
+
+The exact ledger-row samples, including the short publication writer fence,
+now also require the original DELETE journal mode. Changing to WAL during
+verification is refused even when the main inode and consumed tuple match.
+No mode is automatically repaired or switched back; external rollback
+resistance and independent authority remain prerequisites.

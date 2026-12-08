@@ -967,6 +967,21 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             verify.assert_not_called()
         self.assertEqual(len(claims),1)
 
+    def test_ledger_journal_mode_change_during_verification_is_refused(self):
+        path=self.receipt.parent/'mode.sqlite3'
+        challenge=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=30)['challenge']
+        def change(*args,**kwargs):
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone(),('wal',))
+            return {'comparison':'fixture'}
+        with patch.object(evidence,'compare_authenticated',side_effect=change):
+            with self.assertRaises(ValueError):
+                session.consume(path,challenge,self.receipt,self.manifest,self.observation,
+                    manifest_key=self.manifest,manifest_signature=self.manifest,
+                    observation_key=self.observation,observation_signature=self.observation,now=1010)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute('SELECT consumed FROM sessions').fetchone(),(1,))
+
     def test_local_claim_revoked_during_verification_cannot_report_success(self):
         path=self.receipt.parent/'local.sqlite3'
         challenge=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=30)['challenge']
