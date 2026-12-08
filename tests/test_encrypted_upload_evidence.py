@@ -311,10 +311,18 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         expected={'comparison':'matched_scoped_transcript_authenticated_statements','objects':5,
                   'cloud_durability':'unknown','deletion_authorized':False}
         self.assertEqual(compare(),expected)
-        snapshot=ledger.read_bytes();claims=set()
+        snapshot=ledger.read_bytes()
+        # Independent synthetic authority with separately committed issuance,
+        # consumption and completion. SQLite is not rollback-proof by itself.
+        authority_db=root/'authority.sqlite3'
+        issued_commitment='v3:'+evidence.scoped_receipt_commitment(scope['receipt_sha256'],scope_digest)[3:]
+        issued_tuple=(challenge,issued_commitment,pins['manifest'],pins['observation'],1000,1060)
+        with sqlite3.connect(authority_db) as db:
+            db.execute('CREATE TABLE authority (challenge TEXT PRIMARY KEY, commitment TEXT, manifest TEXT, observation TEXT, issued INTEGER, expires INTEGER, claimed INTEGER, checkpoint BLOB)')
+            db.execute('INSERT INTO authority VALUES (?,?,?,?,?,?,0,NULL)',issued_tuple)
         def final_claim(value,*args,timeout):
-            if value in claims:return False
-            claims.add(value);return True
+            with sqlite3.connect(authority_db) as db:
+                return db.execute('UPDATE authority SET claimed=1 WHERE challenge=? AND commitment=? AND manifest=? AND observation=? AND issued=? AND expires=? AND claimed=0',(value,*args)).rowcount==1
         def consume(**kwargs):
             return session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,
                 manifest_key=keys['manifest'],manifest_signature=manifest_sig,observation_key=keys['observation'],
@@ -328,8 +336,29 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
 
         from scripts import evidence_archive as archive
         destination=root/'retained';destination.mkdir(mode=0o700)
-        result=consume(archive_dir=destination)
+        def retain_final(statement,*,timeout):
+            prefix=b'StreamRec retained evidence checkpoint v1\0'
+            self.assertTrue(statement.startswith(prefix))
+            parsed=evidence.strict_json(statement[len(prefix):])
+            ctx=parsed['context']
+            self.assertEqual((ctx['challenge'],parsed['issuance_commitment'],ctx['manifest_fingerprint'],
+                              ctx['observation_fingerprint'],ctx['issued'],ctx['expires']),issued_tuple)
+            self.assertEqual(ctx['scope_sha256'],scope_digest)
+            self.assertEqual(ctx['receipt_sha256'],scope['receipt_sha256'])
+            self.assertEqual(statement,archive.checkpoint_bytes(ctx,parsed['archive_sha256']))
+            with sqlite3.connect(authority_db) as db:
+                return db.execute('UPDATE authority SET checkpoint=? WHERE challenge=? AND claimed=1 AND checkpoint IS NULL',
+                                  (statement,challenge)).rowcount==1
+        def check_final(statement,*,timeout):
+            prefix=b'StreamRec retained evidence checkpoint v1\0'
+            self.assertTrue(statement.startswith(prefix))
+            requested=evidence.strict_json(statement[len(prefix):])['context']['challenge']
+            with sqlite3.connect(authority_db) as db:
+                row=db.execute('SELECT checkpoint FROM authority WHERE challenge=? AND claimed=1',(requested,)).fetchone()
+                return row is not None and row[0]==statement
+        result=consume(archive_dir=destination,retain_final=retain_final)
         publication=result.pop('archive')
+        self.assertEqual(result.pop('archive_checkpoint'),'adapter_acknowledged')
         self.assertEqual(result,expected)
         retained=destination/publication['name']
         trusted=dict(expected_sha256=publication['sha256'],expected_context=publication['context'])
@@ -340,7 +369,8 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         for path in (self.receipt,self.manifest,self.observation,trace_path,scope_path,
                      *keys.values(),manifest_sig,observation_sig):
             path.unlink()
-        reviewed=archive.review(retained,**trusted)
+        reviewed=archive.review(retained,**trusted,check_final=check_final)
+        self.assertEqual(reviewed['archive_checkpoint'],'adapter_confirmed')
         self.assertEqual(reviewed['comparison'],'historical_signed_statements_verified')
         self.assertEqual(reviewed['freshness'],'not_established')
         self.assertFalse(reviewed['deletion_authorized'])
@@ -350,6 +380,17 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             archive.review(retained,**{**trusted,'expected_context':{**publication['context'],'manifest_fingerprint':'0'*64}})
         context,parts=archive.decode(saved)
+        # A changed admission timestamp can still fit the signed observation
+        # window. The independently recorded exact completion must reject it.
+        altered={**context,'verified_at':context['verified_at']+1}
+        replacement=archive.encode(altered,parts)
+        retained.write_bytes(replacement)
+        changed_trust=dict(expected_context=altered,expected_sha256=archive.digest(replacement))
+        self.assertEqual(archive.review(retained,**changed_trust)['freshness'],'not_established')
+        with self.assertRaises(ValueError):
+            archive.review(retained,**changed_trust,check_final=check_final)
+        self.assertFalse(retain_final(archive.checkpoint_bytes(altered,archive.digest(replacement)),timeout=5))
+        retained.write_bytes(saved)
         for name in ('manifest','observation_signature','transport_key','transcript'):
             changed=dict(parts);data=parts[name]
             changed[name]=data[:-1]+bytes([data[-1]^1])
@@ -362,7 +403,66 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
                 archive.review(retained,**{**trusted,'expected_sha256':archive.digest(replacement)})
         retained.write_bytes(saved)
         ledger.write_bytes(snapshot)
-        with self.assertRaises(ValueError):consume(archive_dir=destination)
+        with patch.object(archive,'confirm_checkpoint') as completion:
+            with self.assertRaises(ValueError):consume(archive_dir=destination,retain_final=retain_final)
+            completion.assert_not_called()
+        self.assertEqual(retained.read_bytes(),saved)
+
+        # Rotate all three real signing keys, keep the exact receipt and
+        # mapping, issue a distinct challenge and collect a fresh transcript.
+        old_pins=dict(pins)
+        self.receipt.write_bytes(parts['receipt'])
+        for role,public in keys.items():
+            private=root/(role+'.pem')
+            private.unlink()
+            openssl('genpkey','-algorithm','ED25519','-out',private)
+            openssl('pkey','-in',private,'-pubout','-outform','DER','-out',public)
+            pins[role]=hashlib.sha256(public.read_bytes()).hexdigest()
+            self.assertNotEqual(pins[role],old_pins[role])
+        scope={**scope,'collector_key_sha256':pins['observation'],'transport_key_sha256':pins['transport']}
+        scope_digest=self.write(scope_path,scope)
+        plan={**plan,'scope_sha256':scope_digest,'completed_at':1001}
+        md=self.write(self.manifest,plan)
+        challenge=session.issue(ledger,self.receipt,pins['manifest'],pins['observation'],scope_path=scope_path,
+                                now=1001,ttl=60,require_independent_claim=True)['challenge']
+        self.assertNotEqual(challenge,context['challenge'])
+        issued_commitment='v3:'+evidence.scoped_receipt_commitment(scope['receipt_sha256'],scope_digest)[3:]
+        issued_tuple=(challenge,issued_commitment,pins['manifest'],pins['observation'],1001,1061)
+        with sqlite3.connect(authority_db) as db:
+            db.execute('INSERT INTO authority VALUES (?,?,?,?,?,?,0,NULL)',issued_tuple)
+        manifest_sig.write_bytes(sign('manifest',evidence.signature_message('manifest',challenge,md)))
+        common=dict(challenge=challenge,scope_digest=scope_digest,manifest_key=keys['manifest'],
+                    manifest_fingerprint=pins['manifest'],manifest_signature=manifest_sig,
+                    issued=1001,expires=1061,clock=lambda:1011)
+        calls.clear()
+        authority=collector.ScopedCollectorAuthority(self.receipt,self.manifest,scope_path,
+                   adapter=Adapter(),claim_challenge=claim,sign=lambda m,timeout:sign('transport',m,timeout=timeout),**common)
+        observation,raw=collector.collect_authenticated_transcript(self.receipt,self.manifest,scope_path,
+                 transport_key=keys['transport'],transport_fingerprint=pins['transport'],exchange=authority,**common)
+        publish_trace(raw)
+        self.assertEqual(len(list(transcript.frames(raw))),13)
+        before_second=ledger.read_bytes()
+        def lost_ack(statement,*,timeout):
+            self.assertTrue(retain_final(statement,timeout=timeout))
+            raise OSError('fixture completion acknowledgement lost')
+        with self.assertRaisesRegex(OSError,'acknowledgement lost'):
+            consume(archive_dir=destination,retain_final=lost_ack)
+        second=destination/(challenge+'.srev')
+        self.assertTrue(second.is_file())
+        # Independently recover the committed checkpoint, not the archive's
+        # self-reported context. A failed session return is not a success.
+        with sqlite3.connect(authority_db) as db:
+            statement=db.execute('SELECT checkpoint FROM authority WHERE challenge=? AND claimed=1',(challenge,)).fetchone()[0]
+        checkpoint=evidence.strict_json(statement.split(b'\0',1)[1])
+        second_trust=dict(expected_context=checkpoint['context'],expected_sha256=checkpoint['archive_sha256'])
+        self.assertEqual(archive.review(second,**second_trust,check_final=check_final)['archive_checkpoint'],'adapter_confirmed')
+        self.assertEqual(archive.review(retained,**trusted,check_final=check_final)['archive_checkpoint'],'adapter_confirmed')
+        with self.assertRaises(ValueError):
+            archive.review(second,**{**second_trust,'expected_context':{**checkpoint['context'],'manifest_fingerprint':old_pins['manifest']}},check_final=check_final)
+        second_raw=second.read_bytes()
+        ledger.write_bytes(before_second)
+        with self.assertRaises(ValueError):consume(archive_dir=destination,retain_final=retain_final)
+        self.assertEqual(second.read_bytes(),second_raw)
         self.assertEqual(retained.read_bytes(),saved)
 
     def test_missing_or_changed_ciphertext_metadata(self):

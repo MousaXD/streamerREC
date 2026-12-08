@@ -478,10 +478,53 @@ historical admission window. It supports historical keys using externally
 retained original pins rather than current key replacement or trust-on-first-use.
 Its result is `historical_signed_statements_verified`, with
 `freshness: not_established`, `cloud_durability: unknown`, and
-`deletion_authorized: false`. It does not consume a new challenge, establish
-that the original independent authority accepted a final claim, prove current
-provider presence, or itself retain the external digest/authority state.
+`deletion_authorized: false`. Without the optional completion lookup below, it does not establish original
+independent authority acceptance. It does not consume a new challenge, prove
+current provider presence, or itself retain the external digest/authority state.
 A real authority, separately protected keys and provider authentication,
 trusted time, and independently approved encryption mapping remain required.
 Keep both the archive and its metadata private. No production backup or
 restore layout, cloud deletion authority, or live receipt semantics change.
+
+
+### Optional independent archive completion checkpoint
+
+Library callers can additionally supply `retain_final(statement, *, timeout)`
+to `consume` when an independently claimed scope-4 archive is requested.
+This is separate from the initial independent challenge claim. After local
+publication and snapshot cleanup, the verifier constructs an immutable
+canonical byte statement: ASCII domain `StreamRec retained evidence checkpoint
+v1` (one line), NUL, then compact sorted-key ASCII JSON with exactly
+`schema: 1`, `context` (the original archive header), `archive_sha256`, and
+`issuance_commitment` (the exact v3-tagged receipt/scope commitment). The
+archive digest and context are checked before the callback; the digest and
+elapsed budget are checked again after it. The callback must return exactly
+True. The session adds `archive_checkpoint: adapter_acknowledged` only on
+success; existing callers without the callback retain their original API.
+
+The independently authenticated authority must match the exact challenge,
+commitment, original signing pins and issue/expiry window against its own
+issued and consumed record, enforce trusted time, and atomically persist a
+single immutable completion statement. Never silently replace a checkpoint,
+reissue the same challenge, or accept arbitrary verifier-provided trust pins.
+There is no supplied production authority, network endpoint or signing key.
+A lost acknowledgement, denied or late callback, crash or archive change
+does not turn the session into a success. The local challenge remains consumed
+and any final archive is retained for reconciliation, not overwritten or
+deleted. The authority may already have committed despite a failed reply.
+
+Historical review optionally accepts `check_final(statement, *, timeout)`;
+after re-verifying the exact archive and its original signed statements, it
+requires an exact positive independent lookup of that checkpoint and rechecks
+the local bytes. Success adds `archive_checkpoint: adapter_confirmed`. The
+expected context and digest must come from independently protected records,
+not from trusting the archive itself. This also binds the otherwise unsigned
+verifier admission timestamp to the original completion. Original keys remain
+necessary for historical review after rotation; current pins cannot be
+substituted. The synthetic fixture rotates all three actual
+Ed25519 keys and uses two distinct challenges, a separate SQLite authority,
+lost acknowledgement and local ledger rollback. SQLite alone is not protected
+against authority rollback. Neither callback proves provider authentication,
+protected custody, real encryption or cloud durability. Both historical modes
+still report no freshness or deletion authorization. These optional interfaces
+do not change the archive format, receipt format or backup layout.

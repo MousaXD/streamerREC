@@ -221,11 +221,48 @@ def read_archive(path):
         return raw
 
 
-def review(path, *, expected_sha256, expected_context, timeout=300):
+def checkpoint_bytes(context, archive_sha256):
+    """Canonical immutable commitment for an independently protected authority.
+
+    The callback must authorize the already-consumed exact issuance tuple,
+    atomically bind the archive digest and refuse replacement/replay. This
+    helper neither creates nor authenticates that authority.
+    """
+    validate_context(context)
+    evidence.require(isinstance(archive_sha256, str)
+                     and evidence.SHA.fullmatch(archive_sha256) is not None)
+    commitment = evidence.scoped_receipt_commitment(context['receipt_sha256'], context['scope_sha256'])
+    payload = {'schema': 1, 'context': dict(context), 'archive_sha256': archive_sha256,
+               'issuance_commitment': 'v3:' + commitment[3:]}
+    return (b'StreamRec retained evidence checkpoint v1\0' +
+            json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('ascii'))
+
+
+def confirm_checkpoint(path, context, archive_sha256, adapter, remaining):
+    """Check exact bytes around a bounded, independently trusted callback."""
+    evidence.require(callable(adapter))
+    statement = checkpoint_bytes(context, archive_sha256)
+    remaining()
+    raw = read_archive(path)
+    evidence.require(hmac.compare_digest(digest(raw), archive_sha256))
+    retained_context, _ = decode(raw)
+    evidence.require(retained_context == context)
+    del raw, _
+    evidence.require(adapter(statement, timeout=remaining()) is True)
+    remaining()
+    # A lost acknowledgement or changed local archive must not be successful.
+    # The authority may already have committed: retain ambiguous files/state.
+    evidence.require(hmac.compare_digest(digest(read_archive(path)), archive_sha256))
+    remaining()
+
+
+def review(path, *, expected_sha256, expected_context, timeout=300, check_final=None):
     """Recheck historical signed statements against independently retained pins.
 
-    This does not consume a challenge again, prove the authority accepted it,
-    establish present-day freshness, or authorize any mutation/deletion.
+    This does not consume a challenge again or establish present-day freshness.
+    The optional trusted lookup checks the independent completion commitment;
+    without it authority acceptance is not established. Neither mode authorizes
+    mutation/deletion.
     """
     evidence.require(type(timeout) is int and 1 <= timeout <= 3600)
     deadline = time.monotonic() + timeout
@@ -253,5 +290,9 @@ def review(path, *, expected_sha256, expected_context, timeout=300):
             not_before=context['issued'], max_age=context['expires']-context['issued'], remaining=remaining,
             transcript_path=paths['transcript'], transport_key=paths['transport_key'])
     remaining()
-    return {**result, 'comparison': 'historical_signed_statements_verified',
-            'freshness': 'not_established', 'archive_sha256': expected_sha256}
+    reviewed = {**result, 'comparison': 'historical_signed_statements_verified',
+                'freshness': 'not_established', 'archive_sha256': expected_sha256}
+    if check_final is not None:
+        confirm_checkpoint(path, context, expected_sha256, check_final, remaining)
+        reviewed['archive_checkpoint'] = 'adapter_confirmed'
+    return reviewed

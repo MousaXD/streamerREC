@@ -131,6 +131,52 @@ class ArchivePublicationTests(unittest.TestCase):
         self.assertTrue(displaced.is_file())
         self.assertFalse(self.path.exists())
 
+    def test_checkpoint_rejects_ambiguous_acknowledgement_or_changed_archive(self):
+        published=self.publish()
+        sha=published['sha256'];raw=self.path.read_bytes()
+        calls=[]
+        def adapter(statement,*,timeout):
+            calls.append(statement)
+            self.assertGreater(timeout,0)
+            return True
+        archive.confirm_checkpoint(self.path,self.ctx,sha,adapter,lambda:5)
+        self.assertEqual(calls,[archive.checkpoint_bytes(self.ctx,sha)])
+        with self.assertRaises(ValueError):
+            archive.confirm_checkpoint(self.path,{**self.ctx,'verified_at':1011},sha,adapter,lambda:5)
+        self.assertEqual(len(calls),1)
+        for bad in (False,1,None,'true'):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                archive.confirm_checkpoint(self.path,self.ctx,sha,lambda *a,**kw:bad,lambda:5)
+            self.assertEqual(self.path.read_bytes(),raw)
+        # A committed independent checkpoint may lose its acknowledgement.
+        committed=[]
+        def lost(statement,*,timeout):
+            committed.append(statement)
+            raise OSError('fixture lost acknowledgement')
+        with self.assertRaises(OSError):
+            archive.confirm_checkpoint(self.path,self.ctx,sha,lost,lambda:5)
+        self.assertEqual(committed,calls)
+        self.assertEqual(self.path.read_bytes(),raw)
+        elapsed=False
+        def remaining():
+            if elapsed:raise ValueError('fixture deadline')
+            return 5
+        def late(*args,**kw):
+            nonlocal elapsed
+            elapsed=True
+            return True
+        with self.assertRaisesRegex(ValueError,'deadline'):
+            archive.confirm_checkpoint(self.path,self.ctx,sha,late,remaining)
+        def tamper(*args,**kw):
+            self.path.write_bytes(raw+b'!')
+            return True
+        with self.assertRaises(ValueError):
+            archive.confirm_checkpoint(self.path,self.ctx,sha,tamper,lambda:5)
+        self.assertEqual(self.path.read_bytes(),raw+b'!')
+        with self.assertRaises(ValueError):
+            archive.confirm_checkpoint(self.path,self.ctx,sha,adapter,lambda:5)
+        self.assertEqual(len(calls),1)
+
     def test_crash_between_file_sync_and_link_or_link_and_cleanup(self):
         script="""
 import os,sys
@@ -173,12 +219,14 @@ with patch.object(a.os,'link',side_effect=crash):
         def claim(value,*args,timeout):
             if value in claims:return False
             claims.add(value);return True
-        absent=self.root/'absent'
+        absent=self.root/'absent';completed=[]
+        def retain(*args,**kwargs):
+            completed.append(args);return True
         def consume():
             return session.consume(ledger,challenge,receipt,absent,absent,manifest_key=absent,
                 manifest_signature=absent,observation_key=absent,observation_signature=absent,now=1010,
                 scope_path=scope,claim_final=claim,transcript_path=absent,transport_key=absent,
-                archive_dir=self.root)
+                archive_dir=self.root,retain_final=retain)
         with self.assertRaises((ValueError,OSError)):consume()
         self.assertEqual(claims,{challenge})
         ledger.write_bytes(snapshot)
@@ -186,3 +234,4 @@ with patch.object(a.os,'link',side_effect=crash):
             with self.assertRaises(ValueError):consume()
             read.assert_not_called()
         self.assertFalse(list(self.root.glob('*.srev')))
+        self.assertFalse(completed)
