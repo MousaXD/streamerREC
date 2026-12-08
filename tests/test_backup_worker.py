@@ -444,6 +444,32 @@ class WorkerDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(server.playback_active,0)
             finally:server.shutdown();thread.join(3)
 
+    def test_reply_serialization_rechecks_proof_epoch(self):
+        import socket
+        import threading
+        from backup_worker import BoundedBackupServer,Handler
+        sock=self.control/'proof-reply.sock'
+        request=b'{"op":"read_range","ref":{},"offset":0,"count":1}\n'
+        original=json.dumps
+        def dumps(value,*args,**kwargs):
+            raw=original(value,*args,**kwargs)
+            if isinstance(value,dict) and value.get('data')=='fixture':
+                self.worker.invalidate_playback_proofs()
+            return raw
+        with (BoundedBackupServer(str(sock),Handler) as server,
+              patch.object(self.worker,'read_range',return_value={'data':'fixture'}),
+              patch('backup_worker.json.dumps',side_effect=dumps)):
+            server.worker=self.worker
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                    client.settimeout(3);client.connect(str(sock));client.sendall(request)
+                    with client.makefile('rb') as stream:result=json.loads(stream.readline())
+                self.assertFalse(result['ok'])
+                self.assertNotIn('data',result)
+                self.assertIn('invalidated',result['error'])
+            finally:server.shutdown();thread.join(3)
+
     def test_rclone_stdout_limit_and_deadline(self):
         import sys
         tool=self.base/'rclone-fixture'
@@ -930,6 +956,44 @@ class FastMountedPlaybackTests(unittest.TestCase):
                 self.worker.read_range(ref,0,1)
         self.assertEqual(verify.call_count,3)
         self.assertEqual(read.call_count,1)
+
+    def test_failed_full_range_revokes_quick_and_remote_proofs(self):
+        self.worker.read_range_fast(self.ref,0,1)
+        self.worker.remote_cache[('fixture',)]=100.
+        with patch('backup_worker.bounded_digest',return_value='0'*32):
+            with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                self.worker.read_range(self.ref,0,1)
+        self.assertFalse(self.worker.fast_metadata_cache)
+        self.assertFalse(self.worker.remote_cache)
+
+    def test_explicit_verify_cannot_publish_after_concurrent_negative(self):
+        def verify(*args):
+            with patch.object(self.worker,'_verify_target',return_value=False):
+                self.assertFalse(self.worker.verify(self.ref))
+            return True
+        with patch.object(self.worker,'_verify_target',side_effect=verify):
+            self.assertFalse(self.worker.verify(self.ref))
+
+    def test_failed_preflight_revokes_all_warmed_proofs(self):
+        self.worker.read_range(self.ref,0,1)
+        self.worker.read_range_fast(self.ref,0,1)
+        with patch.object(self.worker,'checked_destination_snapshot',side_effect=RuntimeError('fixture mount unavailable')):
+            with self.assertRaisesRegex(RuntimeError,'mount unavailable'):
+                self.worker.read_range(self.ref,0,1)
+        self.assertFalse(self.worker.playback_cache)
+        self.assertFalse(self.worker.fast_metadata_cache)
+
+    def test_invalidated_preflight_never_repopulates_cache(self):
+        original=self.worker.checked_destination_snapshot
+        def snapshot(*args,**kwargs):
+            self.worker.invalidate_playback_proofs()
+            return original(*args,**kwargs)
+        with patch.object(self.worker,'checked_destination_snapshot',side_effect=snapshot), \
+             patch('backup_worker.bounded_digest') as digest:
+            with self.assertRaisesRegex(RuntimeError,'invalidated'):
+                self.worker.read_range(self.ref,0,1)
+            digest.assert_not_called()
+        self.assertFalse(self.worker.playback_cache)
 
     def test_quick_check_rejects_sidecar_replaced_after_checksum(self):
         real_stat=self.worker.mounted_media_stat

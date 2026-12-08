@@ -26,15 +26,21 @@ def _finite_float(value):
 async def call_backup(op, timeout=120, **payload):
     writer=None
     try:
-        async with asyncio.timeout(timeout):
+        clock=asyncio.get_running_loop().time
+        deadline=clock()+timeout
+        async with asyncio.timeout_at(deadline):
             request=json.dumps({'op':op,**payload},ensure_ascii=False,allow_nan=False).encode()+b'\n'
             if len(request)>MAX_REQUEST: raise ValueError('Backup request too large')
+            if clock()>=deadline: raise TimeoutError
             reader,writer=await asyncio.open_unix_connection(str(SOCKET),limit=MAX_RESPONSE)
             writer.write(request);await writer.drain()
             line=await reader.readline()
             if not line.endswith(b'\n') or len(line)>MAX_RESPONSE: raise ValueError('Incomplete or oversized backup response')
             response=json.loads(line,object_pairs_hook=_unique_fields,
                                 parse_constant=_finite_float,parse_float=_finite_float)
+            # asyncio timeout callbacks cannot run during synchronous JSON
+            # parsing, even if a complete frame was received on time.
+            if clock()>=deadline: raise TimeoutError
             if not isinstance(response,dict) or type(response.get('ok')) is not bool:
                 raise ValueError('Invalid backup response')
             if not response['ok']:

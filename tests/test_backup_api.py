@@ -384,6 +384,56 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main._backup_record_status(self.rec),'verified')
         self.assertTrue(self.media.exists())
 
+    async def test_interrupted_check_persists_unavailable_receipt_before_worker(self):
+        self.media.unlink();self.rec['backup']=self.ref
+        job={'id':'job','state':'running','action':'check','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        entered=asyncio.Event()
+        async def verify(*args,**kwargs):
+            entered.set()
+            await asyncio.Future()
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+             patch.object(main,'call_backup',side_effect=verify):
+            task=asyncio.create_task(main._run_backup(job))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                self.assertIsNone(main._backup_playback_policy(self.rec)[0])
+                persisted=state_store.load(main.STATE_FILE)['recordings']['r1']
+                self.assertTrue(persisted.get('backup_error'))
+                self.assertIs(persisted.get('backup_checksum_required'),True)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):await task
+            finally:
+                if not task.done():task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertTrue(self.rec.get('backup_error'))
+        self.assertIsNone(main._backup_playback_policy(self.rec)[0])
+        self.assertEqual(job['state'],'interrupted')
+
+    async def test_failed_checksum_cannot_be_downgraded_to_quick_removal(self):
+        root,ref,job=self.quick_removal_fixture()
+        main.settings['backup_fast_mounted_checks']=False
+        job.update(id='check',action='check',ids=['r1'],done=0,succeeded=0,failed={},processed_bytes=0,verified_only=False)
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+             patch.object(main,'call_backup',AsyncMock(return_value={'verified':False})):
+            await main._run_backup(job)
+        self.assertIs(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_checksum_required'],True)
+        main.settings['backup_fast_mounted_checks']=True
+        # Even clearing an ordinary error must not erase the checksum fence.
+        self.rec.pop('backup_error',None)
+        self.assertFalse(main._quick_removal_ready(self.rec))
+        for action in ('check','sync','evict'):
+            with patch.object(main,'call_backup',AsyncMock()) as call:
+                with self.assertRaisesRegex(RuntimeError,'Full checksum verification required'):
+                    await main._backup_one(self.rec,root,action)
+                call.assert_not_awaited()
+        self.assertTrue(self.media.exists())
+        main.settings['backup_fast_mounted_checks']=False
+        with patch.object(main,'call_backup',AsyncMock(return_value={'verified':True})):
+            await main._backup_one(self.rec,root,'check')
+        self.assertNotIn('backup_checksum_required',self.rec)
+        self.assertNotIn('backup_checksum_required',state_store.load(main.STATE_FILE)['recordings']['r1'])
+
     async def test_import_cannot_change_backup_authorization(self):
         main.settings.update(backup_auto_cleanup=False,backup_auto=False,minimum_free_gib=5)
         result=await main.import_config(main.ImportRequest(settings={'backup_destination':'other:fixture','backup_auto_cleanup':True,'backup_auto':True,'minimum_free_gib':10**10}))
@@ -680,6 +730,9 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_eviction_freezes_nested_metadata_across_worker_calls(self):
         for quick in (False,True):
+            # Independent scenarios: the preceding rejected full check
+            # now leaves a durable checksum-required marker.
+            self.rec.pop('backup_checksum_required',None)
             self.rec['viewer_samples']=[{'seconds':1,'viewers':9}]
             if quick:
                 destination,ref,job=self.quick_removal_fixture()
@@ -732,6 +785,29 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError,'reserve exhausted'):await main._backup_one(self.rec,'gdrive:fixture','restore')
         self.assertEqual([c.args for c in space.call_args_list],[(2*self.ref['bytes'],),(self.ref['bytes'],),()])
         self.assertEqual(ops,['restore','discard_stage']);self.assertFalse(self.media.exists());self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
+
+    async def test_paused_restore_does_not_publish_after_local_copy(self):
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir();ops=[]
+        job={'state':'running'}
+        async def call(op,**kw):
+            ops.append(op);p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True}
+            p.unlink();return {}
+        original=main._prepare_restore_async
+        async def prepare(*args):
+            result=await original(*args)
+            job['state']='pausing'
+            return result
+        with patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'), \
+             patch.object(main,'_space_available',return_value=True), \
+             patch.object(main,'call_backup',side_effect=call), \
+             patch.object(main,'_prepare_restore_async',side_effect=prepare):
+            with self.assertRaisesRegex(main.EvictionPolicyChanged,'paused'):
+                await main._backup_one(self.rec,'gdrive:fixture','restore',operation_job=job)
+        self.assertFalse(self.media.exists())
+        self.assertEqual(ops,['restore','discard_stage'])
+        self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
 
     @unittest.skipUnless(main.sys.platform.startswith('linux'),'pinned Linux final-link durability')
     async def test_restore_fsync_failure_after_unlink_retains_output_without_commit(self):

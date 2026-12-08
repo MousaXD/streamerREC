@@ -28,6 +28,9 @@ MAX_RESPONSE = 20 * 1024 * 1024
 REQUEST_READ_TIMEOUT = 30
 BUSY_REPLY_TIMEOUT = .1
 PLAYBACK_REPLY_TIMEOUT = 5
+PROOF_OPERATIONS = frozenset(('check_fast','sync','sync_fast','sync_reuse',
+                              'sync_metadata','sync_metadata_fast','replicate',
+                              'catalog_record','catalog_record_fast','restore'))
 BROWSE_SCAN_LIMIT = 10000
 BROWSE_SCAN_TIMEOUT = 10
 CATALOG_SCAN_LIMIT = 500000
@@ -167,6 +170,7 @@ class BackupWorker:
         self.playback_lock = threading.Lock()
         self.remote_cache = {}
         self.remote_generation = 0
+        self.proof_epoch = 0
         self.playback_slots = threading.BoundedSemaphore(2)
         # A cold mounted checksum read (including its preflight stat/open)
         # can block in FUSE. Never let two such reads consume both slots.
@@ -584,12 +588,13 @@ class BackupWorker:
 
     def verify(self, ref):
         deadline=time.monotonic()+240
+        epoch=self.proof_snapshot()
         verified=False
         try:
             self.validate_receipt(ref)
             target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
             verified=(self._verify_target(ref,target) and self.identity(target)==identity
-                      and time.monotonic()<deadline)
+                      and time.monotonic()<deadline and self.proof_snapshot()==epoch)
             return verified
         finally:
             if not verified:
@@ -607,6 +612,15 @@ class BackupWorker:
             self.playback_generation+=1
             self.fast_metadata_generation+=1
             self.remote_generation+=1
+            self.proof_epoch+=1
+
+    def proof_snapshot(self):
+        with self.playback_lock:
+            return self.proof_epoch
+
+    def require_proof_epoch(self, epoch):
+        if self.proof_snapshot()!=epoch:
+            raise RuntimeError('Backup verification invalidated during operation')
 
     def replicate(self, ref, destination, identity=None):
         """Copy an existing verified backup to another configured destination."""
@@ -799,13 +813,14 @@ class BackupWorker:
         ref.update(verification_method='size_and_metadata',quick_checked_at=time.time(),remote_mtime_ns=before[3])
         return result
 
-    def remote_read(self, ref, offset, count):
+    def remote_read(self, ref, offset, count, epoch=None):
         """Read a bounded remote range after provider MD5/size checks.
 
         Remote verification is a provider-reported object check, not a
         per-block checksum. Recheck periodically during playback.
         """
         deadline=time.monotonic()+240
+        epoch=self.proof_snapshot() if epoch is None else epoch
         if type(offset) is not int or type(count) is not int or offset<0 or not 1<=count<=MAX_REMOTE_RANGE:
             raise ValueError('Invalid playback range')
         self.validate_receipt(ref,playback=True)
@@ -819,6 +834,8 @@ class BackupWorker:
         key=(media,meta,ref['md5'],ref['metadata_md5'],ref['bytes'],ref['metadata_bytes'])
         try:
             with self.playback_lock:
+                if epoch!=self.proof_epoch:
+                    raise RuntimeError('Remote verification invalidated during preflight')
                 generation=self.remote_generation
                 checked=self.remote_cache.get(key)
                 if checked is not None and time.monotonic()-checked>=60:
@@ -857,7 +874,7 @@ class BackupWorker:
             with self.playback_lock:
                 if time.monotonic()>=deadline:
                     raise RuntimeError('Backup playback timed out')
-                if generation!=self.remote_generation:
+                if epoch!=self.proof_epoch or generation!=self.remote_generation:
                     raise RuntimeError('Remote verification invalidated during playback')
                 if key not in self.remote_cache and len(self.remote_cache)>=32:self.remote_cache.clear()
                 self.remote_cache[key]=max(checked,self.remote_cache.get(key,checked))
@@ -871,28 +888,29 @@ class BackupWorker:
     def read_range(self, ref, offset, count, *, fast=False):
         if not self.playback_slots.acquire(blocking=False):
             raise RuntimeError('Backup playback busy; retry')
+        epoch=self.proof_snapshot()
         try:
             if fast:
-                try:
-                    return self.local_read_fast(ref,offset,count)
-                except BaseException:
-                    # Fail closed even when validation fails before a canonical
-                    # cache key is known. Do not let an in-flight read restore
-                    # a proof invalidated by another request.
-                    with self.playback_lock:
-                        self.fast_metadata_cache.clear()
-                        self.fast_metadata_generation += 1
-                    raise
-            if ref['destination'].startswith('/'):
-                return self.local_read(ref,offset,count)
-            return self.remote_read(ref,offset,count)
+                result=self.local_read_fast(ref,offset,count,epoch)
+            elif ref['destination'].startswith('/'):
+                result=self.local_read(ref,offset,count,epoch)
+            else:
+                result=self.remote_read(ref,offset,count,epoch)
+            self.require_proof_epoch(epoch)
+            return result
+        except BaseException as exc:
+            # Admission refusal is not a failed integrity check. Every other
+            # failed read (including preflight) revokes all modes.
+            if not (isinstance(exc,RuntimeError) and str(exc)=='Backup playback busy; retry'):
+                self.invalidate_playback_proofs()
+            raise
         finally:
             self.playback_slots.release()
 
     def read_range_fast(self, ref, offset, count):
         return self.read_range(ref,offset,count,fast=True)
 
-    def local_read_fast(self, ref, offset, count):
+    def local_read_fast(self, ref, offset, count, epoch=None):
         """Explicit mounted size/timestamp/metadata check, not a video checksum.
 
         Only the requested media bytes are read. Cache metadata verification
@@ -900,6 +918,7 @@ class BackupWorker:
         check with a checksum read.
         """
         deadline=time.monotonic()+270
+        epoch=self.proof_snapshot() if epoch is None else epoch
         if type(offset) is not int or type(count) is not int or offset<0 or not 1<=count<=512*1024:
             raise ValueError('Invalid playback range')
         self.validate_receipt(ref,playback=True)
@@ -932,6 +951,8 @@ class BackupWorker:
                 raise RuntimeError('Mounted backup timestamp changed; manual verification required')
             key=(str(meta),ref['metadata_md5'],ref['metadata_bytes'],expected['device'],expected['inode'],file_identity(meta_info))
             with self.playback_lock:
+                if epoch!=self.proof_epoch:
+                    raise RuntimeError('Mounted metadata verification invalidated during preflight')
                 # Retire an earlier identity for this path, including an old
                 # destination mount identity, instead of keeping its proof.
                 for old in list(self.fast_metadata_cache):
@@ -960,7 +981,7 @@ class BackupWorker:
             # Cache only after both pinned files, the mount and the range
             # passed all checks. Hits keep the original verification time.
             current=time.monotonic()
-            if generation!=self.fast_metadata_generation:
+            if epoch!=self.proof_epoch or generation!=self.fast_metadata_generation:
                 raise RuntimeError('Mounted metadata verification invalidated during playback')
             if current>=deadline:
                 raise RuntimeError('Backup playback timed out')
@@ -971,8 +992,9 @@ class BackupWorker:
             self.fast_metadata_cache[key]=max(verified_at,self.fast_metadata_cache.get(key,verified_at))
         return {'data':base64.b64encode(data).decode('ascii')}
 
-    def local_read(self, ref, offset, count):
+    def local_read(self, ref, offset, count, epoch=None):
         """Bounded read of a checksum-verified immutable backup on a host mount."""
+        epoch=self.proof_snapshot() if epoch is None else epoch
         if type(offset) is not int or type(count) is not int or offset < 0 or not 1 <= count <= 512 * 1024:
             raise ValueError('Invalid playback range')
         self.validate_receipt(ref,playback=True)
@@ -990,11 +1012,11 @@ class BackupWorker:
                 held=False
                 self.mounted_checksum_lane.release()
         try:
-            return self._local_read(ref,offset,count,release_lane)
+            return self._local_read(ref,offset,count,release_lane,epoch)
         finally:
             release_lane()
 
-    def _local_read(self, ref, offset, count, release_lane):
+    def _local_read(self, ref, offset, count, release_lane,epoch):
         deadline=time.monotonic()+270
         target,identity = self.checked_destination_snapshot(ref['destination'], ref.get('destination_identity'))
         if not target.startswith('/'):
@@ -1013,6 +1035,8 @@ class BackupWorker:
                 before=(file_identity(media_info),file_identity(meta_info))
                 check_paths(before)
                 with self.playback_lock:
+                    if epoch!=self.proof_epoch:
+                        raise RuntimeError('Mounted checksum verification invalidated during preflight')
                     cached=self.playback_cache.get(key)
                     generation=self.playback_generation
                 verified_at=None
@@ -1034,7 +1058,7 @@ class BackupWorker:
                 raise RuntimeError('Backup changed during playback')
             with self.playback_lock:
                 current=time.monotonic()
-                if generation!=self.playback_generation:
+                if epoch!=self.proof_epoch or generation!=self.playback_generation:
                     raise RuntimeError('Mounted checksum verification invalidated during playback')
                 if current>=deadline:
                     raise RuntimeError('Backup playback timed out')
@@ -1289,9 +1313,12 @@ class BackupWorker:
     def execute(self, req):
         # Read-only proof operations may run concurrently with range reads.
         # Failure must revoke cached evidence even if no range itself failed.
-        if req.get('op')=='check_fast':
+        if req.get('op') in PROOF_OPERATIONS:
+            epoch=self.proof_snapshot()
             try:
-                return self._execute(req)
+                result=self._execute(req)
+                self.require_proof_epoch(epoch)
+                return result
             except BaseException:
                 self.invalidate_playback_proofs()
                 raise
@@ -1643,9 +1670,12 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle_request(self):
         self.connection.settimeout(REQUEST_READ_TIMEOUT)
+        proof_epoch=None
         try:
             req=self.read_request()
             if not isinstance(req,dict): raise ValueError('Invalid backup request')
+            if req.get('op') in PROOF_OPERATIONS or req.get('op') in ('verify','read_range','read_range_fast'):
+                proof_epoch=self.server.worker.proof_snapshot()
             if req.get('op') not in ('ping','worker_status','discard_stage'):
                 self.server.admit_work()
                 self.work_admitted=True
@@ -1715,6 +1745,12 @@ class Handler(socketserver.StreamRequestHandler):
                 if len(payload)>MAX_RESPONSE: raise ValueError('Response too large')
             except (ValueError,TypeError,RecursionError):
                 payload=b'{"ok":false,"error":"Backup response invalid or too large"}\n'
+            # Recheck after serialization, not just inside the range/hash
+            # operation. Never hold the proof lock across a socket write.
+            if (proof_epoch is not None and response.get('ok') is True
+                    and response.get('verified') is not False
+                    and self.server.worker.proof_snapshot()!=proof_epoch):
+                payload=b'{"ok":false,"error":"Backup verification invalidated before reply"}\n'
             # Only the completed response gets this shorter deadline. The
             # worker's verification/read budgets remain unchanged.
             self.connection.settimeout(PLAYBACK_REPLY_TIMEOUT if self.playback_admitted else 30)

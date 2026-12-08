@@ -61,6 +61,22 @@ class BackupBridgeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError,'unavailable or timed out'):
                 await backup_bridge.call_backup('sync',fixture='x'*64)
 
+    async def test_synchronous_response_parse_cannot_outlive_deadline(self):
+        import time
+        async def handler(reader,writer):
+            await reader.readline()
+            writer.write(b'{"ok":true,"verified":true}\n')
+            await writer.drain()
+        await self.listen(handler)
+        original=backup_bridge.json.loads
+        def parse(*args,**kwargs):
+            result=original(*args,**kwargs)
+            time.sleep(.06)
+            return result
+        with patch.object(backup_bridge.json,'loads',side_effect=parse):
+            with self.assertRaisesRegex(RuntimeError,'timed out'):
+                await backup_bridge.call_backup('verify',timeout=.04)
+
     async def test_timeout_and_cancellation_do_not_flush_blocked_send(self):
         # Pause the receiving transport so the kernel buffer fills and drain
         # blocks. Old wait_closed() attempted to flush that same pending data.

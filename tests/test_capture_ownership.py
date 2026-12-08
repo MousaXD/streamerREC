@@ -705,6 +705,47 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('pid',rec)
         self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned late child capture')
 
+    async def test_second_cancellation_during_reap_keeps_child_owned(self):
+        rec=self.record('cancel-reap')
+        started=asyncio.Event();reaping=asyncio.Event();release=asyncio.Event()
+        proc=FixtureProcess();proc.returncode=None
+        async def stdout():
+            started.set()
+            await asyncio.Future()
+            if False:yield b''
+        async def wait():
+            reaping.set()
+            await release.wait()
+            proc.returncode=-15
+            return -15
+        proc.stdout=stdout();proc.wait=wait
+        async def spawn(*cmd,**kwargs):
+            self.output(cmd).write_bytes(b'owned bytes during reap')
+            return proc
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn), \
+             patch.object(main,'_kill_proc') as signal:
+            task=asyncio.create_task(main.run_recording(rec['id']))
+            try:
+                await asyncio.wait_for(started.wait(),2)
+                task.cancel()
+                await asyncio.wait_for(reaping.wait(),2)
+                task.cancel()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertEqual(self.channels[rec['id']]['recording_id'],rec['id'])
+                self.assertIn('capture_journal',rec)
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+                signal.assert_called_once_with(proc.pid,force=False)
+            finally:
+                release.set()
+                if not task.done():task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertIsNone(self.channels[rec['id']]['recording_id'])
+        self.assertNotIn('pid',rec)
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned bytes during reap')
+
     async def test_crash_before_first_poll_recovers_only_committed_workspace(self):
         rec,workspace,stem,journal=self.journal_fixture('early')
         media=workspace/(stem+'.mp4');media.write_bytes(b'owned early capture')

@@ -179,6 +179,19 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls),2)
         self.assertEqual([x['destination_identity']['inode'] for x in calls],[2,2])
 
+    async def test_buffered_backup_range_cannot_wait_indefinitely_before_delivery(self):
+        from types import SimpleNamespace
+        import base64
+        ref={'destination':'/mnt/fixture','bytes':4}
+        rec={'id':'r','status':'completed','filename':'fixture.mp4','backup':ref}
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}), \
+             patch.object(main,'call_backup',AsyncMock(return_value={'data':base64.b64encode(b'abcd').decode()})), \
+             patch.object(main.time,'monotonic',return_value=100.) as clock:
+            response=await main._backup_preview(rec,SimpleNamespace(headers={}))
+            clock.return_value=105.
+            with self.assertRaisesRegex(RuntimeError,'expired'):
+                await anext(response.body_iterator)
+
     async def test_backup_preview_rejects_invalid_worker_data_shape_before_decode(self):
         from types import SimpleNamespace
         ref={'destination':'/mnt/fixture','bytes':4}

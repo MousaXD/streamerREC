@@ -3147,12 +3147,25 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         background = [task for task in (size_task, duration_task, stop_task) if task is not None]
         for task in background:
             task.cancel()
-        if background:
-            await asyncio.gather(*background, return_exceptions=True)
-        # Make sure we never leave an orphaned recorder subprocess running
-        if proc is not None and proc.returncode is None:
-            await _reap_capture_process(proc, rec)
+        async def reap_owned_child():
+            if background:
+                await asyncio.gather(*background, return_exceptions=True)
+            if proc is not None and proc.returncode is None:
+                await _reap_capture_process(proc, rec)
+
+        # A repeated cancellation while gathering pollers or waiting for
+        # SIGTERM/SIGKILL must not abandon the only owned process handle.
+        cleanup_task = asyncio.create_task(reap_owned_child())
+        cleanup_cancelled = False
+        while not cleanup_task.done():
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                cleanup_cancelled = True
+        cleanup_task.result()
         rec["status"] = final_status
+        if cleanup_cancelled:
+            rec["stopping"] = True
         rec["ended_at"] = time.time()
         rec.pop("pid", None)
 
@@ -3327,6 +3340,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                         _monitor_request_recheck(ch_id, ch_entry)
 
             _save_state()
+
+        if cleanup_cancelled:
+            raise asyncio.CancelledError
 
         if ch_id := rec.get("channel_id"):
             _prune_channel_recordings(ch_id)
@@ -4415,7 +4431,7 @@ def _recording_display_name(rec):
 
 def _public_recording(rec: dict) -> dict:
     r = dict(rec)
-    for key in ("log", "pid", "_viewer_probe_at", "_verified_room_observation", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review", "capture_stage_review"):
+    for key in ("log", "pid", "_viewer_probe_at", "_verified_room_observation", "duration_checked", "media_metadata_checked", "capture_identity", "capture_journal", "capture_path", "capture_recovery_review", "capture_stage_review", "backup_checksum_required"):
         r.pop(key, None)
     r["viewer_refusal"] = _public_viewer_refusal(rec)
     if rec.get("storage_stop"):
@@ -4706,7 +4722,7 @@ def _store_receipt(rec, ref, primary=False):
         rec["backup_copies"]=[c for c in copies if key(c)!=key(old_primary)]+[ref]
 
 
-def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "backup_error")):
+def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "backup_error", "backup_checksum_required")):
     """Publish only a committed SQLite receipt; preserve missing fields on failure."""
     previous = {key:rec[key] for key in fields if key in rec}
     try:
@@ -4825,7 +4841,7 @@ def _backup_record_status(rec, *, ignore_working=False, local_path=_UNOBSERVED_M
     ref = rec.get("backup")
     if not ignore_working and rec.get("id") in _backup_busy:
         return "working"
-    if rec.get("backup_error"):
+    if rec.get("backup_error") or rec.get("backup_checksum_required"):
         return "unverified"
     local = _library_media_path(rec) if local_path is _UNOBSERVED_MEDIA else local_path
     if ref:
@@ -4904,7 +4920,9 @@ def _backup_metadata(rec):
 def _backup_playback_policy(rec, *, local_path=_UNOBSERVED_MEDIA):
     ref = rec.get("backup") or {}
     local = _library_media_path(rec) if local_path is _UNOBSERVED_MEDIA else local_path
-    if (local or rec.get("backup_error") or _private_capture_indexed(rec)
+    if rec.get("backup_checksum_required"):
+        return None, "Full checksum verification required before backup playback or quick removal."
+    if (local or rec.get("backup_error") or rec.get("id") in _backup_busy or _private_capture_indexed(rec)
             or not isinstance(ref.get("destination"), str)
             or type(ref.get("bytes")) is not int or ref["bytes"] <= 0):
         return None, None
@@ -5153,11 +5171,14 @@ async def _backup_preview(rec, request):
     chunk = min(read_size,end-start+1)
     try:
         first_data = await read(start,chunk)
+        first_delivery_deadline = time.monotonic() + 5
     except (RuntimeError,ValueError,KeyError) as exc:
         headers = {"Retry-After": "2", "Cache-Control": "no-store"} if str(exc) in busy_errors else None
         raise HTTPException(503, "Backup is unavailable or could not be verified", headers=headers) from exc
     async def stream():
         require_current()
+        if time.monotonic()>=first_delivery_deadline:
+            raise RuntimeError("Buffered backup range expired before delivery; retry")
         yield first_data
         offset=start+len(first_data)
         while offset <= end:
@@ -5399,7 +5420,7 @@ def _check_eviction_policy(rec, job):
             raise EvictionPolicyChanged("Cleanup space target reached or unavailable; local media retained")
 
 
-async def _backup_one(rec, destination, action, *, eviction_job=None):
+async def _backup_one(rec, destination, action, *, eviction_job=None, operation_job=None):
     from copy import deepcopy
     rid = rec.get("id")
     if _private_capture_indexed(rec):
@@ -5410,6 +5431,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
     local_identity = _local_media_identity(local) if local else None
     ref = rec.get("backup")
     quick_mode = _fast_mounted_backup_enabled()
+    if quick_mode and rec.get("backup_checksum_required") and action in ("check","sync","evict"):
+        raise RuntimeError("Full checksum verification required; disable bandwidth-saving mode and check again")
     initial_ref = deepcopy(ref)
     initial_copies = deepcopy(rec.get("backup_copies", []))
     initial_config = deepcopy((settings.get("backup_destination"),settings.get("backup_destination_identity"),
@@ -5427,6 +5450,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         def update():
             _store_receipt(rec,candidate,primary=True)
             rec.pop("backup_error",None)
+            if candidate.get("verification_method","checksum")=="checksum":
+                rec.pop("backup_checksum_required",None)
         _commit_receipt_state(rec,update)
 
     def initial_receipts_current():
@@ -5522,6 +5547,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
         expected_ref = copy.deepcopy(ref)
         expected_path = rec["filepath"]
         def check_restore_owner():
+            if operation_job is not None and operation_job.get("state") != "running":
+                raise EvictionPolicyChanged("Restore paused or cancelled; output not published")
             if (recordings.get(rid) is not rec or not _backup_eligible(rec)
                     or rec.get("backup") is not ref or ref != expected_ref
                     or rec.get("filepath") != expected_path or _media_path(expected_path) != target
@@ -5621,7 +5648,9 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                 if not rec.get(key): rec[key] = metadata[key]
             _store_receipt(rec,candidate,primary=True)
             rec.pop("backup_error",None)
-        _commit_receipt_state(rec,update,fields=("backup","backup_copies","backup_error","account_display_name","account_username"))
+            if not fast and action=="sync":
+                rec.pop("backup_checksum_required",None)
+        _commit_receipt_state(rec,update,fields=("backup","backup_copies","backup_error","backup_checksum_required","account_display_name","account_username"))
         if action == "evict":
             await _sync_mirrors(rec, rec["backup"], targets=eviction_targets)
         else:
@@ -5639,6 +5668,12 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                 if (recordings.get(rid) is not rec or rec.get("backup") is not primary or primary != expected_primary
                         or rec.get("backup_copies", []) != expected_copies or not config_current()):
                     raise RuntimeError("Backup receipts changed during verification; local media retained")
+            # Persist an unresolved checksum marker before requesting the
+            # final proof set. A negative, interrupted or lost response must
+            # not later be downgraded to mounted size-only authorization.
+            rec["backup_checksum_required"] = True
+            if not _save_state_sync(durable=True):
+                raise RuntimeError("Could not persist verification admission; local media retained")
             proof_started = time.monotonic()
             for proof in required:
                 check_receipts()
@@ -5654,8 +5689,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                 raise RuntimeError("Recording changed; local media retained")
             if _backup_metadata(rec) != metadata:
                 raise RuntimeError("Recording metadata changed; sync again before removing the local file")
-            if not _save_state_sync(durable=True):
-                raise RuntimeError("Could not persist all backup receipts; local media retained")
+            _commit_receipt_state(rec,lambda:rec.pop("backup_checksum_required",None))
             if not _state_export_current:
                 raise RuntimeError("JSON rollback export unavailable; local media retained")
             check_receipts()
@@ -5684,7 +5718,10 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                         or _fast_mounted_backup_enabled() != quick_mode):
                     raise RuntimeError("Recording changed during backup metadata synchronization")
             def commit_receipt(candidate):
-                _commit_receipt_state(rec,lambda: _store_receipt(rec,candidate,primary=True))
+                def update():
+                    _store_receipt(rec,candidate,primary=True)
+                    rec.pop("backup_checksum_required",None)
+                _commit_receipt_state(rec,update)
             updated = (await call_backup("sync_metadata", timeout=300, ref=expected_ref, metadata=metadata))["ref"]
             check_owner(ref, expected_ref, expected_copies)
             if (not _receipt_proof_mode(updated,False) or not _receipt_metadata_matches(updated,metadata)
@@ -5716,7 +5753,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             if (not same_local() or recordings.get(rid) is not rec or not _backup_eligible(rec)
                     or rec.get("backup") is not ref or ref != expected_ref
                     or rec.get("backup_copies", []) != expected_copies
-                    or _mirror_targets() != targets or _backup_metadata(rec) != metadata):
+                    or not config_current() or _mirror_targets() != targets or _backup_metadata(rec) != metadata):
                 raise RuntimeError("Recording changed during verification")
         if (await call_backup("verify", timeout=240, ref=expected_ref)).get("verified") is not True:
             raise RuntimeError("Backup media or metadata could not be verified")
@@ -5748,6 +5785,7 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
             verified.pop("remote_mtime_ns",None)
             _store_receipt(rec,verified,primary=True)
             rec.pop("backup_error",None)
+            rec.pop("backup_checksum_required",None)
         _commit_receipt_state(rec,update)
     elif action == "check":
         # No receipt: do not claim that an untracked copy is synchronized.
@@ -5819,8 +5857,20 @@ async def _run_backup(job):
                     raise RuntimeError("Recording no longer exists")
                 if job.get("verified_only") and (rec.get("is_favorite") or not rec.get("backup") or not _library_media_path(rec)):
                     raise EvictionPolicyChanged("Protected favorite, missing receipt, or missing local file; skipped", stop=False)
+                if job["action"] == "check" and rec.get("backup"):
+                    # A negative/ambiguous response or a crash must not
+                    # resurrect the prior proof. Commit the pending marker
+                    # before asking the worker. Successful verification
+                    # replaces the receipt and clears it in one transaction.
+                    rec["backup_error"] = "Backup verification pending or interrupted; check again"
+                    if not _fast_mounted_backup_enabled():
+                        rec["backup_checksum_required"] = True
+                    if not _save_state_sync(durable=True):
+                        raise RuntimeError("Could not persist verification admission")
                 if job["action"] == "evict":
                     await _backup_one(rec, job["destination"], job["action"], eviction_job=job)
+                elif job["action"] == "restore":
+                    await _backup_one(rec, job["destination"], job["action"], operation_job=job)
                 else:
                     await _backup_one(rec, job["destination"], job["action"])
                 if not _save_state_sync(durable=True):
@@ -5840,7 +5890,7 @@ async def _run_backup(job):
                 error = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; local media retained"
                 if rec is not None:
                     rec["backup_error"] = error
-                    _save_state()
+                    _save_state_sync(durable=True)
                 job["failed"][rid] = error
                 job["error"] = error
                 _backup_progress["error"] = error
