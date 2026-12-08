@@ -15,12 +15,30 @@ from pathlib import Path
 import sys
 
 UPSTREAM_SHA256 = 'd8056ac29831d6f20bd95b6ded0742f5c6996bf6eb4ded91a53bd67d28503737'
-PATCHED_SHA256 = '6eca853b7fec5755a0f618abf9f5fc31e206a0c462acc07013bd92438880e432'
+PATCHED_SHA256 = '7b714b04eb57dff91057427de87a62de65ac1e1b03aef3e030639945ea019483'
+POLICY_NAME = 'identity-only-v2'
+POLICY_CHECKS = 25
 MODULE = 'curl_cffi/requests/utils.py'
 ANCHORS = (
     (b'    h.update(headers)\n', b'    h.update(headers)\n'
      b'    # StreamRec: do not request compressed HTTP response bodies.\n'
      b'    h["Accept-Encoding"] = "identity"\n'),
+    (b'        for option, setting in curl_options.items():\n            c.setopt(option, setting)\n',
+     b'''        for option, setting in curl_options.items():
+            # Curl.setopt appends to the native slist. Sanitize before the
+            # original call, not by appending a second header list afterward.
+            if option in (CurlOpt.HTTPHEADER, CurlOpt.HTTP3_HTTPHEADER):
+                safe_headers = []
+                for raw_header in setting:
+                    line = raw_header.encode() if isinstance(raw_header, str) else raw_header
+                    if not isinstance(line, bytes) or any(ch in line for ch in (b"\\r", b"\\n", b"\\0")):
+                        raise ValueError("Invalid raw HTTP header")
+                    name = line.split(b":", 1)[0].split(b";", 1)[0].strip().lower()
+                    if name != b"accept-encoding":
+                        safe_headers.append(line)
+                setting = safe_headers
+            c.setopt(option, setting)
+'''),
     (b'    return req, buffer, header_buffer, q, header_recved, quit_now\n',
      b'''    # StreamRec: after all fingerprint and caller options, disable native
     # content decoding. Reject unsupported transfer codings before body IO.
@@ -132,12 +150,14 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
             pass
 
         def do_GET(self):
-            seen.append((self.path, self.headers.get_all('Accept-Encoding')))
+            seen.append((self.path, self.headers.get_all('Accept-Encoding'), self.headers.get('X-Fixture')))
             route = self.path
             body = payload
-            self.send_response(302 if route == '/redirect' else 206 if route == '/range' else 200)
+            self.send_response(302 if route in ('/redirect', '/redirect-zstd') else 206 if route == '/range' else 200)
             if route == '/redirect':
                 self.send_header('Location', '/plain'); body = b''
+            if route == '/redirect-zstd':
+                self.send_header('Location', '/zstd'); body = b''
             if route == '/range':
                 self.send_header('Content-Range', f'bytes 0-7/{len(payload)}'); body = payload[:8]
             if route in ('/zstd', '/mixed', '/duplicate', '/transfer'):
@@ -188,6 +208,24 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
                     else:
                         raise ValueError('Encoded response accepted: '+route)
                     count += 1
+            # HTTPHEADER is applied after ordinary Headers and impersonation.
+            # Both the conflicting value and curl's empty-header syntax must
+            # be neutralized while preserving unrelated caller headers.
+            for raw in (b'Accept-Encoding: zstd', b'aCcEpT-EnCoDiNg;'):
+                with requests.Session(trust_env=False, curl_options={
+                        CurlOpt.HTTPHEADER:[raw,b'X-Fixture: kept']}) as session:
+                    if session.get(url+'/plain', impersonate='chrome', timeout=3).content != payload:
+                        raise ValueError('Raw header override broke identity response')
+                    if seen[-1][2] != 'kept':
+                        raise ValueError('Unrelated caller header lost')
+                    count += 1
+            with requests.Session(trust_env=False) as session:
+                try:
+                    session.get(url+'/redirect-zstd', timeout=3)
+                except requests.errors.RequestsError:
+                    count += 1
+                else:
+                    raise ValueError('Compressed redirect target accepted')
 
             async def async_check():
                 async with requests.AsyncSession(trust_env=False) as session:
@@ -196,9 +234,17 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
                     try:
                         await session.get(url+'/zstd', timeout=3)
                     except requests.errors.RequestsError:
+                        pass
+                    else:
+                        raise ValueError('Async compressed response accepted')
+                    try:
+                        async with session.stream('GET',url+'/redirect-zstd',timeout=3) as response:
+                            async for _ in response.aiter_content():
+                                raise ValueError('Async encoded stream delivered data')
+                    except requests.errors.RequestsError:
                         return
-                    raise ValueError('Async compressed response accepted')
-            asyncio.run(async_check()); count += 2
+                    raise ValueError('Async compressed redirect accepted')
+            asyncio.run(async_check()); count += 3
             # Exercise the actual pinned executable's request handler, not a
             # substitute Python wrapper, including stream reads and close.
             sys.path.insert(0, yt_dlp)
@@ -211,7 +257,7 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
                         if response.read() != (payload[:8] if route == '/range' else payload):
                             raise ValueError('yt-dlp identity stream failed')
                     count += 1
-                for route in rejected:
+                for route in (*rejected, '/redirect-zstd'):
                     try:
                         with handler.send(Request(url+route)) as response:
                             response.read()
@@ -220,11 +266,13 @@ def probe(yt_dlp='/usr/local/bin/yt-dlp'):
                     else:
                         raise ValueError('yt-dlp accepted compressed response')
                     count += 1
-            if not seen or any(values != ['identity'] for _, values in seen):
+            if not seen or any(values != ['identity'] for _, values, _ in seen):
                 raise ValueError('Unexpected advertised content encoding')
         finally:
             server.shutdown(); thread.join(3)
-    return {'policy':'identity-only-v1','checks':count,'source_sha256':PATCHED_SHA256}
+    if count != POLICY_CHECKS:
+        raise ValueError('Incomplete HTTP identity policy probe')
+    return {'policy':POLICY_NAME,'checks':count,'source_sha256':PATCHED_SHA256}
 
 
 if __name__ == '__main__':

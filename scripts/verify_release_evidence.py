@@ -91,9 +91,16 @@ def validate(row, kind, revision, *, require_native=False, require_signer_native
     if 'curl_content_policy' in row or (require_curl_policy and kind == 'recorder'):
         policy = row.get('curl_content_policy')
         source = files.get('/usr/local/lib/python3.12/site-packages/curl_cffi/requests/utils.py')
+        policy_name = policy.get('policy') if isinstance(policy,dict) else None
+        policies = {
+            'identity-only-v1':(20,'6eca853b7fec5755a0f618abf9f5fc31e206a0c462acc07013bd92438880e432'),
+            'identity-only-v2':(25,'7b714b04eb57dff91057427de87a62de65ac1e1b03aef3e030639945ea019483'),
+        }
         if (kind != 'recorder' or '/app/curl_content_policy.py' not in files or not source
                 or not isinstance(policy, dict) or type(policy.get('checks')) is not int
-                or policy != {'policy':'identity-only-v1','checks':20,'source_sha256':source}):
+                or not isinstance(policy_name,str) or policy_name not in policies
+                or (policy['checks'],source) != policies[policy_name]
+                or policy != {'policy':policy_name,'checks':policies[policy_name][0],'source_sha256':source}):
             raise ValueError('Missing verified curl-cffi decoding policy evidence')
     if 'native_runtime_file_sha256' in row or (require_native and kind != 'signer'):
         native = row.get('native_runtime_file_sha256')

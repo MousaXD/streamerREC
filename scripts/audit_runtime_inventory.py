@@ -456,7 +456,16 @@ def inspect(kind, image, revision, builder=None, *, audit=False):
         report['verified_file_sha256'] = expected
         if 'curl_content_policy.py' in files:
             observation = json.loads(in_image(image, 'python', '-B', '/app/curl_content_policy.py', '--probe'))
-            if observation != {'policy':'identity-only-v1','checks':20,'source_sha256':patched[1].decode()}:
+            # Bind the probe version to the exact reviewed source. Historical
+            # v1 revisions did not declare these constants.
+            name = re.search(rb"^POLICY_NAME = '(identity-only-v[12])'$", policy, re.M)
+            checks = re.search(rb'^POLICY_CHECKS = ([0-9]+)$', policy, re.M)
+            if bool(name) != bool(checks):
+                raise ValueError('Incomplete reviewed curl-cffi probe version')
+            expected_name = name[1].decode() if name else 'identity-only-v1'
+            expected_checks = int(checks[1]) if checks else 20
+            if (expected_checks != {'identity-only-v1':20,'identity-only-v2':25}[expected_name]
+                    or observation != {'policy':expected_name,'checks':expected_checks,'source_sha256':patched[1].decode()}):
                 raise ValueError('Missing successful curl-cffi policy behavior evidence')
             report['curl_content_policy'] = observation
         raw = in_image(image, 'python', '-c', 'import importlib.metadata as m,json; print(json.dumps([(d.metadata["Name"],d.version) for d in m.distributions()]))')

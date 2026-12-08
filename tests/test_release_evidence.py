@@ -111,8 +111,10 @@ class ReleaseEvidenceTests(unittest.TestCase):
             gate.load_bundle(self.reviewed, REVISION, require_curl_policy=True)
         row = report('recorder')
         source = '/usr/local/lib/python3.12/site-packages/curl_cffi/requests/utils.py'
-        row['verified_file_sha256'].update({'/app/curl_content_policy.py':'a'*64, source:'b'*64})
-        row['curl_content_policy'] = {'policy':'identity-only-v1','checks':20,'source_sha256':'b'*64}
+        v1='6eca853b7fec5755a0f618abf9f5fc31e206a0c462acc07013bd92438880e432'
+        v2='7b714b04eb57dff91057427de87a62de65ac1e1b03aef3e030639945ea019483'
+        row['verified_file_sha256'].update({'/app/curl_content_policy.py':'a'*64, source:v1})
+        row['curl_content_policy'] = {'policy':'identity-only-v1','checks':20,'source_sha256':v1}
         self.write(self.reviewed,row);self.write(self.actual,row)
         digest = gate.load_bundle(self.reviewed,REVISION,require_curl_policy=True)[1]
         gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
@@ -123,6 +125,19 @@ class ReleaseEvidenceTests(unittest.TestCase):
             else:del actual['curl_content_policy']
             self.write(self.actual,actual)
             with self.subTest(change=change), self.assertRaisesRegex(ValueError,'decoding policy'):
+                gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
+        row['verified_file_sha256'][source]=v2
+        row['curl_content_policy']={'policy':'identity-only-v2','checks':25,'source_sha256':v2}
+        self.write(self.reviewed,row);self.write(self.actual,row)
+        digest=gate.load_bundle(self.reviewed,REVISION,require_curl_policy=True)[1]
+        gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
+        for name,count,hash_value in (('identity-only-v1',20,v2),('identity-only-v2',20,v2),
+                                     ('identity-only-v2',25,v1),('identity-only-v3',25,v2)):
+            actual=copy.deepcopy(row)
+            actual['verified_file_sha256'][source]=hash_value
+            actual['curl_content_policy']={'policy':name,'checks':count,'source_sha256':hash_value}
+            self.write(self.actual,actual)
+            with self.subTest(name=name,count=count,hash_value=hash_value),self.assertRaisesRegex(ValueError,'decoding policy'):
                 gate.compare(self.reviewed,self.actual,REVISION,digest,require_curl_policy=True)
 
     def test_native_binary_drift_rejected_even_when_versions_unchanged(self):
