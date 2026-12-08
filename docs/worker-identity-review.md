@@ -394,3 +394,46 @@ an external service with genuinely protected monotonic state. Synthetic
 signatures, local journal comparisons and callback timeouts do not establish
 this service or a provider lease. The interface is not wired to production
 deletion, and its results explicitly grant no deletion authorization.
+
+### Prepared restore and staged-removal continuity
+
+A restore now commits a bounded schema-2 removal witness before linking
+the verified output to its public pathname. The witness includes the
+prepared file and parent identities, receipt-set digest, attempt, worker
+ticket and the previous schema-1 witness if present. The prepublication
+worker sample is repeated after durable admission; exact rollback export,
+committed protected row, exclusive pathname and policy are checked before
+linking. A successful link returns the final one-link inode identity rather
+than resampling an arbitrary public name to construct the receipt. Completion
+commits that identity and the new receipt signature together, and checks
+the named output, indexed record and committed/export evidence again after
+asynchronous stage cleanup. An interruption, ambiguous output or failed
+commit leaves a quarantine, not authorization to adopt or delete either
+file. Even a crash before publication can require explicit reconciliation.
+There is no automatic cleanup/adoption of unknown restore stages.
+
+Historical schema-1 restored rows are accepted with their recorded legacy
+three-field post-restore receipt signature and matching parent/path, not
+the pre-removal inode; this does not strengthen that historical signature
+into a five-field observation. New schema-2 rows retain the exact final
+five-field identity. Old binaries do not understand schema 2 and must be
+quiesced; actual-image rollback and review remain necessary.
+
+Linux removal additionally moves the staged name into a fresh private
+exclusive inner directory, using no-replace move, then samples the original
+open inode and both directories before final unlink. Substitution at the
+first predictable private name is retained rather than unlinked. This is
+still sampled: an uncooperative same-UID writer can race the final stat and
+unlink, and ctime changes during a legitimate rename/link. No conditional
+unlink, external lease or automatic stage reconciliation is implied.
+
+Owner locks must remain private regular single-link files at every sampled
+owner check. Committed SQLite guards reject journal-mode drift rather than
+attempting repairs. Channel-limit pruning yields after each attempted durable
+deletion, recomputes eligible records and checks channel identity/limit and
+policy before proceeding, with one in-process owner per channel and an
+initial index-size attempt bound. A transaction or kernel operation can
+still block the event loop; this is not a throughput or absolute elapsed
+time guarantee. Interrupted pruning may require a subsequent capture or
+retention pass. The stronger restore fences also add synchronous bounded
+export and committed-state reads and can refuse on intervening saves.

@@ -3480,7 +3480,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             raise asyncio.CancelledError
 
         if ch_id := rec.get("channel_id"):
-            _prune_channel_recordings(ch_id)
+            await _prune_channel_recordings(ch_id)
 
         # Webhook notification on recording completion
         if rec.get("status") in ("completed", "error"):
@@ -3707,7 +3707,7 @@ def _unlink_verified_name(path,parent_fd,expected,parent_id,require_current):
             raise RuntimeError("Local removal parent changed")
     stage=_removal_stage_name(path)
     media_fd=os.open(path.name,os.O_PATH|os.O_NOFOLLOW,dir_fd=parent_fd)
-    stage_fd=None
+    stage_fd=terminal_fd=None
     try:
         original=os.fstat(media_fd)
         if not stat.S_ISREG(original.st_mode) or original.st_nlink!=1 or _restore_file_identity(original)!=expected:
@@ -3746,19 +3746,58 @@ def _unlink_verified_name(path,parent_fd,expected,parent_id,require_current):
         require_current();stage_current()
         if os.path.lexists(path) or staged_identity()!=moved:
             raise RuntimeError("Local removal pathname changed; reconciliation required")
-        os.unlink(path.name,dir_fd=stage_fd)
+        # Narrow the remaining predictable staged-name substitution window
+        # with a fresh exclusive inner directory. A moved foreign object is
+        # retained, not unlinked. This is still sampled, not conditional unlink.
+        terminal=".unlink-"+uuid.uuid4().hex
+        os.mkdir(terminal,0o700,dir_fd=stage_fd)
+        terminal_fd=os.open(terminal,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=stage_fd)
+        terminal_info=os.fstat(terminal_fd)
+        terminal_id=(terminal_info.st_dev,terminal_info.st_ino)
+        def terminal_current():
+            stage_current()
+            named=os.stat(terminal,dir_fd=stage_fd,follow_symlinks=False)
+            if (not stat.S_ISDIR(named.st_mode) or (named.st_dev,named.st_ino)!=terminal_id
+                    or named.st_uid!=os.getuid() or named.st_mode&0o077):
+                raise RuntimeError("Local final removal directory changed")
+        terminal_current()
+        os.fsync(terminal_fd);os.fsync(stage_fd)
+        require_current();terminal_current()
+        if staged_identity()!=moved or os.path.lexists(path):
+            raise RuntimeError("Local removal pathname changed; reconciliation required")
+        _move_removal_name(stage_fd,path.name,terminal_fd)
+        def final_identity():
+            named=os.stat(path.name,dir_fd=terminal_fd,follow_symlinks=False)
+            opened=os.fstat(media_fd)
+            if (not stat.S_ISREG(named.st_mode) or named.st_nlink!=1
+                    or _restore_file_identity(named)[:4]!=expected[:4]
+                    or _restore_file_identity(named)!=_restore_file_identity(opened)):
+                raise RuntimeError("Local removal staged a different inode; reconciliation required")
+            return _restore_file_identity(opened)
+        terminal_current()
+        final=final_identity()
+        os.fsync(terminal_fd);os.fsync(stage_fd)
+        require_current();terminal_current()
+        if (os.path.lexists(path) or os.path.lexists(path.parent/stage/path.name)
+                or final_identity()!=final):
+            raise RuntimeError("Local removal namespace changed; reconciliation required")
+        os.unlink(path.name,dir_fd=terminal_fd)
         if os.fstat(media_fd).st_nlink!=0:
             raise RuntimeError("Local removal inode still linked; reconciliation required")
-        os.fsync(stage_fd)
-        stage_current()
+        os.fsync(terminal_fd)
+        terminal_current()
         if os.path.lexists(path):
             raise RuntimeError("Local recording path reappeared; reconciliation required")
+        os.rmdir(terminal,dir_fd=stage_fd)
+        os.fsync(stage_fd)
+        stage_current()
         os.rmdir(stage,dir_fd=parent_fd)
         os.fsync(parent_fd)
         parent_current()
         if os.path.lexists(path) or _removal_stage_present(path):
             raise RuntimeError("Local removal namespace changed; reconciliation required")
     finally:
+        if terminal_fd is not None:os.close(terminal_fd)
         if stage_fd is not None:os.close(stage_fd)
         os.close(media_fd)
 
@@ -3886,34 +3925,45 @@ def _unlink_admitted_unmanaged_media(rec,observed,proof):
             path.unlink()
 
 
-def _prune_channel_recordings(ch_id: str):
-    """Enforce max_streams per channel: keep the N newest recordings (never deleting favorites)."""
-    if not _metadata_owner_current() or _maintenance_enabled():
+_channel_pruning=set()
+
+
+async def _prune_channel_recordings(ch_id: str):
+    """Cooperative channel pruning, recomputing eligibility after each yield."""
+    if ch_id in _channel_pruning:
         return
-    ch = channels.get(ch_id)
-    if not ch:
+    ch=channels.get(ch_id)
+    if ch is None:
         return
-    max_s = int(ch.get("max_streams", 0) or 0)
-    if max_s <= 0:
+    max_s=int(ch.get("max_streams",0) or 0)
+    if max_s<=0:
         return
-    # Find all completed/error/archived recordings for this channel, newest first
-    ch_recs = [
-        (rid, r) for rid, r in recordings.items()
-        if r.get("channel_id") == ch_id and r.get("status") in ("completed", "error", "archived")
-    ]
-    ch_recs.sort(key=lambda x: x[1].get("created_at", 0), reverse=True)
-    
-    kept = 0
-    for rid, r in ch_recs:
-        if r.get("is_favorite") or _unmanaged_removal_protected(r) or settings.get("backup_destination") or rid in _backup_busy or _recording_finalizing(rid, r):
-            continue  # Backup-managed media and metadata require explicit removal.
-        kept += 1
-        if kept > max_s:
+    _channel_pruning.add(ch_id)
+    try:
+        attempted=set()
+        # No new capture can make this invocation run without bound.
+        remaining=len(recordings)
+        while remaining>0:
+            if (not _metadata_owner_current() or _maintenance_enabled() or channels.get(ch_id) is not ch
+                    or int(ch.get("max_streams",0) or 0)!=max_s or settings.get("backup_destination")):
+                return
+            eligible=[(rid,r) for rid,r in recordings.items()
+                if r.get("channel_id")==ch_id and r.get("status") in ("completed","error","archived")
+                and not r.get("is_favorite") and not _unmanaged_removal_protected(r)
+                and rid not in _backup_busy and not _recording_finalizing(rid,r)]
+            eligible.sort(key=lambda item:item[1].get("created_at",0),reverse=True)
+            candidate=next(((rid,r) for rid,r in eligible[max_s:] if rid not in attempted),None)
+            if candidate is None:
+                return
+            rid,r=candidate
+            attempted.add(rid);remaining-=1
             try:
                 _remove_unmanaged_media(r)
             except (OSError,ValueError,RuntimeError,TypeError,sqlite3.Error):
-                continue
-
+                pass
+            await asyncio.sleep(.01 if len(attempted)%8==0 else 0)
+    finally:
+        _channel_pruning.discard(ch_id)
 
 
 _RETENTION_SLICE_ATTEMPTS = 8
@@ -5017,9 +5067,25 @@ def _local_path_requires_review(rec):
     review=rec["backup_removal"]
     if not state_store.valid_removal_review(review):
         return True
+    if review["phase"]=="restore_prepared":
+        return True
     if review["phase"]=="restored":
-        # Historical restored witnesses record the pre-removal inode.
-        return False
+        if review["schema"]==2:
+            return _removal_observation(rec,review,historical=True)=="changed"
+        # Legacy restored witnesses retain the old inode. Require the
+        # historical receipt's actual post-restore three-field observation.
+        try:
+            path=_removal_path(rec)
+            if _removal_stage_present(path):return True
+            parent=path.parent.lstat()
+            if str(path)!=review["path"] or [parent.st_dev,parent.st_ino]!=review["parent"]:
+                return True
+            try:info=path.lstat()
+            except FileNotFoundError:return False
+            return (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1
+                    or (rec.get("backup") or {}).get("signature")!=_backup_signature(path))
+        except (OSError,ValueError,TypeError,RuntimeError,KeyError):
+            return True
     observed=_removal_observation(rec,review,historical=review["phase"] in state_store.REMOVAL_TERMINAL)
     if review["phase"] in ("completed","reconciled_absent"):
         return observed!="absent"
@@ -5979,6 +6045,7 @@ def _publish_prepared_restore(prepared, target):
                         or _restore_file_identity(target.lstat()) != _restore_file_identity(final)
                         or _restore_file_identity(os.fstat(media_fd)) != _restore_file_identity(final)):
                     raise RuntimeError("Restore parent or output changed")
+                return _restore_file_identity(final)
             finally:
                 os.close(media_fd)
         finally:
@@ -5999,6 +6066,10 @@ def _publish_prepared_restore(prepared, target):
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
+        if (_restore_file_identity(target.lstat())!=_restore_file_identity(final)
+                or (target.parent.lstat().st_dev,target.parent.lstat().st_ino)!=parent_identity):
+            raise RuntimeError("Restore parent or output changed")
+        return _restore_file_identity(final)
 
 
 def _restore_backup_file(staged, target, ref):
@@ -6715,35 +6786,71 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     and (rec.get("backup_removal") != historical_review
                          or _removal_observation(rec,historical_review,historical=True) != "absent")):
                 raise RuntimeError("Local removal identity changed during restore")
+            # Persist exact prepared output identity before publishing any
+            # public name. A crash or failed commit cannot adopt output by
+            # pathname alone, including legacy backup-only rows.
+            previous=historical_review
+            if isinstance(previous,dict) and previous.get("schema")==2:
+                previous=previous["previous"]
+            witness=dict(schema=2,attempt=token,mode="restore",phase="restore_prepared",
+                         path=str(target),file=list(prepared[1]),parent=list(prepared[2]),
+                         receipt_sha256=_removal_digest(rec),worker=identity,
+                         started=time.time(),previous=deepcopy(previous))
+            with _committed_backup_guard(rec,exclusive_path=True):
+                pass
+            _commit_receipt_state(rec,lambda:rec.update(backup_removal=witness,
+                backup_checksum_required=True),exclusive_path=True)
+            if not _state_export_current or not _metadata_owner_current():
+                raise RuntimeError("Restore admission requires rollback export reconciliation")
+            admission_export=_state_export_proof
+            admitted=deepcopy(witness)
+            admitted_policy=deepcopy(_removal_policy_snapshot())
+            # The durable SQLite/rollback publication can outlast the proof
+            # sampled before admission. Do not publish using that old proof.
+            await _require_worker_proof(identity)
+            check_restore_owner()
+            if (not initial_receipts_current() or rec.get("backup_removal")!=admitted
+                    or rec.get("backup_checksum_required") is not True
+                    or _removal_digest(rec)!=admitted["receipt_sha256"]
+                    or _removal_policy_snapshot()!=admitted_policy):
+                raise RuntimeError("Restore admission changed; reconciliation required")
+            _require_removal_export(rec,admission_export)
+            def require_prepared_output(final):
+                parent=target.parent.lstat()
+                info=target.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1
+                        or _restore_file_identity(info)!=final
+                        or (parent.st_dev,parent.st_ino)!=prepared[2]
+                        or _removal_stage_present(target)):
+                    raise RuntimeError("Verified restore output changed; reconciliation required")
             completion_guard={}
             if _state_owner_check is not None:
                 completion_guard=dict(recording_precondition=_publication_precondition(rec,_state_owner_revision),
-                    backup_policy=deepcopy(_removal_policy_snapshot()),
-                    previous_export=(_state_owner_revision,_state_export_identity()))
+                    backup_policy=deepcopy(_removal_policy_snapshot()))
             with _committed_backup_guard(rec,writer_fence=True,exclusive_path=True):
                 _require_exclusive_removal_name(rec)
-                _publish_prepared_restore(prepared, target)
-            previous_fields = {key: rec[key] for key in ("local_removed_at", "backup_error","backup_checksum_required","backup_removal") if key in rec}
-            if prior_review is not None:
-                rec["backup_removal"] = {**prior_review,"phase":"restored"}
+                if _state_export_identity()!=admission_export[1] or _removal_stage_present(target):
+                    raise RuntimeError("Restore admission changed; reconciliation required")
+                final=_publish_prepared_restore(prepared, target)
+                require_prepared_output(final)
+            require_prepared_output(final)
+            def finish_restore():
+                require_prepared_output(final)
+                rec["backup_removal"]={**witness,"phase":"restored","file":list(final)}
+                rec["backup"]={**ref,"signature":[final[2],final[3],final[1]],"verified_at":time.time()}
+                rec.pop("local_removed_at",None)
+                rec.pop("backup_error",None)
                 rec.pop("backup_checksum_required",None)
-            elif isinstance(historical_review,dict) and historical_review.get("phase") in ("completed","reconciled_absent"):
-                rec["backup_removal"] = {**historical_review,"phase":"restored"}
-            ref["signature"] = _backup_signature(target)
-            rec.pop("local_removed_at", None)
-            rec.pop("backup_error", None)
-            ref["verified_at"] = time.time()
-            if not _save_state_sync(durable=True,**completion_guard):
-                # The verified file is already published and must be retained.
-                # Do not leave uncommitted receipt changes looking durable in
-                # memory. A later library read can observe the local file.
-                ref.clear(); ref.update(expected_ref)
-                for key in ("local_removed_at","backup_error","backup_checksum_required","backup_removal"):
-                    if key in previous_fields: rec[key] = previous_fields[key]
-                    else: rec.pop(key,None)
-                raise RuntimeError("Restored media retained; metadata commit failed")
-            if not _metadata_owner_current():
+            try:
+                _commit_receipt_state(rec,finish_restore,fields=("backup","backup_removal","local_removed_at",
+                    "backup_error","backup_checksum_required"),previous_export=admission_export,**completion_guard)
+            except RuntimeError as exc:
+                raise RuntimeError("Restored media retained; metadata commit failed") from exc
+            require_prepared_output(final)
+            if not _metadata_owner_current() or not _state_export_current:
                 raise RuntimeError("Restored media retained; metadata requires reconciliation")
+            completed_ref=rec["backup"]
+            completed_fields=deepcopy({k:rec[k] for k in _REMOVAL_RECORD_FIELDS if k in rec})
         finally:
             if prepared is not None:
                 _discard_prepared_restore(prepared)
@@ -6752,6 +6859,13 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                     await call_backup("discard_stage", timeout=30, token=token)
                 except RuntimeError:
                     pass
+        # Worker cleanup awaits outside the publication fence. It must not
+        # allow success for a detached record, changed receipt or reused path.
+        if (recordings.get(rid) is not rec or rec.get("backup") is not completed_ref
+                or {k:rec[k] for k in _REMOVAL_RECORD_FIELDS if k in rec}!=completed_fields):
+            raise RuntimeError("Restored recording evidence changed; reconciliation required")
+        require_prepared_output(final)
+        _require_removal_export(rec,_state_export_proof)
         return
     fast = action == "sync" and quick_mode
     if action == "sync" and ref and (fast or settings.get("backup_legacy_nested_destination")) and (location := _backup_receipt_location(ref)):

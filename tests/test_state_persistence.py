@@ -68,6 +68,23 @@ except RuntimeError:
             self.assertIn(b'Another application owns',child.stderr)
         self.assertEqual(lock.read_bytes(),b'foreign')
 
+    @unittest.skipUnless(main.os.name=='posix','POSIX owner permissions')
+    def test_owner_refuses_permission_drift_on_held_lock(self):
+        with state_store.application_owner(self.path) as owner:
+            lock=self.path.with_suffix('.sqlite3.owner')
+            lock.chmod(0o666)
+            with self.assertRaises(state_store.OwnerConflict):owner()
+
+    def test_committed_writer_guard_rejects_changed_journal_mode(self):
+        import sqlite3
+        saved=state_store.save(self.path,self.snapshot)
+        with sqlite3.connect(self.path.with_suffix('.sqlite3')) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone(),('wal',))
+        with self.assertRaises(state_store.SnapshotConflict):
+            with state_store.recording_snapshot_guard(self.path,'r',{'id':'r'},saved=saved,
+                    field_names=('id',),writer_fence=True):
+                self.fail('writer fence accepted WAL mode')
+
     @unittest.skipUnless(main.os.name=='posix','POSIX database inode replacement')
     def test_owner_rejects_same_revision_database_replacement(self):
         state_store.save(self.path,self.snapshot)

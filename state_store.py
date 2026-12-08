@@ -217,7 +217,8 @@ def application_owner(state_file):
                 if (not stat.S_ISREG(named.st_mode) or named.st_nlink != 1
                         or identity(named) != identity(opened)
                         or identity(live) != identity(opened)
-                        or identity(current) != identity(parent)):
+                        or identity(current) != identity(parent)
+                        or (os.name=='posix' and (named.st_uid!=os.getuid() or named.st_mode&0o077))):
                     raise OwnerConflict('Metadata owner lock changed')
                 check_database()
             except OSError:
@@ -427,6 +428,8 @@ def _committed_snapshot(state_file, saved, *, timeout=5, writer_fence=False):
         # Hold a reserved SQLite writer lock across the short irreversible
         # local namespace operation; never create a missing database.
         db.execute('BEGIN IMMEDIATE' if writer_fence else 'BEGIN')
+        if db.execute('PRAGMA journal_mode').fetchone()!=('delete',):
+            raise SnapshotConflict('Committed metadata journal mode changed')
         _require_safe_schema(db)
         if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (saved,):
             raise SnapshotConflict('Snapshot revision changed before export')
@@ -634,12 +637,23 @@ REMOVAL_TERMINAL = ('completed','reconciled_present','reconciled_absent','restor
 def valid_removal_review(review):
     """Validate the bounded local observation, not its authorization."""
     try:
-        if (not isinstance(review,dict) or set(review) != {'schema','attempt','mode','phase','path',
-                'file','parent','receipt_sha256','worker','started'}
-                or type(review['schema']) is not int or review['schema'] != 1
-                or review['mode'] not in ('full','quick')
-                or review['phase'] not in REMOVAL_ACTIVE+REMOVAL_TERMINAL
-                or not isinstance(review['attempt'],str) or not re.fullmatch(r'[0-9a-f]{32}',review['attempt'])
+        base={'schema','attempt','mode','phase','path','file','parent','receipt_sha256','worker','started'}
+        if not isinstance(review,dict) or type(review.get('schema')) is not int:
+            return False
+        if review['schema']==1:
+            if set(review)!=base or review['mode'] not in ('full','quick') or review['phase'] not in REMOVAL_ACTIVE+REMOVAL_TERMINAL:
+                return False
+        elif review['schema']==2:
+            if (set(review)!=base|{'previous'} or review['mode']!='restore'
+                    or review['phase'] not in ('restore_prepared','restored')):
+                return False
+            previous=review['previous']
+            if previous is not None and (not isinstance(previous,dict) or previous.get('schema')!=1
+                    or not valid_removal_review(previous)):
+                return False
+        else:
+            return False
+        if (not isinstance(review['attempt'],str) or not re.fullmatch(r'[0-9a-f]{32}',review['attempt'])
                 or not isinstance(review['receipt_sha256'],str) or not re.fullmatch(r'[0-9a-f]{64}',review['receipt_sha256'])
                 or not isinstance(review['file'],list) or len(review['file']) != 5
                 or not isinstance(review['parent'],list) or len(review['parent']) != 2
