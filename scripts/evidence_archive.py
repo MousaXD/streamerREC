@@ -141,7 +141,7 @@ def private_file(info):
                      and not info.st_mode & 0o077 and info.st_nlink == 1)
 
 
-def publish(root, context, parts, remaining):
+def publish(root, context, parts, remaining, *, with_identity=False):
     """One no-replace publication, with file and directory durability fences.
 
     Any error after linking is ambiguous: retain the file, report no success.
@@ -185,6 +185,7 @@ def publish(root, context, parts, remaining):
             evidence.require(retained == raw and identity(observed) == identity(info))
             current()
             remaining()
+            published_identity=archive_identity(fd,observed)
         finally:
             if owns_temp and created is not None:
                 # Do not remove a substituted name even on a failed attempt.
@@ -195,7 +196,21 @@ def publish(root, context, parts, remaining):
                         os.unlink(temporary, dir_fd=fd)
                 except FileNotFoundError:
                     pass
-    return {'name': name, 'sha256': checksum, 'context': dict(context)}
+    result={'name': name, 'sha256': checksum, 'context': dict(context)}
+    return (result,published_identity) if with_identity else result
+
+
+def archive_identity(fd, info):
+    return (identity(os.fstat(fd)),identity(info),info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def require_archive_identity(path, expected_identity):
+    path=Path(path).absolute()
+    with directory(path.parent) as (fd,current):
+        info=os.stat(path.name,dir_fd=fd,follow_symlinks=False)
+        private_file(info)
+        evidence.require(archive_identity(fd,info)==expected_identity)
+        current()
 
 
 def read_pinned(fd, name):
@@ -213,12 +228,12 @@ def read_pinned(fd, name):
         return raw, final
 
 
-def read_archive(path):
+def read_archive(path, *, with_identity=False):
     path = Path(path).absolute()
     with directory(path.parent) as (fd, current):
-        raw, _ = read_pinned(fd, path.name)
+        raw, info = read_pinned(fd, path.name)
         current()
-        return raw
+        return (raw,archive_identity(fd,info)) if with_identity else raw
 
 
 def checkpoint_bytes(context, archive_sha256):
@@ -296,7 +311,7 @@ def verify_historical_ack(statement, acknowledgement, *, authority_key,
 
 
 def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
-                       authority_key=None, authority_fingerprint=None, purpose='lookup'):
+                       authority_key=None, authority_fingerprint=None, purpose='lookup', expected_identity=None):
     """Check exact bytes around a bounded, independently trusted callback.
 
     Optional separately pinned Ed25519 authority must sign a fresh nonce;
@@ -308,6 +323,7 @@ def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
     path=Path(path).absolute()
     with directory(path.parent) as (fd,current):
         raw, before = read_pinned(fd,path.name)
+        evidence.require(expected_identity is None or archive_identity(fd,before)==expected_identity)
         evidence.require(hmac.compare_digest(digest(raw), archive_sha256))
         retained_context, parts = decode(raw)
         evidence.require(retained_context == context)
@@ -340,8 +356,35 @@ def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
         return ack
 
 
+def verify_historical_claim(context, acknowledgement, *, authority_key, authority_fingerprint,
+                            expected_nonce, expected_transport_fingerprint, timeout=5):
+    """Verify the original signed issuance/claim, not fresh authority state."""
+    from scripts.upload_evidence_session import final_claim_message
+    validate_context(context)
+    evidence.require(all(isinstance(pin,str) and evidence.SHA.fullmatch(pin) is not None
+                         for pin in (authority_fingerprint,expected_transport_fingerprint,expected_nonce))
+                     and len({authority_fingerprint,expected_transport_fingerprint,
+                              context['manifest_fingerprint'],context['observation_fingerprint']})==4)
+    commitment='v4:'+evidence.scoped_receipt_commitment(context['receipt_sha256'],context['scope_sha256'])[3:]+':'+authority_fingerprint
+    expected={k:context[k] for k in ('challenge','manifest_fingerprint','observation_fingerprint','issued','expires')}
+    expected.update(commitment=commitment,authority_fingerprint=authority_fingerprint,nonce=expected_nonce)
+    evidence.require(isinstance(acknowledgement,dict) and set(acknowledgement)==set(expected)|{'signature'}
+                     and all(type(acknowledgement[k]) is type(v) and acknowledgement[k]==v for k,v in expected.items()))
+    signature=acknowledgement['signature']
+    evidence.require(type(signature) is str and len(signature)==128
+                     and all(c in '0123456789abcdef' for c in signature))
+    key=evidence.verified_key(Path(authority_key),authority_fingerprint)
+    evidence.verify_signature(key,bytes.fromhex(signature),
+        final_claim_message(context['challenge'],commitment,context['manifest_fingerprint'],
+                            context['observation_fingerprint'],context['issued'],context['expires'],expected_nonce),
+        timeout=timeout)
+    return {'comparison':'historical_signed_claim_verified','freshness':'not_established',
+            'cloud_durability':'unknown','deletion_authorized':False}
+
+
 def review(path, *, expected_sha256, expected_context, timeout=300, check_final=None,
-           authority_key=None, authority_fingerprint=None):
+           authority_key=None, authority_fingerprint=None, claim_ack=None,
+           claim_authority_key=None, claim_authority_fingerprint=None, expected_claim_nonce=None):
     """Recheck historical signed statements against independently retained pins.
 
     This does not consume a challenge again or establish present-day freshness.
@@ -352,6 +395,9 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
     evidence.require(type(timeout) is int and 1 <= timeout <= 3600)
     evidence.require((authority_key is None) == (authority_fingerprint is None)
                      and (authority_key is None or callable(check_final)))
+    claim_requested=any(v is not None for v in (claim_ack,claim_authority_key,claim_authority_fingerprint,expected_claim_nonce))
+    evidence.require(not claim_requested or all(v is not None for v in
+        (claim_ack,claim_authority_key,claim_authority_fingerprint,expected_claim_nonce)))
     deadline = time.monotonic() + timeout
     def remaining():
         left = deadline - time.monotonic()
@@ -359,7 +405,7 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
         return min(5, left)
     validate_context(expected_context)
     evidence.require(isinstance(expected_sha256, str) and evidence.SHA.fullmatch(expected_sha256) is not None)
-    raw = read_archive(path)
+    raw, opened_identity = read_archive(path,with_identity=True)
     evidence.require(hmac.compare_digest(digest(raw), expected_sha256))
     context, parts = decode(raw)
     evidence.require(context == expected_context)
@@ -367,6 +413,11 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
                      and digest(parts['scope']) == context['scope_sha256'])
     scope = evidence.strict_json(parts['scope'])
     evidence.require(isinstance(scope, dict) and scope.get('schema') == 4)
+    if claim_requested:
+        evidence.validate_scope(scope,context['receipt_sha256'])
+        verify_historical_claim(context,claim_ack,authority_key=claim_authority_key,
+            authority_fingerprint=claim_authority_fingerprint,expected_nonce=expected_claim_nonce,
+            expected_transport_fingerprint=scope['transport_key_sha256'],timeout=remaining())
     with materialize(parts, remaining) as paths:
         result = evidence.compare_authenticated(paths['receipt'], paths['manifest'], paths['observation'],
             challenge=context['challenge'], manifest_key=paths['manifest_key'],
@@ -379,10 +430,15 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
     remaining()
     reviewed = {**result, 'comparison': 'historical_signed_statements_verified',
                 'freshness': 'not_established', 'archive_sha256': expected_sha256}
+    if claim_requested:
+        reviewed['claim_checkpoint']='historical_signed_claim_verified'
     if check_final is not None:
         ack = confirm_checkpoint(path, context, expected_sha256, check_final, remaining,
-                                 authority_key=authority_key, authority_fingerprint=authority_fingerprint)
+                                 authority_key=authority_key, authority_fingerprint=authority_fingerprint,
+                                 expected_identity=opened_identity)
         reviewed['archive_checkpoint'] = 'adapter_confirmed' if ack is None else 'signed_lookup_verified'
         if ack is not None:
             reviewed['checkpoint_ack'] = ack
+    require_archive_identity(path,opened_identity)
+    remaining()
     return reviewed

@@ -429,6 +429,18 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         self.assertFalse(reviewed['deletion_authorized'])
         self.assertEqual(reviewed['cloud_durability'],'unknown')
         self.assertEqual(reviewed['objects'],5)
+        historical_claim=dict(claim_ack=claim_ack,claim_authority_key=authority_public,
+                              claim_authority_fingerprint=authority_pin,expected_claim_nonce=claim_ack['nonce'])
+        checked_claim=archive.review(retained,**trusted,**historical_claim)
+        self.assertEqual(checked_claim['claim_checkpoint'],'historical_signed_claim_verified')
+        self.assertFalse(checked_claim['deletion_authorized'])
+        for change in ({'expected_claim_nonce':'0'*64},{'claim_authority_fingerprint':'0'*64},
+                       {'claim_ack':{**claim_ack,'commitment':'v4:'+'0'*64+':'+authority_pin}},
+                       {'claim_ack':{**claim_ack,'issued':True}},
+                       {'claim_ack':{**claim_ack,'signature':'0'*128}}):
+            with self.subTest(change=next(iter(change))),patch.object(evidence,'compare_authenticated') as verify:
+                with self.assertRaises(ValueError):archive.review(retained,**trusted,**{**historical_claim,**change})
+                verify.assert_not_called()
         acknowledgements=[]
         def signed_lookup(statement,*,nonce,purpose,timeout):
             self.assertEqual(purpose,'lookup')
@@ -568,6 +580,12 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         next_trust=dict(authority_key=next_public,authority_fingerprint=next_pin)
         self.assertEqual(archive.review(retained,**trusted,check_final=rotated_lookup,**next_trust)['checkpoint_ack']['authority_fingerprint'],next_pin)
         self.assertEqual(archive.review(second,**second_trust,check_final=rotated_lookup,**next_trust)['archive_checkpoint'],'signed_lookup_verified')
+        reviewed_old_claim=archive.review(retained,**trusted,check_final=rotated_lookup,
+                                          **next_trust,**historical_claim)
+        self.assertEqual(reviewed_old_claim['claim_checkpoint'],'historical_signed_claim_verified')
+        self.assertEqual(reviewed_old_claim['checkpoint_ack']['authority_fingerprint'],next_pin)
+        with self.assertRaises(ValueError):
+            archive.review(second,**second_trust,**historical_claim)
         with self.assertRaises(ValueError):
             archive.review(retained,**trusted,check_final=rotated_lookup,**trust_authority)
         self.assertFalse(archive.verify_historical_ack(historical_statement,completion_ack,**historical_ack_args)['deletion_authorized'])

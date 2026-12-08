@@ -204,6 +204,35 @@ class ArchivePublicationTests(unittest.TestCase):
             archive.confirm_checkpoint(self.path,self.ctx,publication['sha256'],substitute,lambda:5)
         self.assertEqual(self.path.read_bytes(),raw)
 
+    def test_published_identity_binds_later_completion_admission(self):
+        publication,opened=archive.publish(self.root,self.ctx,self.parts,lambda:5,with_identity=True)
+        raw=self.path.read_bytes()
+        clone=self.root/'copy';clone.write_bytes(raw);clone.chmod(0o600);clone.replace(self.path)
+        from unittest.mock import Mock
+        adapter=Mock(return_value=True)
+        with self.assertRaises(ValueError):
+            archive.confirm_checkpoint(self.path,self.ctx,publication['sha256'],adapter,lambda:5,
+                                       expected_identity=opened,purpose='retain')
+        adapter.assert_not_called()
+        with self.assertRaises(ValueError):archive.require_archive_identity(self.path,opened)
+
+    def test_review_rejects_replaced_archive_between_verification_and_lookup(self):
+        from unittest.mock import Mock
+        parts={**self.parts,'receipt':b'{}','scope':b'{"schema":4}'}
+        ctx={**self.ctx,'receipt_sha256':archive.digest(parts['receipt']),
+             'scope_sha256':archive.digest(parts['scope'])}
+        result=archive.publish(self.root,ctx,parts,lambda:5)
+        raw=self.path.read_bytes()
+        def verify(*args,**kwargs):
+            clone=self.root/'clone';clone.write_bytes(raw);clone.chmod(0o600);clone.replace(self.path)
+            return {'cloud_durability':'unknown','deletion_authorized':False}
+        lookup=Mock(return_value=True)
+        with patch.object(evidence,'compare_authenticated',side_effect=verify):
+            with self.assertRaises(ValueError):
+                archive.review(self.path,expected_sha256=result['sha256'],expected_context=ctx,check_final=lookup)
+        lookup.assert_not_called()
+        self.assertEqual(self.path.read_bytes(),raw)
+
     def test_crash_between_file_sync_and_link_or_link_and_cleanup(self):
         script="""
 import os,sys

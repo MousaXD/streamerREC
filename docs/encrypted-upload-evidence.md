@@ -621,3 +621,27 @@ authority must enforce its own monotonic claim state, deadlines, key
 custody and authenticated transport. No real provider or external authority
 has been installed; signature validity is not cloud durability, provider
 authentication or deletion authorization.
+
+### Historical claim review and publication continuity
+
+The library review interface optionally accepts claim_ack,
+claim_authority_key, claim_authority_fingerprint and expected_claim_nonce
+together. It reconstructs the original v4 issuance commitment from the
+independently retained context, requires the exact original issued tuple,
+nonce and four distinct pins (including the transport pin from scope 4),
+and verifies the original Ed25519 signature. Historical verification can
+be combined with a fresh completion lookup under a separately approved
+rotated authority key. Missing/mixed claim arguments, changed commitments
+and cross-challenge acknowledgements fail closed. No old claim is consumed
+again; the archive/transcript bytes and historical signature domains are
+unchanged. Keep the original acknowledgement, pin, nonce and expected
+context independently; an archive cannot authorize its own trust inputs.
+
+A consume call carries the private file/directory identity sampled at
+publication through cleanup, optional completion acknowledgement and return.
+Review carries the sampled identity from the original exact-byte read
+through verification, optional lookup and return. Byte-identical replacement
+between stages is refused, not merely replacement during an acknowledgement
+callback. These process-local stamps are not permanent custody evidence.
+No real provider authentication, protected monotonic authority, cloud
+durability or deletion authorization is established.

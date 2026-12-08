@@ -241,6 +241,7 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
                      and (authority_key is None or callable(retain_final)))
     # Snapshot AFTER the local claim, so malformed or unreadable retained
     # inputs still consume the attempt. Only scope 4 supports this extension.
+    publication_identity=None
     with ExitStack() as stack:
         parts = None
         if archive_dir is not None:
@@ -299,17 +300,20 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
                            scope_sha256=scope_digest, manifest_fingerprint=manifest_pin,
                            observation_fingerprint=observation_pin, issued=issued,
                            expires=expires, verified_at=current)
-            result = {**result, 'archive': archive.publish(archive_dir, context, parts, remaining)}
+            publication, publication_identity=archive.publish(archive_dir,context,parts,remaining,with_identity=True)
+            result={**result,'archive':publication}
     remaining()
     if retain_final is not None:
         publication = result['archive']
         ack = archive.confirm_checkpoint(Path(archive_dir) / publication['name'], publication['context'],
                                          publication['sha256'], retain_final, remaining,
                                          authority_key=authority_key, authority_fingerprint=authority_fingerprint,
-                                         purpose='retain')
+                                         purpose='retain',expected_identity=publication_identity)
         result['archive_checkpoint'] = 'adapter_acknowledged' if ack is None else 'signed_completion_verified'
         if ack is not None:
             result['checkpoint_ack'] = ack
+    if publication_identity is not None:
+        archive.require_archive_identity(Path(archive_dir)/result['archive']['name'],publication_identity)
     remaining()
     evidence.require(_ledger_identity(path)==identity)
     if claim_ack is not None:
