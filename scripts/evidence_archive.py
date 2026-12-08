@@ -4,7 +4,7 @@ Retain exact verified bytes, not a new backup receipt or provider attestation.
 A historical review is deliberately not a new session claim or freshness proof.
 Only the caller's independently retained context and digest anchor that review.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import hmac
 import json
@@ -141,7 +141,7 @@ def private_file(info):
                      and not info.st_mode & 0o077 and info.st_nlink == 1)
 
 
-def publish(root, context, parts, remaining, *, with_identity=False):
+def publish(root, context, parts, remaining, *, with_identity=False, publication_guard=None):
     """One no-replace publication, with file and directory durability fences.
 
     Any error after linking is ambiguous: retain the file, report no success.
@@ -165,27 +165,28 @@ def publish(root, context, parts, remaining, *, with_identity=False):
                 info = os.fstat(stream.fileno())
                 private_file(info)
                 evidence.require(info.st_size == len(raw))
-            remaining()
-            current()
-            evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == identity(info))
-            os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == created)
-            os.unlink(temporary, dir_fd=fd)
-            owns_temp = False
-            os.fsync(fd)
-            current()
-            final = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            private_file(final)
-            evidence.require(identity(final) == identity(info) and final.st_size == len(raw)
-                             and final.st_mtime_ns == info.st_mtime_ns)
-            # Re-read the exact bounded public inode. Link/unlink legitimately
-            # changes ctime, but replacement or modified bytes cannot be
-            # acknowledged as the snapshot we verified.
-            retained, observed = read_pinned(fd, name)
-            evidence.require(retained == raw and identity(observed) == identity(info))
-            current()
-            remaining()
-            published_identity=archive_identity(fd,observed)
+            with (publication_guard() if publication_guard is not None else nullcontext()):
+                remaining()
+                current()
+                evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == identity(info))
+                os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == created)
+                os.unlink(temporary, dir_fd=fd)
+                owns_temp = False
+                os.fsync(fd)
+                current()
+                final = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                private_file(final)
+                evidence.require(identity(final) == identity(info) and final.st_size == len(raw)
+                                 and final.st_mtime_ns == info.st_mtime_ns)
+                # Re-read the exact bounded public inode. Link/unlink legitimately
+                # changes ctime, but replacement or modified bytes cannot be
+                # acknowledged as the snapshot we verified.
+                retained, observed = read_pinned(fd, name)
+                evidence.require(retained == raw and identity(observed) == identity(info))
+                current()
+                remaining()
+                published_identity=archive_identity(fd,observed)
         finally:
             if owns_temp and created is not None:
                 # Do not remove a substituted name even on a failed attempt.
@@ -473,3 +474,28 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
     require_archive_identity(path,opened_identity)
     remaining()
     return reviewed
+
+
+def review_checkpoint(path, statement, *, expected_schema, check_final, authority_key, authority_fingerprint,
+                      claim_authority_key=None, claim_authority_fingerprint=None, expected_claim_nonce=None,
+                      timeout=300):
+    """Recover from independently retained exact checkpoint bytes and policy.
+
+    The caller must establish the required schema and trusted pins independently.
+    A fresh signed lookup of these exact bytes is mandatory. This API neither
+    establishes current provider durability nor grants deletion authority.
+    """
+    parsed=parse_checkpoint(statement)
+    evidence.require(type(expected_schema) is int and expected_schema in (1,2)
+                     and parsed['schema']==expected_schema and callable(check_final)
+                     and authority_key is not None and authority_fingerprint is not None)
+    pins=(claim_authority_key,claim_authority_fingerprint,expected_claim_nonce)
+    evidence.require(all(v is not None for v in pins) if expected_schema==2 else all(v is None for v in pins))
+    def lookup(exact, *, nonce, purpose, timeout):
+        evidence.require(hmac.compare_digest(exact,statement) and purpose=='lookup')
+        return check_final(exact,nonce=nonce,purpose=purpose,timeout=timeout)
+    result=review(path,expected_sha256=parsed['archive_sha256'],expected_context=parsed['context'],
+                  timeout=timeout,check_final=lookup,authority_key=authority_key,authority_fingerprint=authority_fingerprint,
+                  claim_ack=parsed.get('claim_ack'),claim_authority_key=claim_authority_key,
+                  claim_authority_fingerprint=claim_authority_fingerprint,expected_claim_nonce=expected_claim_nonce)
+    return {**result,'checkpoint_statement_sha256':digest(statement)}

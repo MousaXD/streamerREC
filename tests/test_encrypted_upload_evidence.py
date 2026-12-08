@@ -388,7 +388,23 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             self.assertEqual(purpose,'retain')
             self.assertTrue(retain_final(statement,timeout=timeout))
             return sign('checkpoint',archive.checkpoint_ack_message(statement,nonce,purpose=purpose),timeout=timeout)
-        result=consume(archive_dir=destination,retain_final=signed_retain,**trust_authority)
+        # A competing SQLite writer cannot revoke consumption in the short
+        # durable publication window. The independent callback is not locked.
+        real_link=archive.os.link; attempted=[]
+        def competing_link(src,dst,*args,**kwargs):
+            if dst==challenge+'.srev':
+                attempted.append(dst)
+                with sqlite3.connect(ledger,timeout=.02) as db:
+                    with self.assertRaisesRegex(sqlite3.OperationalError,'locked'):
+                        db.execute('UPDATE sessions SET consumed=0 WHERE challenge=?',(challenge,))
+            return real_link(src,dst,*args,**kwargs)
+        def unlocked_retain(statement,*,nonce,purpose,timeout):
+            with sqlite3.connect(ledger,timeout=.02) as db:
+                db.execute('BEGIN IMMEDIATE');db.rollback()
+            return signed_retain(statement,nonce=nonce,purpose=purpose,timeout=timeout)
+        with patch.object(archive.os,'link',side_effect=competing_link):
+            result=consume(archive_dir=destination,retain_final=unlocked_retain,**trust_authority)
+        self.assertEqual(attempted,[challenge+'.srev'])
         claim_ack=result.pop('claim_ack')
         self.assertEqual(claim_ack['authority_fingerprint'],authority_pin)
         self.assertEqual(claim_ack['commitment'],issued_commitment)
@@ -654,6 +670,21 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             return sign('checkpoint-next',archive.checkpoint_ack_message(statement,nonce,purpose=purpose),timeout=timeout) if recorded==(statement,) else b''
         reviewed=archive.review(third,**restored,check_final=bound_lookup,**next_trust)
         self.assertEqual(reviewed['completion_statement_schema'],2)
+        exact_trust=dict(expected_schema=2,check_final=bound_lookup,**next_trust,
+                         claim_authority_key=next_public,claim_authority_fingerprint=next_pin,
+                         expected_claim_nonce=original['nonce'])
+        exact=archive.review_checkpoint(third,committed,**exact_trust)
+        self.assertEqual(exact['checkpoint_statement_sha256'],archive.digest(committed))
+        self.assertEqual(exact['completion_statement_schema'],2)
+        downgrade=archive.checkpoint_bytes(bound['context'],bound['archive_sha256'])
+        with patch.object(evidence,'compare_authenticated') as verify:
+            for statement,change in ((downgrade,{}),(committed,{'expected_schema':1}),
+                                     (committed,{'claim_authority_key':None}),
+                                     (committed,{'expected_claim_nonce':'0'*64})):
+                with self.assertRaises(ValueError):archive.review_checkpoint(third,statement,**{**exact_trust,**change})
+            verify.assert_not_called()
+        self.assertEqual(archive.review_checkpoint(retained,historical_statement,expected_schema=1,
+            check_final=rotated_lookup,**next_trust)['checkpoint_statement_sha256'],archive.digest(historical_statement))
         self.assertEqual(reviewed['claim_checkpoint'],'historical_signed_claim_verified')
         self.assertFalse(reviewed['deletion_authorized'])
         self.assertEqual(reviewed['cloud_durability'],'unknown')

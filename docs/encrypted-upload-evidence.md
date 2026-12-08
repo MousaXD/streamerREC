@@ -693,3 +693,19 @@ statement, reopen, wrong nonce, downgrade refusal and replayed ledger.
 Its SQLite authority is synthetic, not nonrollbackable custody. The
 archive remains evidence only: cloud durability unknown, freshness not
 established by historical review, deletion_authorized false.
+
+### Exact checkpoint recovery and local publication fence
+
+The consumed ledger tuple is sampled under a short SQLite writer fence spanning
+final no-replace archive link, directory synchronization and exact-byte reread.
+Staging precedes the fence; independent authority callbacks follow it. Neither
+SQLite nor this fence supplies independent rollback resistance. Failure after
+link remains ambiguous and retains the archive for review.
+
+The library's review_checkpoint entry point accepts independently retained
+canonical checkpoint bytes and an explicitly selected schema. It requires a
+fresh signed lookup of those exact bytes, with independently supplied original
+claim key, fingerprint and nonce for v2, and returns the statement digest.
+Historical v1 remains supported explicitly; callers expecting v2 must not
+infer policy from an untrusted archive. No provider durability, freshness of
+the original upload or deletion authorization is established by historical review.

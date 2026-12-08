@@ -95,18 +95,20 @@ def ledger(path, *, create=False):
         db.close()
 
 
-def _require_session_row(path, identity, challenge, expected, remaining):
+@contextmanager
+def _session_row_guard(path, identity, challenge, expected, remaining, *, writer_fence=False):
     """Sample the exact durable tuple, not only its pathname/inode.
 
-    Reopening read-only avoids creating a replacement database. This does
+    Reopening an existing database without CREATE avoids creating a replacement. This does
     not make a locally writable ledger rollback-resistant across calls.
     """
     timeout=remaining()
     evidence.require(_ledger_identity(path)==identity)
-    db=sqlite3.connect(Path(path).absolute().as_uri()+'?mode=ro',uri=True,timeout=min(3,timeout))
+    mode='rw' if writer_fence else 'ro'
+    db=sqlite3.connect(Path(path).absolute().as_uri()+'?mode='+mode,uri=True,timeout=min(3,timeout))
     try:
         evidence.require(_ledger_identity(path)==identity)
-        db.execute('BEGIN')
+        db.execute('BEGIN IMMEDIATE' if writer_fence else 'BEGIN')
         evidence.require(db.execute('PRAGMA application_id').fetchone()==(APPLICATION_ID,)
                          and db.execute('PRAGMA user_version').fetchone()==(1,))
         row=db.execute('SELECT receipt,manifest_pin,observation_pin,issued,expires,consumed '
@@ -114,9 +116,17 @@ def _require_session_row(path, identity, challenge, expected, remaining):
         evidence.require(row is not None and len(row)==len(expected)
                          and all(type(a) is type(b) and a==b for a,b in zip(row,expected)))
         evidence.require(_ledger_identity(path)==identity)
+        remaining()
+        yield
+        evidence.require(_ledger_identity(path)==identity)
+        remaining()
     finally:
         db.close()
-    remaining()
+
+
+def _require_session_row(path, identity, challenge, expected, remaining):
+    with _session_row_guard(path,identity,challenge,expected,remaining):
+        pass
 
 
 def final_claim_message(challenge, commitment, manifest_pin, observation_pin, issued, expires, nonce):
@@ -337,7 +347,10 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
                            scope_sha256=scope_digest, manifest_fingerprint=manifest_pin,
                            observation_fingerprint=observation_pin, issued=issued,
                            expires=expires, verified_at=current)
-            publication, publication_identity=archive.publish(archive_dir,context,parts,remaining,with_identity=True)
+            # Hold only a short local SQLite writer fence at the final
+            # publication boundary; never across independent authority calls.
+            publication, publication_identity=archive.publish(archive_dir,context,parts,remaining,with_identity=True,
+                publication_guard=lambda:_session_row_guard(path,identity,challenge,consumed,remaining,writer_fence=True))
             result={**result,'archive':publication}
     require_claim()
     if retain_final is not None:
