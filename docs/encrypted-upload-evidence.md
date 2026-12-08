@@ -528,3 +528,42 @@ against authority rollback. Neither callback proves provider authentication,
 protected custody, real encryption or cloud durability. Both historical modes
 still report no freshness or deletion authorization. These optional interfaces
 do not change the archive format, receipt format or backup layout.
+
+
+### Optional signed completion acknowledgements
+
+The completion and historical lookup APIs also accept a pair
+`authority_key` (44-byte DER Ed25519 public-key file) and
+`authority_fingerprint` (independently provisioned SHA-256 pin). Both
+are required together, along with the applicable callback. The key must
+differ from the three archive signing keys. The existing boolean callback
+contract is retained when neither parameter is supplied; it is not
+cryptographically authenticated by this library.
+
+In signed mode the callback receives the same exact checkpoint statement,
+plus keyword arguments `nonce` (a fresh 32-byte random value in lowercase
+hex), `purpose` (retain or lookup), and bounded `timeout`. It must return
+a detached 64-byte Ed25519 signature, not a boolean or hex string, over
+`checkpoint_ack_message(statement, nonce, purpose=purpose)`. This message
+uses the ASCII domain StreamRec evidence checkpoint acknowledgement v1,
+NUL, the ASCII purpose, NUL, raw nonce and SHA-256 of the exact statement.
+The verifier pins the key bytes before the call, checks signature and
+elapsed budget and rereads the archive after it. A retained completion
+signature, previous lookup response or signature for the other purpose
+cannot satisfy a fresh lookup.
+
+Successful signed calls report signed_completion_verified or
+signed_lookup_verified, and return checkpoint_ack with authority pin,
+purpose, nonce and signature hex. Retain that acknowledgement and exact
+checkpoint separately if needed for historical audit; no change to archive
+framing or receipt schema. It is not added to the archive whose hash it
+signs. Historical re-verification still uses the original archive pins,
+with an externally authorized currently trusted lookup key. Authority key
+rotation policy, authenticated issuance, protected custody, immutable
+authority state, reliable time and actual provider authentication remain
+the responsibility of separately controlled infrastructure. The signature
+authenticates the exact fresh response, not the truth of the authority's
+database, its resistance to rollback, or provider durability. The
+synthetic authority fixture uses a fourth real signing key and explicitly
+rejects replay, cross-purpose signatures, evidence-key substitution and
+absent authority records. No production authority is installed.

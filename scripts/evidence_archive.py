@@ -238,25 +238,57 @@ def checkpoint_bytes(context, archive_sha256):
             json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('ascii'))
 
 
-def confirm_checkpoint(path, context, archive_sha256, adapter, remaining):
-    """Check exact bytes around a bounded, independently trusted callback."""
-    evidence.require(callable(adapter))
+def checkpoint_ack_message(statement, nonce, *, purpose):
+    """Domain-separate completion from historical lookup and bind a fresh nonce."""
+    evidence.require(isinstance(statement, bytes) and 0 < len(statement) <= HEADER_LIMIT
+                     and type(nonce) is str and evidence.SHA.fullmatch(nonce) is not None
+                     and purpose in ('retain', 'lookup'))
+    return (b'StreamRec evidence checkpoint acknowledgement v1\0' +
+            purpose.encode('ascii') + b'\0' + bytes.fromhex(nonce) +
+            hashlib.sha256(statement).digest())
+
+
+def confirm_checkpoint(path, context, archive_sha256, adapter, remaining, *,
+                       authority_key=None, authority_fingerprint=None, purpose='lookup'):
+    """Check exact bytes around a bounded, independently trusted callback.
+
+    Optional separately pinned Ed25519 authority must sign a fresh nonce;
+    a previously captured acknowledgement is not a live lookup response.
+    """
+    evidence.require(callable(adapter) and (authority_key is None) == (authority_fingerprint is None))
     statement = checkpoint_bytes(context, archive_sha256)
     remaining()
     raw = read_archive(path)
     evidence.require(hmac.compare_digest(digest(raw), archive_sha256))
-    retained_context, _ = decode(raw)
+    retained_context, parts = decode(raw)
     evidence.require(retained_context == context)
-    del raw, _
-    evidence.require(adapter(statement, timeout=remaining()) is True)
+    if authority_key is not None:
+        key = evidence.verified_key(Path(authority_key), authority_fingerprint)
+        # A collector/uploader key cannot be its own independent authority.
+        evidence.require(authority_fingerprint not in
+                         {digest(parts[name]) for name in ('manifest_key', 'observation_key', 'transport_key')})
+    del raw, parts
+    ack = None
+    if authority_key is None:
+        evidence.require(adapter(statement, timeout=remaining()) is True)
+    else:
+        nonce = secrets.token_hex(32)
+        signature = adapter(statement, nonce=nonce, purpose=purpose, timeout=remaining())
+        evidence.require(type(signature) is bytes and len(signature) == 64)
+        evidence.verify_signature(key, signature, checkpoint_ack_message(statement, nonce, purpose=purpose),
+                                  timeout=remaining())
+        ack = dict(authority_fingerprint=authority_fingerprint, nonce=nonce,
+                   purpose=purpose, signature=signature.hex())
     remaining()
     # A lost acknowledgement or changed local archive must not be successful.
     # The authority may already have committed: retain ambiguous files/state.
     evidence.require(hmac.compare_digest(digest(read_archive(path)), archive_sha256))
     remaining()
+    return ack
 
 
-def review(path, *, expected_sha256, expected_context, timeout=300, check_final=None):
+def review(path, *, expected_sha256, expected_context, timeout=300, check_final=None,
+           authority_key=None, authority_fingerprint=None):
     """Recheck historical signed statements against independently retained pins.
 
     This does not consume a challenge again or establish present-day freshness.
@@ -265,6 +297,8 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
     mutation/deletion.
     """
     evidence.require(type(timeout) is int and 1 <= timeout <= 3600)
+    evidence.require((authority_key is None) == (authority_fingerprint is None)
+                     and (authority_key is None or callable(check_final)))
     deadline = time.monotonic() + timeout
     def remaining():
         left = deadline - time.monotonic()
@@ -293,6 +327,9 @@ def review(path, *, expected_sha256, expected_context, timeout=300, check_final=
     reviewed = {**result, 'comparison': 'historical_signed_statements_verified',
                 'freshness': 'not_established', 'archive_sha256': expected_sha256}
     if check_final is not None:
-        confirm_checkpoint(path, context, expected_sha256, check_final, remaining)
-        reviewed['archive_checkpoint'] = 'adapter_confirmed'
+        ack = confirm_checkpoint(path, context, expected_sha256, check_final, remaining,
+                                 authority_key=authority_key, authority_fingerprint=authority_fingerprint)
+        reviewed['archive_checkpoint'] = 'adapter_confirmed' if ack is None else 'signed_lookup_verified'
+        if ack is not None:
+            reviewed['checkpoint_ack'] = ack
     return reviewed

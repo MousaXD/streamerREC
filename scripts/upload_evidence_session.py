@@ -126,7 +126,8 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
 
 def consume(path, challenge, receipt_path, manifest_path, observation_path, *, manifest_key,
             manifest_signature, observation_key, observation_signature, now=None, scope_path=None,
-            claim_final=None, transcript_path=None, transport_key=None, archive_dir=None, retain_final=None):
+            claim_final=None, transcript_path=None, transport_key=None, archive_dir=None, retain_final=None,
+            authority_key=None, authority_fingerprint=None):
     started = time.monotonic()
     wall_started = time.time() if now is None else now
     current = int(wall_started) if now is None else now
@@ -168,6 +169,8 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
         remaining()
     evidence.require(retain_final is None or (independent and archive_dir is not None
                                                and callable(retain_final)))
+    evidence.require((authority_key is None) == (authority_fingerprint is None)
+                     and (authority_key is None or callable(retain_final)))
     # Snapshot AFTER the local claim, so malformed or unreadable retained
     # inputs still consume the attempt. Only scope 4 supports this extension.
     with ExitStack() as stack:
@@ -229,9 +232,13 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
     remaining()
     if retain_final is not None:
         publication = result['archive']
-        archive.confirm_checkpoint(Path(archive_dir) / publication['name'], publication['context'],
-                                   publication['sha256'], retain_final, remaining)
-        result['archive_checkpoint'] = 'adapter_acknowledged'
+        ack = archive.confirm_checkpoint(Path(archive_dir) / publication['name'], publication['context'],
+                                         publication['sha256'], retain_final, remaining,
+                                         authority_key=authority_key, authority_fingerprint=authority_fingerprint,
+                                         purpose='retain')
+        result['archive_checkpoint'] = 'adapter_acknowledged' if ack is None else 'signed_completion_verified'
+        if ack is not None:
+            result['checkpoint_ack'] = ack
     remaining()
     return result
 

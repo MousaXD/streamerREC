@@ -356,9 +356,23 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
             with sqlite3.connect(authority_db) as db:
                 row=db.execute('SELECT checkpoint FROM authority WHERE challenge=? AND claimed=1',(requested,)).fetchone()
                 return row is not None and row[0]==statement
-        result=consume(archive_dir=destination,retain_final=retain_final)
+        # Fourth, independently pinned key authenticates the completion
+        # authority. Legacy boolean lookup is still separately exercised.
+        authority_private=root/'checkpoint.pem';authority_public=root/'checkpoint.der'
+        openssl('genpkey','-algorithm','ED25519','-out',authority_private)
+        openssl('pkey','-in',authority_private,'-pubout','-outform','DER','-out',authority_public)
+        authority_pin=hashlib.sha256(authority_public.read_bytes()).hexdigest()
+        trust_authority=dict(authority_key=authority_public,authority_fingerprint=authority_pin)
+        def signed_retain(statement,*,nonce,purpose,timeout):
+            self.assertEqual(purpose,'retain')
+            self.assertTrue(retain_final(statement,timeout=timeout))
+            return sign('checkpoint',archive.checkpoint_ack_message(statement,nonce,purpose=purpose),timeout=timeout)
+        result=consume(archive_dir=destination,retain_final=signed_retain,**trust_authority)
         publication=result.pop('archive')
-        self.assertEqual(result.pop('archive_checkpoint'),'adapter_acknowledged')
+        self.assertEqual(result.pop('archive_checkpoint'),'signed_completion_verified')
+        completion_ack=result.pop('checkpoint_ack')
+        self.assertEqual(completion_ack['authority_fingerprint'],authority_pin)
+        self.assertEqual(completion_ack['purpose'],'retain')
         self.assertEqual(result,expected)
         retained=destination/publication['name']
         trusted=dict(expected_sha256=publication['sha256'],expected_context=publication['context'])
@@ -376,10 +390,43 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         self.assertFalse(reviewed['deletion_authorized'])
         self.assertEqual(reviewed['cloud_durability'],'unknown')
         self.assertEqual(reviewed['objects'],5)
+        acknowledgements=[]
+        def signed_lookup(statement,*,nonce,purpose,timeout):
+            self.assertEqual(purpose,'lookup')
+            self.assertTrue(check_final(statement,timeout=timeout))
+            signature=sign('checkpoint',archive.checkpoint_ack_message(statement,nonce,purpose=purpose),timeout=timeout)
+            acknowledgements.append(signature)
+            return signature
+        signed=archive.review(retained,**trusted,check_final=signed_lookup,**trust_authority)
+        self.assertEqual(signed['archive_checkpoint'],'signed_lookup_verified')
+        self.assertEqual(signed['checkpoint_ack']['signature'],acknowledgements[0].hex())
+        self.assertNotEqual(signed['checkpoint_ack']['nonce'],completion_ack['nonce'])
+        self.assertFalse(signed['deletion_authorized'])
+        for replay in (bytes.fromhex(completion_ack['signature']),acknowledgements[0],b'x'*64,True):
+            with self.subTest(replay=type(replay)),self.assertRaises(ValueError):
+                archive.review(retained,**trusted,check_final=lambda *a,**kw:replay,**trust_authority)
+        # Even a correct signature on the wrong operation domain is rejected.
+        def wrong_purpose(statement,*,nonce,purpose,timeout):
+            return sign('checkpoint',archive.checkpoint_ack_message(statement,nonce,purpose='retain'),timeout=timeout)
+        with self.assertRaises(ValueError):
+            archive.review(retained,**trusted,check_final=wrong_purpose,**trust_authority)
         # A later trust policy must not silently substitute a rotated key.
         with self.assertRaises(ValueError):
             archive.review(retained,**{**trusted,'expected_context':{**publication['context'],'manifest_fingerprint':'0'*64}})
         context,parts=archive.decode(saved)
+        # The authority key cannot be any of the three evidence signing keys.
+        reused=root/'reused-key.der'
+        for name in ('manifest_key','observation_key','transport_key'):
+            reused.write_bytes(parts[name])
+            with patch.object(archive,'checkpoint_ack_message',side_effect=AssertionError('must not reach signing')):
+                with self.assertRaises(ValueError):
+                    archive.review(retained,**trusted,check_final=signed_lookup,
+                                   authority_key=reused,authority_fingerprint=archive.digest(parts[name]))
+        with self.assertRaises(ValueError):
+            archive.review(retained,**trusted,check_final=signed_lookup,
+                           authority_key=authority_public,authority_fingerprint='0'*64)
+        with self.assertRaises(ValueError):
+            archive.review(retained,**trusted,**trust_authority)
         # A changed admission timestamp can still fit the signed observation
         # window. The independently recorded exact completion must reject it.
         altered={**context,'verified_at':context['verified_at']+1}
@@ -457,6 +504,17 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         second_trust=dict(expected_context=checkpoint['context'],expected_sha256=checkpoint['archive_sha256'])
         self.assertEqual(archive.review(second,**second_trust,check_final=check_final)['archive_checkpoint'],'adapter_confirmed')
         self.assertEqual(archive.review(retained,**trusted,check_final=check_final)['archive_checkpoint'],'adapter_confirmed')
+        self.assertEqual(archive.review(second,**second_trust,check_final=signed_lookup,**trust_authority)['archive_checkpoint'],'signed_lookup_verified')
+        self.assertEqual(archive.review(retained,**trusted,check_final=signed_lookup,**trust_authority)['archive_checkpoint'],'signed_lookup_verified')
+        # A missing authority record after rollback is not accepted by
+        # replaying a formerly valid signed acknowledgement.
+        with sqlite3.connect(authority_db) as db:
+            db.execute('UPDATE authority SET checkpoint=NULL WHERE challenge=?',(challenge,))
+        self.assertFalse(check_final(statement,timeout=5))
+        with self.assertRaises(ValueError):
+            archive.review(second,**second_trust,check_final=lambda *a,**kw:acknowledgements[-1],**trust_authority)
+        with sqlite3.connect(authority_db) as db:
+            db.execute('UPDATE authority SET checkpoint=? WHERE challenge=?',(statement,challenge))
         with self.assertRaises(ValueError):
             archive.review(second,**{**second_trust,'expected_context':{**checkpoint['context'],'manifest_fingerprint':old_pins['manifest']}},check_final=check_final)
         second_raw=second.read_bytes()
