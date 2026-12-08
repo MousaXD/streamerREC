@@ -4592,7 +4592,7 @@ async def bulk_edit(req: BulkEditRequest):
 
 def _library_media_path(rec: dict) -> Optional[Path]:
     fp = rec.get("filepath")
-    if not fp:
+    if not fp or rec.get("backup_error")==_RECOVERY_PENDING:
         return None
     try:
         path = _media_path(fp) if HARDENED else Path(fp)
@@ -4819,6 +4819,7 @@ _backup_busy = set()
 _backup_operations = set()
 _EVICTION_PENDING = "Local removal pending or interrupted; check backup again"
 _SYNC_PENDING = "Backup synchronization pending or interrupted; check again"
+_RECOVERY_PENDING = "Catalog recovery pending or interrupted; check again"
 _backup_progress = {"running": False, "action": None, "done": 0, "total": 0, "last_finished": None, "error": None}
 _backup_job = None
 
@@ -4961,10 +4962,19 @@ def _store_receipt(rec, ref, primary=False):
 
 
 def _commit_receipt_state(rec, update, *, fields=("backup", "backup_copies", "backup_error", "backup_checksum_required","backup_removal"), backup_policy=None,
-                          recording_precondition=None, previous_export=None):
+                          recording_precondition=None, previous_export=None, exclusive_path=False):
     """Publish only a committed SQLite receipt; preserve missing fields on failure."""
     if not _metadata_owner_current():
         raise RuntimeError("Metadata ownership requires reconciliation")
+    if _state_owner_check is not None:
+        from copy import deepcopy
+        if recordings.get(rec.get("id")) is not rec:
+            raise RuntimeError("Recording ownership changed")
+        if recording_precondition is None:
+            recording_precondition=_publication_precondition(rec,_state_owner_revision,
+                exclusive_path=exclusive_path or _removal_unresolved(rec))
+        if backup_policy is None:
+            backup_policy=deepcopy(_removal_policy_snapshot())
     previous = {key:rec[key] for key in fields if key in rec}
     try:
         update()
@@ -5437,10 +5447,15 @@ async def _require_published_eviction_proof(rec, receipt, expected, identity, *,
         # proof looking usable. Do not invalidate a replacement receipt.
         if (recordings.get(rec.get("id")) is rec and rec.get("backup") is receipt
                 and receipt == expected):
-            rec["backup_error"] = "Backup worker proof unavailable after receipt publication; check again"
-            if full:
-                rec["backup_checksum_required"] = True
-            _save_state_sync(durable=True)
+            def invalidate():
+                rec["backup_error"] = "Backup worker proof unavailable after receipt publication; check again"
+                if full:
+                    rec["backup_checksum_required"] = True
+            try:
+                _commit_receipt_state(rec,invalidate,exclusive_path=True)
+            except RuntimeError:
+                # A conflicting committed state must not be overwritten.
+                pass
         raise
 
 
@@ -5460,7 +5475,8 @@ def _committed_backup_guard(rec, *, writer_fence=False, exclusive_path=False):
             raise state_store.SnapshotConflict("Backup recording not committed")
         with state_store.recording_snapshot_guard(STATE_FILE,rec["id"],
                 {k:rec[k] for k in names if k in rec},saved=_state_owner_revision,field_names=names,timeout=.25,
-                checkpoint_tip=_state_removal_checkpoint.tip() if _state_removal_checkpoint is not None else None,
+                checkpoint_tip=(_state_removal_checkpoint.tip() if _state_removal_checkpoint is not None
+                    and (len(_state_removal_checkpoint.chain)>1 or _state_removal_checkpoint.projection!=state_store.removal_projection(None)) else None),
                 writer_fence=writer_fence,path_key=_removal_path_key() if exclusive_path else None,
                 policy=_removal_policy_snapshot() if exclusive_path else None):
             if not _metadata_owner_current():
@@ -6105,11 +6121,12 @@ async def _backup_one(rec, destination, action, *, eviction_job=None, operation_
                 # First uploads also remain pending until all copies settle.
                 if rec.get("backup"):
                     _require_committed_backup_state(rec)
-                rec["backup_error"] = _SYNC_PENDING if action=="sync" else "Backup verification pending or interrupted; check again"
-                if not _fast_mounted_backup_enabled():
-                    rec["backup_checksum_required"] = True
-                if not _save_state_sync(durable=True):
-                    raise RuntimeError("Could not persist verification admission")
+                def admit():
+                    if rec.get("backup_error")!=_RECOVERY_PENDING:
+                        rec["backup_error"] = _SYNC_PENDING if action=="sync" else "Backup verification pending or interrupted; check again"
+                    if not _fast_mounted_backup_enabled():
+                        rec["backup_checksum_required"] = True
+                _commit_receipt_state(rec,admit)
         return await _backup_one_owned(rec, destination, action, eviction_job=eviction_job,
                                        operation_job=operation_job)
     finally:
@@ -6129,11 +6146,18 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
     initial_path = rec.get("filepath")
     local_identity = _local_media_identity(local) if local else None
     ref = rec.get("backup")
+    recovering = rec.get("backup_error")==_RECOVERY_PENDING
+    if recovering:
+        if action!="check":
+            raise RuntimeError("Interrupted catalog recovery requires an explicit backup check")
+        from recovery import require_recovery_path
+        require_recovery_path(Path(rec["filepath"]))
     pending_sync = action=="sync" and operation_job is not None
+    pending_check = action=="check" and (operation_job is not None or recovering) and bool(ref)
     if pending_sync and rec.get("backup_error")!=_SYNC_PENDING:
         raise RuntimeError("Synchronization admission unavailable")
     sync_pending_fields = (rec.get("backup_error"),rec.get("backup_checksum_required"))
-    sync_policy = deepcopy(_removal_policy_snapshot()) if pending_sync and _state_owner_check is not None else None
+    sync_policy = deepcopy(_removal_policy_snapshot()) if (pending_sync or pending_check) and _state_owner_check is not None else None
     # A finished removal may not be silently repurposed for an externally
     # recreated pathname. A verified restore records a separate outcome.
     historical_review = rec.get("backup_removal")
@@ -6167,6 +6191,10 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
     removal_review = None
     if action == "evict" and local:
         _require_exclusive_removal_name(rec)
+        if _state_owner_check is not None and _state_owner_revision is None:
+            raise RuntimeError("Recording must be committed before removal admission")
+        with _committed_backup_guard(rec,exclusive_path=True):
+            pass
         if prior_review is not None:
             # Full pause/retry remains supported, but never replaces the
             # original unresolved attempt with a new identity.
@@ -6204,7 +6232,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
     def publish(candidate):
         def update():
             _store_receipt(rec,candidate,primary=True)
-            if not pending_sync:
+            if not pending_sync and not pending_check:
                 rec.pop("backup_error",None)
                 if candidate.get("verification_method","checksum")=="checksum":
                     rec.pop("backup_checksum_required",None)
@@ -6214,7 +6242,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             check_review()
         if pending_sync:
             check_sync_admission()
-        _commit_receipt_state(rec,update,backup_policy=sync_policy)
+        _commit_receipt_state(rec,update,backup_policy=sync_policy,exclusive_path=recovering)
 
     def initial_receipts_current():
         return (rec.get("backup") is ref and ref == initial_ref
@@ -6254,6 +6282,34 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         if not _metadata_owner_current():
             raise RuntimeError("Synchronization commit requires reconciliation")
 
+    async def finish_check(identity):
+        if not pending_check:
+            return
+        # Keep the durable pending marker through the final worker sample.
+        # The staged receipt is not usable for playback/removal until settled.
+        preimage=deepcopy({k:rec[k] for k in _REMOVAL_RECORD_FIELDS if k in rec})
+        primary=rec.get("backup")
+        metadata=deepcopy(_backup_metadata(rec))
+        await _require_worker_proof(identity)
+        if recovering:
+            require_recovery_path(Path(rec["filepath"]))
+            _require_exclusive_removal_name(rec)
+        if (not _metadata_owner_current() or recordings.get(rid) is not rec
+                or not _backup_eligible(rec) or not same_local() or not config_current()
+                or rec.get("backup") is not primary or _backup_metadata(rec)!=metadata
+                or {k:rec[k] for k in _REMOVAL_RECORD_FIELDS if k in rec}!=preimage
+                or (rec.get("backup_error"),rec.get("backup_checksum_required"))!=sync_pending_fields
+                or (prior_review is not None and
+                    _removal_observation(rec,rec.get("backup_removal"),historical=True)!=review_observation)):
+            raise RuntimeError("Verification admission changed after publication; check again")
+        def finish():
+            rec.pop("backup_error",None)
+            if primary.get("verification_method","checksum")=="checksum":
+                rec.pop("backup_checksum_required",None)
+        _commit_receipt_state(rec,finish,backup_policy=sync_policy,exclusive_path=recovering)
+        if not _metadata_owner_current():
+            raise RuntimeError("Verification commit requires reconciliation")
+
     if quick_mode and action == "check":
         if prior_review is not None and review_observation == "absent":
             raise RuntimeError("Full checksum verification required for interrupted absent recording")
@@ -6289,6 +6345,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         await _require_worker_proof(identity)
         check_owner()
         publish(updated)
+        await finish_check(identity)
         return
     if action == "evict" and (quick_mode or (eviction_job or {}).get("quick_remove")):
         # Only explicitly authorized manual jobs may use this weaker check.
@@ -6300,10 +6357,10 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         location = deepcopy(_backup_receipt_location(ref))
         # Admit the entire destructive operation before even the local
         # check, so a lost negative response cannot resurrect old evidence.
-        rec["backup_error"] = _EVICTION_PENDING
-        rec["backup_removal"] = removal_review
-        if not _save_state_sync(durable=True):
-            raise RuntimeError("Could not persist local removal admission")
+        def admit():
+            rec["backup_error"] = _EVICTION_PENDING
+            rec["backup_removal"] = removal_review
+        _commit_receipt_state(rec,admit,exclusive_path=True)
         if not _state_export_current:
             raise RuntimeError("JSON rollback export unavailable; local media retained")
         if not same_local():
@@ -6484,10 +6541,10 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         # An existing receipt must not survive a crashed or failed
         # revalidation as an apparently settled authorization.
         if action == "evict" and ref:
-            rec["backup_removal"] = removal_review
-            rec["backup_checksum_required"] = True
-            if not _save_state_sync(durable=True):
-                raise RuntimeError("Could not persist local removal admission")
+            def admit():
+                rec["backup_removal"] = removal_review
+                rec["backup_checksum_required"] = True
+            _commit_receipt_state(rec,admit,exclusive_path=True)
             if not _state_export_current:
                 raise RuntimeError("JSON rollback export unavailable; local media retained")
         metadata = deepcopy(_backup_metadata(rec))
@@ -6533,7 +6590,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
                 rec.pop("backup_checksum_required",None)
         if pending_sync:
             check_sync_admission()
-        _commit_receipt_state(rec,update,fields=("backup","backup_copies","backup_error","backup_checksum_required","backup_removal","account_display_name","account_username"),backup_policy=sync_policy)
+        _commit_receipt_state(rec,update,fields=("backup","backup_copies","backup_error","backup_checksum_required","backup_removal","account_display_name","account_username"),backup_policy=sync_policy,exclusive_path=action=="evict")
         if action == "evict":
             await _sync_mirrors(rec, rec["backup"], targets=eviction_targets)
             removal_review = rec["backup_removal"]
@@ -6555,9 +6612,7 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             # Persist an unresolved checksum marker before requesting the
             # final proof set. A negative, interrupted or lost response must
             # not later be downgraded to mounted size-only authorization.
-            rec["backup_checksum_required"] = True
-            if not _save_state_sync(durable=True):
-                raise RuntimeError("Could not persist verification admission; local media retained")
+            _commit_receipt_state(rec,lambda:rec.update(backup_checksum_required=True),exclusive_path=True)
             proof_started = time.monotonic()
             identity = None
             identity_seen = False
@@ -6715,9 +6770,11 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             verified = {**ref,"verified_at":time.time(),"verification_method":"checksum"}
             verified.pop("remote_mtime_ns",None)
             _store_receipt(rec,verified,primary=True)
-            rec.pop("backup_error",None)
-            rec.pop("backup_checksum_required",None)
-        _commit_receipt_state(rec,update)
+            if not pending_check:
+                rec.pop("backup_error",None)
+                rec.pop("backup_checksum_required",None)
+        _commit_receipt_state(rec,update,backup_policy=sync_policy,exclusive_path=recovering)
+        await finish_check(identity)
     elif action == "check":
         # No receipt: do not claim that an untracked copy is synchronized.
         return
@@ -6738,6 +6795,8 @@ async def _recover_one(metadata, job):
         raise RuntimeError("Invalid catalog metadata path")
     rid = metadata.split("/")[3]
     if rid in recordings:
+        if recordings[rid].get("backup_error")==_RECOVERY_PENDING:
+            raise RuntimeError("Interrupted catalog recovery requires an explicit backup check")
         return 0
     if quick:
         if not _catalog_fast_supported(await call_backup("ping", timeout=2)):
@@ -6756,7 +6815,8 @@ async def _recover_one(metadata, job):
             raise ValueError("Catalog recording identity changed")
     except (ValueError,KeyError,TypeError) as exc:
         raise RuntimeError("Backup contains invalid or unsupported metadata") from exc
-    await _require_worker_proof(_worker_proof_identity(payload))
+    identity=_worker_proof_identity(payload)
+    await _require_worker_proof(identity)
     check_running()
     rid=rec["id"]
     if rid in recordings:
@@ -6767,6 +6827,10 @@ async def _recover_one(metadata, job):
         _require_exclusive_removal_name(rec)
     except (ValueError,OSError,RuntimeError) as exc:
         raise RuntimeError("Recovery path changed or is already indexed") from exc
+    if identity is not None:
+        rec["backup_error"]=_RECOVERY_PENDING
+        if not quick:
+            rec["backup_checksum_required"]=True
     recordings[rid]=rec
     guard = {"new_record":(rid,_removal_path_key())}
     if _state_owner_check is not None:
@@ -6776,6 +6840,24 @@ async def _recover_one(metadata, job):
         raise RuntimeError("Could not persist recovered index")
     if not _metadata_owner_current():
         raise RuntimeError("Recovered index requires reconciliation")
+    if identity is not None:
+        from copy import deepcopy
+        preimage=deepcopy(rec)
+        policy=deepcopy(_removal_policy_snapshot())
+        # Publish pending first: a lost reply or revocation during the
+        # durable commit cannot expose an apparently verified receipt.
+        await _require_worker_proof(identity)
+        check_running()
+        if recordings.get(rid) is not rec or rec!=preimage or _removal_policy_snapshot()!=policy:
+            raise RuntimeError("Recovered index changed during verification")
+        require_recovery_path(Path(rec["filepath"]))
+        _require_exclusive_removal_name(rec)
+        def settle():
+            rec.pop("backup_error",None)
+            rec.pop("backup_checksum_required",None)
+        _commit_receipt_state(rec,settle,exclusive_path=True,backup_policy=policy if _state_owner_check is not None else None)
+        if not _metadata_owner_current():
+            raise RuntimeError("Recovered index requires reconciliation")
     return 0 if quick else rec["bytes"]
 
 
@@ -6808,8 +6890,8 @@ async def _run_backup(job):
                     await _backup_one(rec, job["destination"], job["action"], eviction_job=job)
                 else:
                     await _backup_one(rec, job["destination"], job["action"], operation_job=job)
-                if job["action"] != "sync" and not _save_state_sync(durable=True):
-                    raise RuntimeError("Could not persist recording state")
+                if not _metadata_owner_current():
+                    raise RuntimeError("Recording state requires reconciliation")
                 job["succeeded"] += 1
                 job["processed_bytes"] += int(rec.get("bytes") or 0)
             except EvictionPolicyChanged as exc:
@@ -6826,9 +6908,15 @@ async def _run_backup(job):
                 # Never infer retention from a failed syscall or metadata commit.
                 error = str(exc)[:250] if isinstance(exc, RuntimeError) else "Backup operation failed; reconciliation required"
                 if (job["action"] not in ("sync","check") and rec is not None
-                        and recordings.get(rid) is rec and rid not in _backup_operations):
-                    rec["backup_error"] = error
-                    _save_state_sync(durable=True)
+                        and recordings.get(rid) is rec and rid not in _backup_operations
+                        and rec.get("backup_error")!=_RECOVERY_PENDING):
+                    try:
+                        _commit_receipt_state(rec,lambda:rec.update(backup_error=error),
+                                              exclusive_path=job["action"] in ("evict","restore"))
+                    except RuntimeError:
+                        # Preserve committed conflicting evidence; still record
+                        # the original job failure.
+                        pass
                 job["failed"][rid] = error
                 job["error"] = error
                 _backup_progress["error"] = error

@@ -851,6 +851,11 @@ class RemovalCheckpoint:
             expected_hash.update(entry)
             flags=os.O_RDWR | os.O_APPEND | (os.O_CREAT | os.O_EXCL if creating else 0)
             with self._open(flags) as stream:
+                # Cooperating appenders must never interleave records. Fail
+                # rather than wait while the SQLite writer is held.
+                if os.name=='posix':
+                    import fcntl
+                    fcntl.flock(stream.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
                 before=self._identity(os.fstat(stream.fileno()))
                 if (creating and before[2]!=0) or (not creating and before!=self.stamp):
                     raise SnapshotConflict('Removal checkpoint replaced before append')

@@ -329,6 +329,20 @@ with application_owner(p):
         clone.write_bytes(raw);clone.chmod(0o600);clone.replace(fresh.path)
         with self.assertRaises(state_store.SnapshotConflict):fresh.check()
 
+    @unittest.skipUnless(main.os.name=='posix','POSIX journal append lock')
+    def test_checkpoint_refuses_concurrent_append_lock_without_changing_bytes(self):
+        import fcntl
+        checkpoint=state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        raw=checkpoint.path.read_bytes()
+        with checkpoint.path.open('rb') as holder:
+            fcntl.flock(holder,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaises(state_store.SnapshotConflict):
+                checkpoint.advance(self.removal_fixture())
+            self.assertEqual(checkpoint.path.read_bytes(),raw)
+        fresh=state_store.RemovalCheckpoint(self.path)
+        self.assertTrue(fresh.advance(self.removal_fixture()))
+
     def test_checkpoint_append_refuses_changed_prefix_during_fsync(self):
         checkpoint=state_store.RemovalCheckpoint(self.path)
         checkpoint.advance(self.snapshot)

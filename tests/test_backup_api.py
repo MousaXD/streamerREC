@@ -282,6 +282,7 @@ def commit(*args,**kwargs):
 with main.state_store.application_owner(main.STATE_FILE) as owner:
     main._state_owner_check=owner
     main._state_removal_checkpoint=main.state_store.RemovalCheckpoint(main.STATE_FILE)
+    assert main._save_state_sync(durable=True)
     with patch.object(main,'call_backup',side_effect=call),patch.object(main,'_save_state_sync',side_effect=commit):
         asyncio.run(main._backup_one(rec,fixture['destination'],'evict',eviction_job=job))
 raise AssertionError('crash point was not reached')
@@ -330,6 +331,7 @@ with state_store.application_owner(main.STATE_FILE) as owner:
     assert rec['backup_removal']['phase']=='prepared'
     ticket={'schema':1,'instance':'2'*32,'epoch':0}
     main.settings['backup_fast_mounted_checks']=False
+    assert main._save_state_sync(durable=True)
     async def call(op,**kw):
         assert op in ('verify','check_local','check_metadata','ping'),op
         return {'verified':True,'proof_identity':ticket}
@@ -360,6 +362,7 @@ with state_store.application_owner(main.STATE_FILE) as owner:
                 return {'proof_identity':ticket}
             with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
                  patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'call_backup',side_effect=call):
+                self.assertTrue(main._save_state_sync(durable=True))
                 with self.assertRaises(RuntimeError):
                     await main._backup_one(self.rec,'gdrive:fixture','evict')
                 self.assertEqual(pings,2)
@@ -537,6 +540,74 @@ with state_store.application_owner(main.STATE_FILE) as owner:
                     self.assertEqual(db.stat().st_mode & 0o777,0o666)
                 finally:db.chmod(0o600)
                 self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_removal']['phase'],'prepared')
+
+    async def test_eviction_intermediate_publication_refuses_committed_alias(self):
+        import sqlite3
+        async def call(op,**kw):
+            if op=='sync':
+                with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                    db.execute("INSERT INTO entities(kind,id,payload) VALUES('recordings','other',?)",
+                               (json.dumps({'id':'other','filepath':str(self.media),'status':'completed'}),))
+                return self.result
+            self.assertEqual(op,'verify')
+            return {'verified':True}
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'call_backup',side_effect=call):
+                self.assertTrue(main._save_state_sync(durable=True))
+                with self.assertRaises(RuntimeError):
+                    await main._backup_one(self.rec,'gdrive:fixture','evict')
+                self.assertTrue(main._state_load_failed)
+                self.assertIn('other',state_store.load(main.STATE_FILE)['recordings'])
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    async def test_eviction_admission_refuses_committed_policy_before_worker(self):
+        import sqlite3
+        self.rec['backup']=self.ref
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint), \
+                 patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])) as call:
+                self.assertTrue(main._save_state_sync(durable=True))
+                with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                    db.execute("UPDATE entities SET payload=? WHERE kind='settings' AND id='backup_destination'",
+                               (json.dumps('independent:fixture'),))
+                with self.assertRaises(RuntimeError):
+                    await main._backup_one(self.rec,'gdrive:fixture','evict')
+                call.assert_not_awaited()
+                self.assertEqual(state_store.load(main.STATE_FILE)['settings']['backup_destination'],'independent:fixture')
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    async def test_queued_check_revoked_during_publication_keeps_pending_across_restart(self):
+        self.media.unlink();self.rec['backup']=self.ref
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        job={'id':'job','state':'running','action':'check','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        pings=0
+        async def call(op,**kw):
+            nonlocal pings
+            if op in ('verify','check_metadata'):return {'verified':True,'proof_identity':ticket}
+            self.assertEqual(op,'ping');pings+=1
+            return {'proof_identity':ticket if pings==1 else {**ticket,'epoch':4}}
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'_journal_backup'), \
+                 patch.object(main,'_backup_progress',{}),patch.object(main,'call_backup',side_effect=call):
+                self.assertTrue(main._save_state_sync(durable=True))
+                await main._run_backup(job)
+                self.assertEqual(job['succeeded'],0)
+                self.assertEqual(pings,2)
+                self.assertIsNone(main._backup_playback_policy(self.rec)[0])
+        for _ in range(2):
+            with state_store.application_owner(main.STATE_FILE) as owner:
+                fresh=state_store.RemovalCheckpoint(main.STATE_FILE)
+                data=state_store.load(main.STATE_FILE,owner=owner,verify=fresh.verify)
+                state_store.require_removal_continuity(main.STATE_FILE,data,checkpoint=fresh)
+                self.assertTrue(data['recordings']['r1']['backup_error'])
+                self.assertIs(data['recordings']['r1']['backup_checksum_required'],True)
 
     async def test_eviction_completion_preserves_post_unlink_committed_conflict(self):
         import sqlite3
@@ -909,9 +980,45 @@ with state_store.application_owner(main.STATE_FILE) as owner:
                     await main._recover_one(ref['metadata'],job)
                 self.assertNotIn('r2',main.recordings)
         main.recordings.pop('r2',None)
-        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'catalog_record_fast_protocol':1},payload,{'proof_identity':ticket}])):
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'catalog_record_fast_protocol':1},payload,{'proof_identity':ticket},{'proof_identity':ticket}])):
             self.assertEqual(await main._recover_one(ref['metadata'],job),0)
         self.assertEqual(main.recordings['r2']['backup'],ref)
+
+    async def test_catalog_recovery_post_publication_revocation_leaves_unverified_index(self):
+        root,ref,job=self.quick_removal_fixture(nested=True)
+        job.update(quick_recover=True,catalog_legacy=True,catalog_target=main._catalog_location(True))
+        ref={k:v for k,v in ref.items() if k not in ('verified_at','signature')}
+        ref['media']=ref['media'].replace('/r1/','/r2/')
+        ref['metadata']=ref['media'].rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        payload={'ref':ref,'recording':{**self.meta,'id':'r2'},'proof_identity':ticket}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[
+                {'catalog_record_fast_protocol':1},payload,{'proof_identity':ticket},
+                {'proof_identity':{**ticket,'epoch':4}}])):
+            with self.assertRaisesRegex(RuntimeError,'proof'):
+                await main._recover_one(ref['metadata'],job)
+        recovered=state_store.load(main.STATE_FILE)['recordings']['r2']
+        self.assertTrue(recovered['backup_error'])
+        self.assertIsNone(main._backup_playback_policy(main.recordings['r2'])[0])
+        with patch.object(main,'call_backup',AsyncMock()) as call:
+            with self.assertRaisesRegex(RuntimeError,'check'):
+                await main._recover_one(ref['metadata'],job)
+            call.assert_not_awaited()
+        # An occupied path is not exposed as recovered local media; retry
+        # must neither read it nor clear the pending marker.
+        rec=main.recordings['r2'];path=Path(rec['filepath'])
+        path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'unrelated')
+        self.assertIsNone(main._library_media_path(rec))
+        with patch.object(main,'call_backup',AsyncMock()) as call:
+            with self.assertRaises((RuntimeError,ValueError)):
+                await main._backup_one(rec,ref['destination'],'check')
+            call.assert_not_awaited()
+        self.assertEqual(path.read_bytes(),b'unrelated')
+        path.unlink()
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[
+                {'ref':ref,'proof_identity':ticket},{'proof_identity':ticket},{'proof_identity':ticket}])):
+            await main._backup_one(rec,ref['destination'],'check')
+        self.assertNotIn('backup_error',state_store.load(main.STATE_FILE)['recordings']['r2'])
 
     async def test_catalog_recovery_refuses_late_committed_index_conflict(self):
         import sqlite3
