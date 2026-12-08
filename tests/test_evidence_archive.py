@@ -1,0 +1,188 @@
+"""No provider, production paths or credentials; only private temp fixtures."""
+import os
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import evidence_archive as archive
+from scripts import upload_evidence_session as session
+from scripts import check_encrypted_upload_evidence as evidence
+import json
+
+
+def context():
+    return dict(schema=1, challenge='1'*64, receipt_sha256='2'*64, scope_sha256='3'*64,
+                manifest_fingerprint='4'*64, observation_fingerprint='5'*64,
+                issued=1000, expires=1060, verified_at=1010)
+
+
+def fixture():
+    return {name: b'fixture' for name in archive.LIMITS}
+
+
+class FramingTests(unittest.TestCase):
+    def test_framing_limits_and_trailing_bytes(self):
+        raw=archive.encode(context(),fixture())
+        self.assertEqual(archive.decode(raw),(context(),fixture()))
+        for bad in (raw[:-1],raw+b'!',b'foreign',
+                    archive.MAGIC+struct.pack('!I',archive.HEADER_LIMIT+1)):
+            with self.subTest(bad=len(bad)),self.assertRaises(ValueError):archive.decode(bad)
+        for value in (True,1000.5,1060):
+            with self.assertRaises(ValueError):archive.encode({**context(),'verified_at':value},fixture())
+        with self.assertRaises(ValueError):archive.encode(context(),{**fixture(),'manifest_key':b'x'*45})
+
+
+@unittest.skipUnless(os.name=='posix','pinned local POSIX publication')
+class ArchivePublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.ctx=context();self.parts=fixture()
+        self.path=self.root/(self.ctx['challenge']+'.srev')
+    def publish(self,remaining=lambda:5):
+        return archive.publish(self.root,self.ctx,self.parts,remaining)
+
+    def test_immutable_name_permissions_and_no_overwrite(self):
+        result=self.publish()
+        raw=archive.read_archive(self.path)
+        self.assertEqual(archive.digest(raw),result['sha256'])
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode),0o600)
+        self.assertEqual(list(self.root.iterdir()),[self.path])
+        with self.assertRaises(FileExistsError):self.publish()
+        self.assertEqual(archive.read_archive(self.path),raw)
+        alias=self.root/'alias'
+        os.link(self.path,alias)
+        with self.assertRaises(ValueError):archive.read_archive(self.path)
+        alias.unlink()
+        self.path.chmod(0o644)
+        with self.assertRaises(ValueError):archive.read_archive(self.path)
+
+    def test_symlink_and_foreign_file_never_replaced(self):
+        foreign=self.root/'foreign';foreign.write_bytes(b'keep')
+        self.path.symlink_to(foreign)
+        with self.assertRaises(FileExistsError):self.publish()
+        with self.assertRaises(OSError):archive.read_archive(self.path)
+        self.assertEqual(foreign.read_bytes(),b'keep')
+        self.path.unlink()
+        self.root.chmod(0o755)
+        with self.assertRaises(ValueError):self.publish()
+        self.root.chmod(0o700)
+
+    def test_fsync_and_deadline_fences(self):
+        fsync=os.fsync
+        def fail_file(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):raise OSError('fixture file sync failure')
+            fsync(fd)
+        with patch.object(archive.os,'fsync',side_effect=fail_file),self.assertRaises(OSError):self.publish()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(list(self.root.iterdir()),[])
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):raise OSError('fixture directory sync failure')
+            fsync(fd)
+        with patch.object(archive.os,'fsync',side_effect=fail_directory),self.assertRaises(OSError):self.publish()
+        self.assertEqual(archive.decode(archive.read_archive(self.path)),(self.ctx,self.parts))
+        # A durable-name retry cannot silently overwrite an ambiguous outcome.
+        with self.assertRaises(FileExistsError):self.publish()
+        self.path.unlink()
+        elapsed=[False]
+        def late_directory(fd):
+            fsync(fd)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):elapsed[0]=True
+        def remaining():
+            if elapsed[0]:raise ValueError('fixture elapsed deadline')
+            return 5
+        with patch.object(archive.os,'fsync',side_effect=late_directory),self.assertRaises(ValueError):self.publish(remaining)
+        self.assertTrue(self.path.exists())
+
+    def test_directory_replacement_during_publication_fails_closed(self):
+        # The output is anchored to the opened directory, not the new path.
+        original=self.root/'retention';original.mkdir(mode=0o700)
+        displaced=self.root/'displaced'
+        fsync=os.fsync
+        def swap(fd):
+            fsync(fd)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                original.rename(displaced);original.mkdir(mode=0o700)
+        with patch.object(archive.os,'fsync',side_effect=swap),self.assertRaises(ValueError):
+            archive.publish(original,self.ctx,self.parts,lambda:5)
+        self.assertEqual(list(original.iterdir()),[])
+        self.assertTrue((displaced/self.path.name).exists())
+
+    def test_replaced_staging_name_is_not_removed(self):
+        displaced=self.root/'original-stage'
+        count=0
+        def replace_stage():
+            nonlocal count
+            count+=1
+            if count==2:
+                stage,=self.root.glob('.srev-*')
+                stage.rename(displaced)
+                stage.write_bytes(b'foreign')
+            return 5
+        with self.assertRaises(ValueError):self.publish(replace_stage)
+        foreign,=self.root.glob('.srev-*')
+        self.assertEqual(foreign.read_bytes(),b'foreign')
+        self.assertTrue(displaced.is_file())
+        self.assertFalse(self.path.exists())
+
+    def test_crash_between_file_sync_and_link_or_link_and_cleanup(self):
+        script="""
+import os,sys
+from pathlib import Path
+from scripts import evidence_archive as a
+from unittest.mock import patch
+root=Path(sys.argv[1])
+ctx=dict(schema=1,challenge='1'*64,receipt_sha256='2'*64,scope_sha256='3'*64,
+manifest_fingerprint='4'*64,observation_fingerprint='5'*64,issued=1000,expires=1060,verified_at=1010)
+link=os.link
+def crash(*args,**kwargs):
+    if sys.argv[2]=='after':link(*args,**kwargs)
+    os._exit(73)
+with patch.object(a.os,'link',side_effect=crash):
+    a.publish(root,ctx,{name:b'fixture' for name in a.LIMITS},lambda:5)
+"""
+        for phase in ('before','after'):
+            directory=self.root/phase;directory.mkdir(mode=0o700)
+            result=subprocess.run([sys.executable,'-B','-c',script,str(directory),phase],timeout=5)
+            self.assertEqual(result.returncode,73)
+            final=directory/self.path.name
+            self.assertEqual(final.exists(),phase=='after')
+            self.assertEqual(len(list(directory.glob('.srev-*'))),1)
+            if phase=='after':
+                # Two-link interrupted publication must not be reported
+                # as a completed durable archive. Retain for manual review.
+                with self.assertRaises(ValueError):archive.read_archive(final)
+
+    def test_malformed_snapshot_burns_independent_claim_even_after_ledger_rollback(self):
+        receipt=self.root/'receipt';receipt.write_text('{}')
+        scope=self.root/'scope'
+        scope.write_text(json.dumps(dict(schema=4,provider='google_drive_v3',namespace_id='fixture',
+            root_id='root',collector_principal='collector',mapping_profile_sha256='1'*64,
+            receipt_sha256=evidence.read(receipt)[1],plaintext_sha256={'media':'2'*64,'metadata':'3'*64},
+            object_set_sha256='4'*64,collector_key_sha256='5'*64,mapping_sha256='6'*64,
+            transport_key_sha256='7'*64)))
+        ledger=self.root/'ledger';challenge=session.issue(ledger,receipt,'8'*64,'5'*64,now=1000,
+            ttl=60,scope_path=scope,require_independent_claim=True)['challenge']
+        snapshot=ledger.read_bytes();claims=set()
+        def claim(value,*args,timeout):
+            if value in claims:return False
+            claims.add(value);return True
+        absent=self.root/'absent'
+        def consume():
+            return session.consume(ledger,challenge,receipt,absent,absent,manifest_key=absent,
+                manifest_signature=absent,observation_key=absent,observation_signature=absent,now=1010,
+                scope_path=scope,claim_final=claim,transcript_path=absent,transport_key=absent,
+                archive_dir=self.root)
+        with self.assertRaises((ValueError,OSError)):consume()
+        self.assertEqual(claims,{challenge})
+        ledger.write_bytes(snapshot)
+        with patch.object(archive,'snapshot') as read:
+            with self.assertRaises(ValueError):consume()
+            read.assert_not_called()
+        self.assertFalse(list(self.root.glob('*.srev')))

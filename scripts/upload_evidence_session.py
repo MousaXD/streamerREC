@@ -7,7 +7,7 @@ private signing keys, media reads or deletion authorization. Run as a module.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -126,7 +126,7 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
 
 def consume(path, challenge, receipt_path, manifest_path, observation_path, *, manifest_key,
             manifest_signature, observation_key, observation_signature, now=None, scope_path=None,
-            claim_final=None, transcript_path=None, transport_key=None):
+            claim_final=None, transcript_path=None, transport_key=None, archive_dir=None):
     started = time.monotonic()
     wall_started = time.time() if now is None else now
     current = int(wall_started) if now is None else now
@@ -155,41 +155,75 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
     remaining()
     independent=receipt.startswith('v3:')
     evidence.require((callable(claim_final) if independent else claim_final is None))
-    scoped = {}
-    if independent or receipt.startswith('v2:'):
-        evidence.require(scope_path is not None)
-        scope, scope_digest = evidence.read(scope_path)
-        _, receipt_digest = evidence.read(receipt_path)
-        evidence.validate_scope(scope,receipt_digest)
-        commitment=evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
-        if independent:
-            evidence.require(scope['schema']>=2 and scope['collector_key_sha256']==observation_pin)
-            commitment='v3:'+commitment[3:]
-        else:
-            evidence.require(scope['schema']<3)
-        evidence.require(receipt == commitment)
-        receipt = receipt_digest
-        scoped = {'scope':scope,'scope_digest':scope_digest}
-    else:
-        evidence.require(scope_path is None)
     if independent:
-        # The independently managed authority must atomically consume this
-        # FINAL-verification challenge before expensive signature checks.
-        # Its storage, clock, authorization and trust are outside this process.
-        evidence.require(claim_final(challenge,commitment,manifest_pin,observation_pin,
+        # Consume independently before any caller-controlled evidence file
+        # read. The authority validates the exact ledger-bound tuple against
+        # its own issued record. A malformed input cannot become reusable by
+        # restoring only the local ledger.
+        evidence.require(evidence.SHA.fullmatch(receipt[3:]) is not None
+                         and all(isinstance(pin,str) and evidence.SHA.fullmatch(pin) for pin in (manifest_pin,observation_pin))
+                         and manifest_pin!=observation_pin)
+        evidence.require(claim_final(challenge,receipt,manifest_pin,observation_pin,
                                      issued,expires,timeout=remaining()) is True)
         remaining()
-    result = evidence.compare_authenticated(receipt_path, manifest_path, observation_path,
-        challenge=challenge, manifest_key=manifest_key, manifest_fingerprint=manifest_pin,
-        manifest_signature=manifest_signature, observation_key=observation_key,
-        observation_fingerprint=observation_pin, observation_signature=observation_signature,
-        expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued,
-        remaining=remaining, transcript_path=transcript_path,transport_key=transport_key, **scoped)
-    # A real verification can cross the session deadline. Do not report a
-    # successful result after it; deterministic fixture clocks are explicit.
-    # A wall clock may stall or move back within the same integer second.
-    # The elapsed budget covers lock acquisition, the durable claim and all
-    # verification. It cannot prove clock/ledger integrity across restarts.
+    # Snapshot AFTER the local claim, so malformed or unreadable retained
+    # inputs still consume the attempt. Only scope 4 supports this extension.
+    with ExitStack() as stack:
+        parts = None
+        if archive_dir is not None:
+            from scripts import evidence_archive as archive
+            evidence.require(receipt.startswith('v3:'))
+            parts = archive.snapshot(dict(receipt=receipt_path, scope=scope_path,
+                manifest=manifest_path, observation=observation_path, manifest_key=manifest_key,
+                manifest_signature=manifest_signature, observation_key=observation_key,
+                observation_signature=observation_signature, transcript=transcript_path,
+                transport_key=transport_key), remaining)
+            paths = stack.enter_context(archive.materialize(parts, remaining))
+            receipt_path, scope_path = paths['receipt'], paths['scope']
+            manifest_path, observation_path = paths['manifest'], paths['observation']
+            manifest_key, manifest_signature = paths['manifest_key'], paths['manifest_signature']
+            observation_key, observation_signature = paths['observation_key'], paths['observation_signature']
+            transcript_path, transport_key = paths['transcript'], paths['transport_key']
+        scoped = {}
+        if independent or receipt.startswith('v2:'):
+            evidence.require(scope_path is not None)
+            scope, scope_digest = evidence.read(scope_path)
+            _, receipt_digest = evidence.read(receipt_path)
+            evidence.validate_scope(scope,receipt_digest)
+            if parts is not None:
+                evidence.require(scope['schema']==4)
+            commitment=evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
+            if independent:
+                evidence.require(scope['schema']>=2 and scope['collector_key_sha256']==observation_pin)
+                commitment='v3:'+commitment[3:]
+            else:
+                evidence.require(scope['schema']<3)
+            evidence.require(receipt == commitment)
+            receipt = receipt_digest
+            scoped = {'scope':scope,'scope_digest':scope_digest}
+        else:
+            evidence.require(scope_path is None)
+        result = evidence.compare_authenticated(receipt_path, manifest_path, observation_path,
+            challenge=challenge, manifest_key=manifest_key, manifest_fingerprint=manifest_pin,
+            manifest_signature=manifest_signature, observation_key=observation_key,
+            observation_fingerprint=observation_pin, observation_signature=observation_signature,
+            expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued,
+            remaining=remaining, transcript_path=transcript_path,transport_key=transport_key, **scoped)
+        # A real verification can cross the session deadline. Do not report a
+        # successful result after it; deterministic fixture clocks are explicit.
+        # A wall clock may stall or move back within the same integer second.
+        # The elapsed budget covers lock acquisition, the durable claim and all
+        # verification. It cannot prove clock/ledger integrity across restarts.
+        remaining()
+        if parts is not None:
+            # Check that the exact snapshot verified is the one retained. The
+            # archive remains metadata-only and outside the application receipt.
+            evidence.require(archive.snapshot(paths, remaining) == parts)
+            context = dict(schema=1, challenge=challenge, receipt_sha256=receipt,
+                           scope_sha256=scope_digest, manifest_fingerprint=manifest_pin,
+                           observation_fingerprint=observation_pin, issued=issued,
+                           expires=expires, verified_at=current)
+            result = {**result, 'archive': archive.publish(archive_dir, context, parts, remaining)}
     remaining()
     return result
 

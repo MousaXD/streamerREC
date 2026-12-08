@@ -340,7 +340,11 @@ final-verification challenge in an independent, protected authority and
 return exactly `True`; the adapter must authenticate and authorize the
 entire bound tuple. Its timeout is at most the remaining session budget.
 The local challenge is durably consumed first even if the adapter or later
-signature verification fails. No fallback to a local-only claim is allowed.
+signature verification fails. The independent claim now precedes any
+caller-supplied evidence file reads, including malformed or missing inputs.
+The authority must validate the exact issued tuple against its own state;
+a local ledger restored from an old snapshot must not permit a second
+independent claim. No fallback to a local-only claim is allowed.
 The final claim is distinct from the producer's pre-collection claim.
 
 The separate SQLite authority fixture rejects reuse after restoring a local
@@ -418,3 +422,66 @@ claim authority are still required. The fixture demonstrates independent
 signature checking and rejection of local ledger replay against a separate
 claim callback, not production durability. Cloud durability remains
 unknown and deletion authorization remains false.
+
+
+### Optional durable scope-4 evidence publication (library API)
+
+Supply `archive_dir` to `scripts.upload_evidence_session.consume`, in addition
+to the independently issued scope-4 commitment, `claim_final`, exact
+`transcript_path`, `transport_key` and existing signed evidence inputs.
+This is opt-in: existing non-archive callers and receipt formats are unchanged.
+No provider connector, private key, backup-worker integration, or CLI adapter
+for a real independent authority is installed.
+
+After local and independent challenge consumption, the verifier reads bounded
+input bytes into a private snapshot, verifies that snapshot, and rechecks its
+bytes before publication. The archive contains exact receipt, scope, manifest,
+observation, three DER public keys, two detached signatures, and the signed
+transport transcript. It never contains signing private keys or media content.
+The version-1 binary framing starts with `StreamRec retained upload evidence
+v1\0` (NUL terminated, one line), a four-byte big-endian JSON-header length,
+and the canonical header. Each field then has a four-byte big-endian length
+and exact original bytes in the order specified by `evidence_archive.LIMITS`.
+The header is bounded to 4096 bytes, each JSON document to 2 MiB, the transcript
+to 16 MiB, each key to 44 bytes and each signature to 64 bytes; the complete
+archive is limited to 25,170,262 bytes. Extra or truncated frames are rejected.
+
+Use an independently provisioned, trusted private **local POSIX** directory,
+owned by the verifier with no group/other access. Directory and file inode
+checks, no-follow opens, exclusive mode-0600 staging, file fsync, no-replace
+hard-link publication, staging unlink, directory fsync, and bounded public
+inode reread fence successful acknowledgement. The final name is
+`<challenge>.srev`. Existing names are never overwritten. Failure or process
+crash may retain a private stage or an ambiguous final archive; do not delete
+or silently retry those names. A two-link interrupted publication is rejected
+by normal historical reading. A failed publication or elapsed deadline is
+never a successful session. This is not a WORM filesystem, an atomic defence
+against malicious same-UID writers, a guarantee of crash durability on arbitrary
+filesystems, or a way to interrupt a kernel-blocked operation. Do not use a
+FUSE or cloud-backed retention directory.
+
+The successful session result includes `archive.name`, `archive.sha256` and
+`archive.context`. Retain the digest and context independently in protected,
+nonrollbackable verifier/authority records; do not derive the expected trust
+pins or digest from the archive under review. The context includes the
+challenge, exact receipt and scope SHA-256, manifest/observation key
+fingerprints, issuance, expiry and verifier admission timestamp. The scope
+digest commits the independent transport-key pin and complete ordered
+mapping. The admission timestamp is not a provider timestamp or an
+independent signed completion acknowledgement.
+
+For later review, call `scripts.evidence_archive.review(path,
+expected_sha256=trusted_digest, expected_context=trusted_context)`. The review
+rechecks exact bundle digest and header, receipt/scope commitment, signatures,
+ordered complete mapping and every signed collector request/reply against the
+historical admission window. It supports historical keys using externally
+retained original pins rather than current key replacement or trust-on-first-use.
+Its result is `historical_signed_statements_verified`, with
+`freshness: not_established`, `cloud_durability: unknown`, and
+`deletion_authorized: false`. It does not consume a new challenge, establish
+that the original independent authority accepted a final claim, prove current
+provider presence, or itself retain the external digest/authority state.
+A real authority, separately protected keys and provider authentication,
+trusted time, and independently approved encryption mapping remain required.
+Keep both the archive and its metadata private. No production backup or
+restore layout, cloud deletion authority, or live receipt semantics change.

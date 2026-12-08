@@ -315,14 +315,55 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
         def final_claim(value,*args,timeout):
             if value in claims:return False
             claims.add(value);return True
-        def consume():
+        def consume(**kwargs):
             return session.consume(ledger,challenge,self.receipt,self.manifest,self.observation,
                 manifest_key=keys['manifest'],manifest_signature=manifest_sig,observation_key=keys['observation'],
                 observation_signature=observation_sig,now=1020,scope_path=scope_path,claim_final=final_claim,
-                transcript_path=trace_path,transport_key=keys['transport'])
-        self.assertEqual(consume(),expected)
+                transcript_path=trace_path,transport_key=keys['transport'],**kwargs)
+        if os.name != 'posix':
+            self.assertEqual(consume(),expected)
+            ledger.write_bytes(snapshot)
+            with self.assertRaises(ValueError):consume()
+            return
+
+        from scripts import evidence_archive as archive
+        destination=root/'retained';destination.mkdir(mode=0o700)
+        result=consume(archive_dir=destination)
+        publication=result.pop('archive')
+        self.assertEqual(result,expected)
+        retained=destination/publication['name']
+        trusted=dict(expected_sha256=publication['sha256'],expected_context=publication['context'])
+        saved=retained.read_bytes()
+        self.assertEqual(archive.digest(saved),publication['sha256'])
+        self.assertEqual(publication['context']['receipt_sha256'],evidence.read(self.receipt)[1])
+        # The archive is independently re-verifiable after caller paths vanish.
+        for path in (self.receipt,self.manifest,self.observation,trace_path,scope_path,
+                     *keys.values(),manifest_sig,observation_sig):
+            path.unlink()
+        reviewed=archive.review(retained,**trusted)
+        self.assertEqual(reviewed['comparison'],'historical_signed_statements_verified')
+        self.assertEqual(reviewed['freshness'],'not_established')
+        self.assertFalse(reviewed['deletion_authorized'])
+        self.assertEqual(reviewed['cloud_durability'],'unknown')
+        self.assertEqual(reviewed['objects'],5)
+        # A later trust policy must not silently substitute a rotated key.
+        with self.assertRaises(ValueError):
+            archive.review(retained,**{**trusted,'expected_context':{**publication['context'],'manifest_fingerprint':'0'*64}})
+        context,parts=archive.decode(saved)
+        for name in ('manifest','observation_signature','transport_key','transcript'):
+            changed=dict(parts);data=parts[name]
+            changed[name]=data[:-1]+bytes([data[-1]^1])
+            replacement=archive.encode(context,changed)
+            retained.write_bytes(replacement)
+            with self.assertRaises(ValueError):archive.review(retained,**trusted)
+            # Even an independently re-pinned byte digest cannot replace
+            # the original signature/key/receipt/scope trust anchors.
+            with self.assertRaises(ValueError):
+                archive.review(retained,**{**trusted,'expected_sha256':archive.digest(replacement)})
+        retained.write_bytes(saved)
         ledger.write_bytes(snapshot)
-        with self.assertRaises(ValueError):consume()
+        with self.assertRaises(ValueError):consume(archive_dir=destination)
+        self.assertEqual(retained.read_bytes(),saved)
 
     def test_missing_or_changed_ciphertext_metadata(self):
         for fault in ('missing', 'duplicate', 'checksum', 'revision', 'size', 'trashed', 'parent', 'name', 'no_checksum'):

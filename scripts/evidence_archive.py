@@ -1,0 +1,257 @@
+"""Private, immutable-name scope-4 evidence bundles (local POSIX filesystems).
+
+Retain exact verified bytes, not a new backup receipt or provider attestation.
+A historical review is deliberately not a new session claim or freshness proof.
+Only the caller's independently retained context and digest anchor that review.
+"""
+from contextlib import contextmanager
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import stat
+import struct
+import tempfile
+import time
+
+from scripts import check_encrypted_upload_evidence as evidence
+from scripts import collector_transcript
+
+MAGIC = b'StreamRec retained upload evidence v1\0'
+LIMITS = {
+    'receipt': evidence.MAX_BYTES, 'scope': evidence.MAX_BYTES,
+    'manifest': evidence.MAX_BYTES, 'observation': evidence.MAX_BYTES,
+    'manifest_key': 44, 'observation_key': 44, 'transport_key': 44,
+    'manifest_signature': 64, 'observation_signature': 64,
+    'transcript': collector_transcript.MAX_BYTES,
+}
+HEADER_LIMIT = 4096
+MAX_BYTES = len(MAGIC) + 4 * (len(LIMITS) + 1) + HEADER_LIMIT + sum(LIMITS.values())
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def validate_context(context):
+    fields = {'schema', 'challenge', 'receipt_sha256', 'scope_sha256',
+              'manifest_fingerprint', 'observation_fingerprint', 'issued', 'expires', 'verified_at'}
+    evidence.require(isinstance(context, dict) and set(context) == fields
+                     and type(context['schema']) is int and context['schema'] == 1)
+    for name in ('challenge', 'receipt_sha256', 'scope_sha256', 'manifest_fingerprint', 'observation_fingerprint'):
+        evidence.require(isinstance(context[name], str) and evidence.SHA.fullmatch(context[name]) is not None)
+    evidence.require(context['manifest_fingerprint'] != context['observation_fingerprint']
+                     and all(evidence.timestamp(context[k]) for k in ('issued', 'expires', 'verified_at'))
+                     and context['issued'] <= context['verified_at'] < context['expires']
+                     and 1 <= context['expires'] - context['issued'] <= 3600)
+
+
+def encode(context, parts):
+    validate_context(context)
+    evidence.require(set(parts) == set(LIMITS))
+    header = json.dumps(context, sort_keys=True, separators=(',', ':')).encode('ascii')
+    chunks = [MAGIC, struct.pack('!I', len(header)), header]
+    for name, limit in LIMITS.items():
+        raw = parts[name]
+        evidence.require(isinstance(raw, bytes) and 0 < len(raw) <= limit)
+        chunks.extend((struct.pack('!I', len(raw)), raw))
+    return b''.join(chunks)
+
+
+def decode(raw):
+    evidence.require(isinstance(raw, bytes) and len(MAGIC) < len(raw) <= MAX_BYTES and raw.startswith(MAGIC))
+    pos = len(MAGIC)
+    def take(limit):
+        nonlocal pos
+        evidence.require(len(raw) - pos >= 4)
+        size = struct.unpack_from('!I', raw, pos)[0]
+        pos += 4
+        evidence.require(0 < size <= limit and size <= len(raw) - pos)
+        value = raw[pos:pos+size]
+        pos += size
+        return value
+    context = evidence.strict_json(take(HEADER_LIMIT))
+    validate_context(context)
+    parts = {name: take(limit) for name, limit in LIMITS.items()}
+    evidence.require(pos == len(raw))
+    return context, parts
+
+
+@contextmanager
+def materialize(parts, remaining):
+    """Verify a single private snapshot, never re-read caller-owned paths."""
+    with tempfile.TemporaryDirectory(prefix='streamrec-evidence-snapshot-') as folder:
+        paths = {}
+        for name in LIMITS:
+            remaining()
+            path = Path(folder) / name
+            with path.open('xb') as stream:
+                stream.write(parts[name])
+            if os.name != 'nt':
+                path.chmod(0o600)
+            paths[name] = path
+        remaining()
+        yield paths
+
+
+def snapshot(inputs, remaining):
+    evidence.require(set(inputs) == set(LIMITS))
+    parts = {}
+    for name, limit in LIMITS.items():
+        remaining()
+        evidence.require(inputs[name] is not None)
+        parts[name] = evidence.read_bytes(Path(inputs[name]), limit)
+    remaining()
+    return parts
+
+
+def identity(info):
+    return (info.st_dev, info.st_ino)
+
+
+def private_dir(info):
+    evidence.require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                     and not info.st_mode & 0o077)
+
+
+@contextmanager
+def directory(path):
+    # The independent authority provisions this private LOCAL directory.
+    # Fail closed where no pinned dirfd and directory fsync are available.
+    evidence.require(os.name == 'posix' and hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY'))
+    path = Path(path).absolute()
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        private_dir(info)
+        def current():
+            observed = path.lstat()
+            private_dir(observed)
+            evidence.require(identity(info) == identity(observed))
+        current()
+        yield fd, current
+    finally:
+        os.close(fd)
+
+
+def private_file(info):
+    evidence.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                     and not info.st_mode & 0o077 and info.st_nlink == 1)
+
+
+def publish(root, context, parts, remaining):
+    """One no-replace publication, with file and directory durability fences.
+
+    Any error after linking is ambiguous: retain the file, report no success.
+    Never overwrite or delete an existing evidence bundle on retry.
+    """
+    remaining()
+    raw = encode(context, parts)
+    checksum = digest(raw)
+    name = context['challenge'] + '.srev'
+    with directory(root) as (fd, current):
+        temporary = '.srev-' + secrets.token_hex(16)
+        output = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        owns_temp = True
+        created = None
+        try:
+            with os.fdopen(output, 'wb') as stream:
+                created = identity(os.fstat(stream.fileno()))
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+                info = os.fstat(stream.fileno())
+                private_file(info)
+                evidence.require(info.st_size == len(raw))
+            remaining()
+            current()
+            evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == identity(info))
+            os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            evidence.require(identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == created)
+            os.unlink(temporary, dir_fd=fd)
+            owns_temp = False
+            os.fsync(fd)
+            current()
+            final = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            private_file(final)
+            evidence.require(identity(final) == identity(info) and final.st_size == len(raw)
+                             and final.st_mtime_ns == info.st_mtime_ns)
+            # Re-read the exact bounded public inode. Link/unlink legitimately
+            # changes ctime, but replacement or modified bytes cannot be
+            # acknowledged as the snapshot we verified.
+            retained, observed = read_pinned(fd, name)
+            evidence.require(retained == raw and identity(observed) == identity(info))
+            current()
+            remaining()
+        finally:
+            if owns_temp and created is not None:
+                # Do not remove a substituted name even on a failed attempt.
+                # The trusted private directory is still a prerequisite; this
+                # check is not atomic against a malicious same-UID writer.
+                try:
+                    if identity(os.stat(temporary, dir_fd=fd, follow_symlinks=False)) == created:
+                        os.unlink(temporary, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+    return {'name': name, 'sha256': checksum, 'context': dict(context)}
+
+
+def read_pinned(fd, name):
+    file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(file_fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        private_file(before)
+        evidence.require(0 < before.st_size <= MAX_BYTES)
+        raw = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+        stamp = lambda st: (identity(st), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        final = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        private_file(final)
+        evidence.require(len(raw) == before.st_size and stamp(before) == stamp(after) == stamp(final))
+        return raw, final
+
+
+def read_archive(path):
+    path = Path(path).absolute()
+    with directory(path.parent) as (fd, current):
+        raw, _ = read_pinned(fd, path.name)
+        current()
+        return raw
+
+
+def review(path, *, expected_sha256, expected_context, timeout=300):
+    """Recheck historical signed statements against independently retained pins.
+
+    This does not consume a challenge again, prove the authority accepted it,
+    establish present-day freshness, or authorize any mutation/deletion.
+    """
+    evidence.require(type(timeout) is int and 1 <= timeout <= 3600)
+    deadline = time.monotonic() + timeout
+    def remaining():
+        left = deadline - time.monotonic()
+        evidence.require(left > 0)
+        return min(5, left)
+    validate_context(expected_context)
+    evidence.require(isinstance(expected_sha256, str) and evidence.SHA.fullmatch(expected_sha256) is not None)
+    raw = read_archive(path)
+    evidence.require(hmac.compare_digest(digest(raw), expected_sha256))
+    context, parts = decode(raw)
+    evidence.require(context == expected_context)
+    evidence.require(digest(parts['receipt']) == context['receipt_sha256']
+                     and digest(parts['scope']) == context['scope_sha256'])
+    scope = evidence.strict_json(parts['scope'])
+    evidence.require(isinstance(scope, dict) and scope.get('schema') == 4)
+    with materialize(parts, remaining) as paths:
+        result = evidence.compare_authenticated(paths['receipt'], paths['manifest'], paths['observation'],
+            challenge=context['challenge'], manifest_key=paths['manifest_key'],
+            manifest_fingerprint=context['manifest_fingerprint'], manifest_signature=paths['manifest_signature'],
+            observation_key=paths['observation_key'], observation_fingerprint=context['observation_fingerprint'],
+            observation_signature=paths['observation_signature'], scope=scope, scope_digest=context['scope_sha256'],
+            expected_receipt_digest=context['receipt_sha256'], now=context['verified_at'],
+            not_before=context['issued'], max_age=context['expires']-context['issued'], remaining=remaining,
+            transcript_path=paths['transcript'], transport_key=paths['transport_key'])
+    remaining()
+    return {**result, 'comparison': 'historical_signed_statements_verified',
+            'freshness': 'not_established', 'archive_sha256': expected_sha256}
