@@ -76,10 +76,13 @@ def ledger(path, *, create=False):
         db.close()
 
 
-def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, ttl=300, now=None, scope_path=None):
-    current = int(time.time()) if now is None else now
+def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, ttl=300, now=None, scope_path=None,
+          require_independent_claim=False):
+    started = time.monotonic()
+    wall_started = time.time() if now is None else now
+    current = int(wall_started) if now is None else now
     evidence.require(evidence.timestamp(current) and type(ttl) is int and 1 <= ttl <= 3600
-                     and evidence.timestamp(current + ttl))
+                     and evidence.timestamp(current + ttl) and type(require_independent_claim) is bool)
     for pin in (manifest_fingerprint, observation_fingerprint):
         evidence.require(isinstance(pin, str) and evidence.SHA.fullmatch(pin) is not None)
     evidence.require(manifest_fingerprint != observation_fingerprint)
@@ -91,6 +94,12 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
         if scope['schema']==2:
             evidence.require(scope['collector_key_sha256']==observation_fingerprint)
         commitment = evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
+    if require_independent_claim:
+        # Opt-in mode requires the independently reviewed full object set
+        # and pin. Tag the existing ledger commitment, not a new DB schema.
+        # Older verifier code cannot interpret this as an ordinary receipt.
+        evidence.require(scope_path is not None and scope['schema']==2)
+        commitment='v3:'+commitment[3:]
     challenge = secrets.token_hex(32)
     with ledger(path, create=True) as db:
         db.execute('BEGIN IMMEDIATE')
@@ -105,11 +114,15 @@ def issue(path, receipt_path, manifest_fingerprint, observation_fingerprint, *, 
             os.fsync(fd)
         finally:
             os.close(fd)
+    final = time.time() if now is None else now
+    elapsed = time.monotonic()-started
+    evidence.require(wall_started <= final < current+ttl and 0<=elapsed<current+ttl-wall_started)
     return {'challenge': challenge, 'expires_at': current + ttl}
 
 
 def consume(path, challenge, receipt_path, manifest_path, observation_path, *, manifest_key,
-            manifest_signature, observation_key, observation_signature, now=None, scope_path=None):
+            manifest_signature, observation_key, observation_signature, now=None, scope_path=None,
+            claim_final=None):
     started = time.monotonic()
     wall_started = time.time() if now is None else now
     current = int(wall_started) if now is None else now
@@ -122,35 +135,56 @@ def consume(path, challenge, receipt_path, manifest_path, observation_path, *, m
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT receipt,manifest_pin,observation_pin,issued,expires,consumed '
                          'FROM sessions WHERE challenge=?', (challenge,)).fetchone()
-        evidence.require(row is not None and row[5] == 0 and row[3] <= current <= row[4])
+        evidence.require(row is not None and row[5] == 0
+                         and evidence.timestamp(row[3]) and evidence.timestamp(row[4])
+                         and 1<=row[4]-row[3]<=3600 and row[3]<=wall_started<row[4])
         receipt, manifest_pin, observation_pin, issued, expires, _ = row
         evidence.require(isinstance(receipt, str))
         changed = db.execute('UPDATE sessions SET consumed=1 WHERE challenge=? AND consumed=0', (challenge,))
         evidence.require(changed.rowcount == 1)
+    def remaining():
+        final=time.time() if now is None else now
+        elapsed=time.monotonic()-started
+        budget=expires-wall_started-elapsed
+        evidence.require(wall_started<=final<expires and 0<=elapsed and budget>0)
+        return min(5,budget,expires-final)
+    remaining()
+    independent=receipt.startswith('v3:')
+    evidence.require((callable(claim_final) if independent else claim_final is None))
     scoped = {}
-    if receipt.startswith('v2:'):
+    if independent or receipt.startswith('v2:'):
         evidence.require(scope_path is not None)
         scope, scope_digest = evidence.read(scope_path)
         _, receipt_digest = evidence.read(receipt_path)
         evidence.validate_scope(scope,receipt_digest)
-        evidence.require(receipt == evidence.scoped_receipt_commitment(receipt_digest,scope_digest))
+        commitment=evidence.scoped_receipt_commitment(receipt_digest,scope_digest)
+        if independent:
+            evidence.require(scope['schema']==2 and scope['collector_key_sha256']==observation_pin)
+            commitment='v3:'+commitment[3:]
+        evidence.require(receipt == commitment)
         receipt = receipt_digest
         scoped = {'scope':scope,'scope_digest':scope_digest}
     else:
         evidence.require(scope_path is None)
+    if independent:
+        # The independently managed authority must atomically consume this
+        # FINAL-verification challenge before expensive signature checks.
+        # Its storage, clock, authorization and trust are outside this process.
+        evidence.require(claim_final(challenge,commitment,manifest_pin,observation_pin,
+                                     issued,expires,timeout=remaining()) is True)
+        remaining()
     result = evidence.compare_authenticated(receipt_path, manifest_path, observation_path,
         challenge=challenge, manifest_key=manifest_key, manifest_fingerprint=manifest_pin,
         manifest_signature=manifest_signature, observation_key=observation_key,
         observation_fingerprint=observation_pin, observation_signature=observation_signature,
-        expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued, **scoped)
+        expected_receipt_digest=receipt, not_before=issued, now=current, max_age=expires-issued,
+        remaining=remaining, **scoped)
     # A real verification can cross the session deadline. Do not report a
     # successful result after it; deterministic fixture clocks are explicit.
-    final = time.time() if now is None else now
     # A wall clock may stall or move back within the same integer second.
     # The elapsed budget covers lock acquisition, the durable claim and all
     # verification. It cannot prove clock/ledger integrity across restarts.
-    elapsed = time.monotonic() - started
-    evidence.require(wall_started <= final <= expires and 0 <= elapsed <= expires-wall_started)
+    remaining()
     return result
 
 

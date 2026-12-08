@@ -305,7 +305,7 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
                           manifest_key, manifest_fingerprint, manifest_signature,
                           observation_key, observation_fingerprint, observation_signature,
                           now=None, max_age=300, expected_receipt_digest=None, not_before=None,
-                          scope=None, scope_digest=None):
+                          scope=None, scope_digest=None, remaining=None):
     """Verify two independently pinned producer keys and verifier challenge.
 
     A successful comparison authenticates the supplied statements under those
@@ -313,6 +313,9 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
     owns challenge freshness/one-time consumption and producer key custody.
     """
     require(type(max_age) is int and 1 <= max_age <= 3600)
+    def budget():
+        return 5 if remaining is None else remaining()
+    budget()
     receipt, receipt_digest = read(receipt_path)
     if expected_receipt_digest is not None:
         require(isinstance(expected_receipt_digest, str) and SHA.fullmatch(expected_receipt_digest) is not None
@@ -327,14 +330,16 @@ def compare_authenticated(receipt_path, manifest_path, observation_path, *, chal
         if scope['schema']==2:
             require(hmac.compare_digest(scope['collector_key_sha256'],observation_fingerprint))
     verify_signature(first, read_bytes(manifest_signature, 64),
-                     signature_message('manifest', challenge, manifest_digest))
+                     signature_message('manifest', challenge, manifest_digest), timeout=budget())
     verify_signature(second, read_bytes(observation_signature, 64),
-                     signature_message('observation', challenge, observation_digest))
+                     signature_message('observation', challenge, observation_digest), timeout=budget())
+    budget()
     result = compare_values(receipt, receipt_digest, manifest, manifest_digest, observation,
                             now=now, max_age=max_age, scope=scope, scope_digest=scope_digest, not_before=not_before)
     if not_before is not None:
         require(timestamp(not_before) and observation['observed_at'] >= not_before)
     result['comparison'] = 'matched_scoped_authenticated_statements' if scope is not None else 'matched_authenticated_statements'
+    budget()
     return result
 
 

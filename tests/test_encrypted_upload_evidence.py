@@ -280,6 +280,83 @@ class EncryptedUploadEvidenceTests(unittest.TestCase):
                 session.consume(path,issued['challenge'],self.receipt,self.manifest,self.observation,**dummy)
             compare.assert_called_once()
 
+    def test_independent_final_claim_survives_local_ledger_rollback(self):
+        root=self.receipt.parent
+        path=root/'local.sqlite3'; scope_path=root/'scope.json'
+        scope={'schema':2,'provider':'google_drive_v3','namespace_id':'fixture_namespace',
+               'root_id':'vault','collector_principal':'fixture_collector','mapping_profile_sha256':'c'*64,
+               'receipt_sha256':self.plan['receipt_sha256'],'plaintext_sha256':{'media':'d'*64,'metadata':'e'*64},
+               'object_set_sha256':evidence.object_set_commitment(self.plan['objects']),'collector_key_sha256':'b'*64}
+        self.write(scope_path,scope)
+        pins=('a'*64,'b'*64)
+        issued=session.issue(path,self.receipt,*pins,now=1000,ttl=30,scope_path=scope_path,
+                             require_independent_claim=True)
+        challenge=issued['challenge']; snapshot=path.read_bytes()
+        dummy=dict(manifest_key=self.manifest,manifest_signature=self.manifest,
+                   observation_key=self.observation,observation_signature=self.observation,
+                   now=1010,scope_path=scope_path)
+        authority=root/'independent.sqlite3'
+        with sqlite3.connect(authority) as db:
+            db.execute('CREATE TABLE claims(challenge TEXT PRIMARY KEY, commitment TEXT NOT NULL)')
+        def claim(value,commitment,manifest_pin,observation_pin,issued_at,expires,*,timeout):
+            self.assertEqual((value,manifest_pin,observation_pin,issued_at,expires),
+                             (challenge,*pins,1000,1030))
+            self.assertTrue(commitment.startswith('v3:'))
+            self.assertGreater(timeout,0);self.assertLessEqual(timeout,5)
+            with sqlite3.connect(authority) as db:
+                return db.execute('INSERT OR IGNORE INTO claims VALUES (?,?)',(value,commitment)).rowcount==1
+        def consume(**kw):
+            return session.consume(path,challenge,self.receipt,self.manifest,self.observation,**{**dummy,**kw})
+        with patch.object(evidence,'compare_authenticated',return_value={'comparison':'fixture'}) as verify:
+            # No silent fallback if the caller forgets the external authority.
+            with self.assertRaises(ValueError):consume()
+            verify.assert_not_called()
+            path.write_bytes(snapshot)
+            self.assertEqual(consume(claim_final=claim),{'comparison':'fixture'})
+            path.write_bytes(snapshot)
+            with self.assertRaises(ValueError):consume(claim_final=claim)
+            verify.assert_called_once()
+            path.write_bytes(snapshot)
+            # Even a truthy response is not an authenticated successful claim.
+            with self.assertRaises(ValueError):consume(claim_final=lambda *a,**kw:1)
+            verify.assert_called_once()
+        with sqlite3.connect(authority) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM claims').fetchone(),(1,))
+
+    def test_issue_and_claim_budget_includes_slow_durable_operations(self):
+        root=self.receipt.parent;path=root/'deadline.sqlite3'
+        elapsed=[0.]
+        real_read=evidence.read
+        def slow_read(*args):
+            elapsed[0]=1.0
+            return real_read(*args)
+        with patch.object(session.time,'time',return_value=1000.5), \
+             patch.object(session.time,'monotonic',side_effect=lambda:elapsed[0]), \
+             patch.object(evidence,'read',side_effect=slow_read):
+            with self.assertRaises(ValueError):
+                session.issue(path,self.receipt,'a'*64,'b'*64,ttl=1)
+        path=root/'consume.sqlite3'
+        issued=session.issue(path,self.receipt,'a'*64,'b'*64,now=1000,ttl=10)
+        dummy=dict(manifest_key=self.manifest,manifest_signature=self.manifest,
+                   observation_key=self.observation,observation_signature=self.observation)
+        elapsed[0]=0
+        real_ledger=session.ledger
+        from contextlib import contextmanager
+        @contextmanager
+        def slow_ledger(*args,**kw):
+            with real_ledger(*args,**kw) as db:
+                yield db
+            elapsed[0]=1.0
+        with patch.object(session.time,'time',return_value=1009.5), \
+             patch.object(session.time,'monotonic',side_effect=lambda:elapsed[0]), \
+             patch.object(session,'ledger',slow_ledger), \
+             patch.object(evidence,'compare_authenticated') as compare:
+            with self.assertRaises(ValueError):
+                session.consume(path,issued['challenge'],self.receipt,self.manifest,self.observation,**dummy)
+            compare.assert_not_called()
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute('SELECT consumed FROM sessions').fetchone(),(1,))
+
     @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL CLI needed for independent signature fixture')
     def test_scoped_mapping_and_per_object_observations_fail_closed(self):
         root=self.receipt.parent; ledger=root/'scoped.sqlite3'; scope_path=root/'scope.json'

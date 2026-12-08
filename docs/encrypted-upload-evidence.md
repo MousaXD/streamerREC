@@ -327,3 +327,27 @@ Fractional wall-clock deadlines are not rounded up, and the final comparison
 is fenced by the same deadline. A blocked external adapter or kernel operation
 still cannot be forcibly interrupted by this contract alone. Nested duplicate
 and nonfinite JSON values are rejected before acceptance.
+
+### Optional independently consumed final-verification challenge
+
+Library callers may issue a session with `require_independent_claim=True`
+and an independently reviewed scope schema 2. The existing receipt commitment
+column stores a distinct `v3:` tagged commitment; no SQLite schema migration
+or reinterpretation of legacy challenges occurs. Verification must pass
+`claim_final(challenge, commitment, manifest_pin, observation_pin, issued,
+expires, *, timeout)`. This trusted adapter must atomically consume the
+final-verification challenge in an independent, protected authority and
+return exactly `True`; the adapter must authenticate and authorize the
+entire bound tuple. Its timeout is at most the remaining session budget.
+The local challenge is durably consumed first even if the adapter or later
+signature verification fails. No fallback to a local-only claim is allowed.
+The final claim is distinct from the producer's pre-collection claim.
+
+The separate SQLite authority fixture rejects reuse after restoring a local
+ledger snapshot, but neither SQLite file is inherently rollback resistant.
+A real authority requires independent durable monotonic state, authenticated
+access, trusted time and key custody. No production provider integration,
+signing keys, or deletion authorization is supplied. A blocking adapter or
+filesystem operation is not forcibly interrupted by elapsed-time checks;
+late results cannot be accepted. Legacy session modes remain supported and
+do not acquire the new guarantee merely by using the updated verifier.
