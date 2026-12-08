@@ -13,6 +13,32 @@ import state_store
 
 
 class SnapshotWriteEfficiencyTests(unittest.TestCase):
+    def test_journal_page_cannot_substitute_later_rows_for_missing_sequence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            data = {'channels': {}, 'settings': {}, 'recordings': {'r': {
+                'viewer_room_id': '123', 'media_started_at': 1000,
+                'signer_event_journal_revision': 'r1', 'signer_event_journal_count': 3}}}
+            rows = [{'event_key': str(i)*64, 'seconds': i, 'metric': 'likes',
+                     'count': 1, 'room_id': '123'} for i in range(3)]
+            state_store.save(path, data, signer_append=('r', None, rows))
+            page = lambda offset, limit: state_store.signer_event_page(
+                path, 'r', '123', 1000, 'r1', 3, offset, limit)
+            self.assertEqual([r['seconds'] for r in page(0, 2)], [0, 1])
+            self.assertEqual(page(3, 1), [])
+            self.assertEqual(page(10**30, 1), [])
+            with state_store.connect(path) as db:
+                db.execute("DELETE FROM signer_events WHERE recording_id='r' AND seq=1")
+            with self.assertRaisesRegex(ValueError, 'journal incomplete'):
+                page(0, 2)
+            with state_store.connect(path) as db:
+                db.execute("UPDATE signer_events SET seq=3 WHERE recording_id='r' AND seq=2")
+            data['recordings']['r'].update(signer_event_journal_revision='r2', signer_event_journal_count=4)
+            with self.assertRaises(ValueError):
+                state_store.save(path, data, signer_append=('r', 'r1', [
+                    {'event_key':'3'*64,'seconds':3,'metric':'likes','count':1,'room_id':'123'}]))
+            self.assertEqual(state_store.load(path)['recordings']['r']['signer_event_journal_revision'], 'r1')
+
     def test_snapshot_identity_changes_even_if_wall_clock_stalls_or_reverses(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.json'

@@ -134,6 +134,12 @@ def _append_signer_events(db, data, append):
             or expected != old_count+len(rows) or expected > MAX_SIGNER_EVENTS
             or not rows):
         raise ValueError('Signer journal revision or capacity mismatch')
+    # The indexed high-water must agree with the journal metadata. Do not
+    # append after a missing tail or an undeclared row, even if its key differs.
+    tail = db.execute('SELECT MAX(seq) FROM signer_events WHERE recording_id=?',
+                      (rid,)).fetchone()[0]
+    if tail != (old_count-1 if old_count else None):
+        raise ValueError('Signer journal high-water mismatch')
     inserts = []
     for seq,row in enumerate(rows,old_count):
         if (set(row) != {'event_key','seconds','metric','count','room_id'}
@@ -232,6 +238,11 @@ def write_snapshot_json(state_file, out, *, saved):
 
 def signer_event_page(state_file, rid, room, start, revision, count, offset, limit):
     """Read an indexed immutable prefix without creating or modifying a DB."""
+    if (type(count) is not int or not 0 <= count <= MAX_SIGNER_EVENTS
+            or type(offset) is not int or offset < 0
+            or type(limit) is not int or not 1 <= limit <= 500
+            or (count and not revision)):
+        raise ValueError('Invalid signer journal page')
     if not revision and not count:
         return []
     path=Path(state_file).with_suffix('.sqlite3')
@@ -244,12 +255,18 @@ def signer_event_page(state_file, rid, room, start, revision, count, offset, lim
                         (rid,)).fetchone()
         if meta != (room,start,revision,count):
             raise ValueError('Signer journal snapshot changed')
-        rows=[json.loads(row[0]) for row in db.execute(
-            'SELECT payload FROM signer_events WHERE recording_id=? AND seq>=? ORDER BY seq LIMIT ?',
-            (rid,offset,limit))]
-        if len(rows)!=max(0,min(limit,count-offset)):
+        # Avoid binding unbounded user offsets to SQLite's signed 64-bit int.
+        # Constrain the range to the declared snapshot, not a LIMIT that
+        # could silently substitute a later row for a missing sequence.
+        if offset >= count:
+            return []
+        end = min(count, offset+limit)
+        rows = db.execute(
+            'SELECT seq,payload FROM signer_events WHERE recording_id=? AND seq>=? AND seq<? ORDER BY seq',
+            (rid,offset,end)).fetchall()
+        if len(rows) != end-offset or any(seq != offset+i for i,(seq,_) in enumerate(rows)):
             raise ValueError('Signer journal incomplete')
-        return rows
+        return [json.loads(payload) for _,payload in rows]
     finally:
         db.close()
 
