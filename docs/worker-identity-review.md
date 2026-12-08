@@ -332,3 +332,30 @@ a final post-publication sample succeeds. A failed mirror verification may
 invalidate the generation, making a subsequent successful copy insufficient
 until retry/check. All-absent legacy tickets remain compatible; mixed tickets
 fail closed. No lease or remote deletion authority is created.
+
+### Owned synchronization admission, restart and catalog publication
+
+Queued sync now acquires the per-recording operation owner before saving a
+pending marker, even for a first upload with no existing receipt. The job
+runner no longer clears admission outside that owner or overwrites the
+record's invalidation with a stale failure message. Error details remain in
+the job. Pause/cancel continues to drain an already admitted sync file;
+task cancellation or a lost proof leaves pending state. A competing owner
+retains its busy marker. Current path (including absence), local inode
+identity, selected policy, receipt and metadata samples must agree through
+mirror work and final ping. Every queued sync receipt publication and
+completion compares selected committed policy under the SQLite writer
+transaction, after durable admission; the last committed receipt and
+checkpoint are sampled before completion. Existing checkpoint projection CAS
+remains active. No second unguarded sync save occurs after completion.
+All-absent legacy worker tickets remain weaker historical behavior; modern
+tickets must agree, and a new attempt needs fresh evidence. A sampled ticket
+does not lease remote state or exclude raw/same-UID writers.
+
+Catalog recovery rechecks prospective local path safety and exclusive name
+after the final worker ping. New index publication requires the ID absent and
+no conflicting committed pathname under the same SQLite writer transaction,
+before appending checkpoint intent. A competing committed row is preserved,
+and stale metadata ownership requires reconciliation. No full-media reads
+or extra filesystem walks on playback. These checks are linear in the index
+at publication, not an atomic lease of a future filesystem pathname.

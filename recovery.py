@@ -208,6 +208,17 @@ def recover_record(payload, root, *, allow_quick=False):
     if record.get('url'): approved_url(record['url'])
     if type(record.get('bytes')) is not int or record['bytes']!=ref['bytes'] or not record.get('created_at'):raise ValueError('Invalid recorded size or date')
     path=Path(root)/'_recovered'/rid/filename
+    require_recovery_path(path)
+    record.update(filepath=str(path),filename=filename,backup=ref)
+    if quick:
+        record['catalog_recovered_at']=ref['quick_checked_at']
+    else:
+        record['local_removed_at']=ref['verified_at']
+    return record
+
+
+def require_recovery_path(path):
+    """Check the prospective recovered pathname at admission and publication."""
     try:
         # lstat also rejects dangling links, and a regular file occupying an
         # intermediate directory must not produce an unusable recovery entry.
@@ -221,9 +232,3 @@ def recover_record(payload, root, *, allow_quick=False):
         else: raise ValueError('Recovery path is already occupied')
     except (OSError,RuntimeError) as exc:
         raise ValueError('Recovery path is unsafe') from exc
-    record.update(filepath=str(path),filename=filename,backup=ref)
-    if quick:
-        record['catalog_recovered_at']=ref['quick_checked_at']
-    else:
-        record['local_removed_at']=ref['verified_at']
-    return record

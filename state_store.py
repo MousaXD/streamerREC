@@ -313,8 +313,30 @@ def _append_signer_events(db, data, append):
                (rid,room,start,revision,expected))
 
 
+def _require_policy(db, policy):
+    if policy is not None:
+        names, expected = policy
+        actual = {name:_strict_snapshot_json(payload) for name,payload in db.execute(
+            "SELECT id,payload FROM entities WHERE kind='settings' AND id IN ("+
+            ','.join('?' for _ in names)+')', tuple(names))}
+        if _exact_json(actual)!=_exact_json(expected):
+            raise SnapshotConflict('Committed backup policy changed')
+
+
+def _require_exclusive_path(db, rid, target, path_key):
+    # Inspect every decoded filepath occurrence, including escaped keys.
+    for value, kind in db.execute(
+            "SELECT j.value, j.type FROM entities, json_each(entities.payload) j "
+            "WHERE entities.kind='recordings' AND entities.id<>? AND j.key='filepath'",(rid,)):
+        if kind=='null' or value=='':
+            continue
+        if kind!='text' or path_key(value)==target:
+            raise SnapshotConflict('Shared or invalid committed recording pathname')
+
+
 def save(state_file, data, *, signer_append=None, reuse_revision=None,
-         expected_revision=_UNSPECIFIED_REVISION, owner=None, checkpoint=None):
+         expected_revision=_UNSPECIFIED_REVISION, owner=None, checkpoint=None,
+         backup_policy=None, new_record=None):
     with connect(state_file,owner=owner) as db:
         # Acquire the writer lock before reading the previous snapshot IDs.
         db.execute('BEGIN IMMEDIATE')
@@ -322,6 +344,12 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
             current = db.execute('SELECT saved FROM revisions WHERE id=1').fetchone()
             if current != (None if expected_revision is None else (expected_revision,)):
                 raise SnapshotConflict('Snapshot revision changed before save')
+        _require_policy(db,backup_policy)
+        if new_record is not None:
+            rid,path_key=new_record
+            if db.execute("SELECT 1 FROM entities WHERE kind='recordings' AND id=?",(rid,)).fetchone():
+                raise SnapshotConflict('Recovered recording ID is already committed')
+            _require_exclusive_path(db,rid,path_key(data['recordings'][rid]['filepath']),path_key)
         if checkpoint is not None:
             # Validate the previously committed protection projection under
             # the same writer transaction, before appending any new intent.
@@ -404,24 +432,9 @@ def recording_snapshot_guard(state_file, rid, fields, *, saved, field_names,
                               (REMOVAL_CHECKPOINT_KEY,)).fetchone()
             if marker is None or _exact_json(_strict_snapshot_json(marker[0]))!=_exact_json(checkpoint_tip):
                 raise SnapshotConflict('Removal checkpoint changed in committed snapshot')
-        if policy is not None:
-            names, expected = policy
-            actual = {name:_strict_snapshot_json(payload) for name,payload in db.execute(
-                "SELECT id,payload FROM entities WHERE kind='settings' AND id IN ("+
-                ','.join('?' for _ in names)+')', tuple(names))}
-            if _exact_json(actual)!=_exact_json(expected):
-                raise SnapshotConflict('Committed removal policy changed')
+        _require_policy(db,policy)
         if path_key is not None:
-            target=path_key(rec['filepath'])
-            # Inspect every decoded filepath occurrence, including escaped and
-            # duplicate keys, without deserializing every full media payload.
-            for value, kind in db.execute(
-                    "SELECT j.value, j.type FROM entities, json_each(entities.payload) j "
-                    "WHERE entities.kind='recordings' AND entities.id<>? AND j.key='filepath'",(rid,)):
-                if kind=='null' or value=='':
-                    continue
-                if kind!='text' or path_key(value)==target:
-                    raise SnapshotConflict('Shared or invalid committed recording pathname')
+            _require_exclusive_path(db,rid,path_key(rec['filepath']),path_key)
         yield
 
 

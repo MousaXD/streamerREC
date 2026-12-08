@@ -817,6 +817,59 @@ with state_store.application_owner(main.STATE_FILE) as owner:
             self.assertEqual(await main._recover_one(ref['metadata'],job),0)
         self.assertEqual(main.recordings['r2']['backup'],ref)
 
+    async def test_catalog_recovery_refuses_late_committed_index_conflict(self):
+        import sqlite3
+        root,ref,job=self.quick_removal_fixture(nested=True)
+        job.update(quick_recover=True,catalog_legacy=True,catalog_target=main._catalog_location(True))
+        ref={k:v for k,v in ref.items() if k not in ('verified_at','signature')}
+        ref['media']=ref['media'].replace('/r1/','/r2/')
+        ref['metadata']=ref['media'].rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        payload={'ref':ref,'recording':{**self.meta,'id':'r2'},'proof_identity':ticket}
+        path=self.root/'_recovered'/'r2'/self.meta['filename']
+        for conflict in ('r2','other'):
+            with self.subTest(conflict=conflict):
+                main.recordings.pop('r2',None);main._state_load_failed=False
+                async def call(op,**kw):
+                    if op=='catalog_record_fast':return payload
+                    if not kw.get('proof_identity'):return {'catalog_record_fast_protocol':1}
+                    with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                        db.execute("INSERT INTO entities(kind,id,payload) VALUES('recordings',?,?)",
+                            (conflict,json.dumps({'id':conflict,'filepath':str(path),'status':'completed'})))
+                    return {'proof_identity':ticket}
+                with state_store.application_owner(main.STATE_FILE) as owner:
+                    with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None):
+                        _,main._state_owner_revision=state_store.load(main.STATE_FILE,with_revision=True)
+                        self.assertTrue(main._save_state_sync(durable=True))
+                        with patch.object(main,'call_backup',side_effect=call):
+                            with self.assertRaisesRegex(RuntimeError,'persist recovered index'):
+                                await main._recover_one(ref['metadata'],job)
+                        self.assertTrue(main._state_load_failed)
+                        self.assertEqual(state_store.load(main.STATE_FILE)['recordings'][conflict]['filepath'],str(path))
+                        self.assertNotIn('backup',state_store.load(main.STATE_FILE)['recordings'][conflict])
+                self.assertNotIn('r2',main.recordings)
+                self.assertFalse(path.exists())
+
+    async def test_catalog_recovery_refuses_path_occupied_during_final_ping(self):
+        root,ref,job=self.quick_removal_fixture(nested=True)
+        job.update(quick_recover=True,catalog_legacy=True,catalog_target=main._catalog_location(True))
+        ref={k:v for k,v in ref.items() if k not in ('verified_at','signature')}
+        ref['media']=ref['media'].replace('/r1/','/r2/')
+        ref['metadata']=ref['media'].rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        payload={'ref':ref,'recording':{**self.meta,'id':'r2'},'proof_identity':ticket}
+        path=self.root/'_recovered'/'r2'/self.meta['filename']
+        async def call(op,**kw):
+            if op=='catalog_record_fast':return payload
+            if not kw.get('proof_identity'):return {'catalog_record_fast_protocol':1}
+            path.parent.mkdir(parents=True);path.write_bytes(b'unrelated')
+            return {'proof_identity':ticket}
+        with patch.object(main,'call_backup',side_effect=call):
+            with self.assertRaisesRegex(RuntimeError,'Recovery path'):
+                await main._recover_one(ref['metadata'],job)
+        self.assertNotIn('r2',main.recordings)
+        self.assertEqual(path.read_bytes(),b'unrelated')
+
     async def test_catalog_recovery_rejects_mode_drift_and_wrong_receipt(self):
         root,ref,job=self.quick_removal_fixture()
         job.update(quick_recover=True,catalog_legacy=False,catalog_target=main._catalog_location())
@@ -1128,6 +1181,159 @@ with state_store.application_owner(main.STATE_FILE) as owner:
         self.assertEqual(job['state'],'interrupted')
         self.assertIsNone(main._backup_playback_policy(self.rec)[0])
         self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup'],self.ref)
+
+    async def test_sync_crash_and_lost_final_reply_require_fresh_proof_after_restart(self):
+        import subprocess,sys
+        fixture=dict(record=self.rec,ref=self.ref,channel=self.channel,settings={**main.settings,
+                     'backup_mirrors':[{'destination':'mirror:fixture'}]})
+        (self.root/'fixture.json').write_text(json.dumps(fixture))
+        script="""
+import asyncio,copy,json,os,sys
+from pathlib import Path
+from unittest.mock import patch
+import main,state_store
+root=Path(sys.argv[1]);phase=sys.argv[2];fixture=json.loads((root/'fixture.json').read_text())
+main.RECORDINGS_DIR=root;main.STATE_FILE=root/'state.json';main.HARDENED=True
+main.settings=fixture['settings'];main.recordings={};main.channels={}
+main._state_load_failed=False;main._backup_job=None
+ticket={'schema':1,'instance':('1' if phase=='crash' else '2' if phase=='lost' else '3')*32,'epoch':0}
+ref=fixture['ref'];pings=0
+async def call(op,**kw):
+    global pings
+    if op=='sync':return {'ref':copy.deepcopy(ref),'signature':ref['signature'],'proof_identity':ticket}
+    if op=='replicate':
+        if phase=='crash':os._exit(73)
+        return {'ref':{**ref,'destination':'mirror:fixture'},'proof_identity':ticket}
+    if op=='verify':return {'verified':True,'proof_identity':ticket}
+    assert op=='ping',op
+    pings+=1
+    if phase=='lost' and pings==3:raise RuntimeError('fixture final reply lost')
+    return {'proof_identity':ticket}
+with state_store.application_owner(main.STATE_FILE) as owner:
+    main._state_owner_check=owner
+    main._state_removal_checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+    if phase=='crash':
+        main.recordings={'r1':fixture['record']};main.channels={'c1':fixture['channel']}
+        assert main._save_state_sync(durable=True)
+    else:
+        main._load_state()
+        assert not main._state_load_failed
+        rec=main.recordings['r1']
+        if phase=='review':
+            assert 'backup_error' not in rec and 'backup_checksum_required' not in rec
+            assert rec['backup_copies'][0]['destination']=='mirror:fixture'
+            sys.exit(0)
+        assert rec['backup_error']==main._SYNC_PENDING and rec['backup_checksum_required'] is True
+        main._recover_backup_jobs()
+        if phase=='lost':assert main._backup_job['state']=='interrupted'
+    job={'id':phase,'state':'running','action':'sync','ids':['r1'],'done':0,'succeeded':0,
+         'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+    main._backup_job=job
+    with patch.object(main,'call_backup',side_effect=call):
+        asyncio.run(main._run_backup(job))
+    assert phase!='crash'
+    assert pings==3,pings
+    if phase=='lost':
+        assert job['succeeded']==0 and 'lost' in job['failed']['r1']
+        assert main.recordings['r1']['backup_error']==main._SYNC_PENDING
+    else:assert job['succeeded']==1,job
+"""
+        for phase,code in (('crash',73),('lost',0),('success',0),('review',0)):
+            with self.subTest(phase=phase):
+                result=subprocess.run([sys.executable,'-B','-c',script,str(self.root),phase],
+                    timeout=10,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                self.assertEqual(result.returncode,code,result.stderr.decode(errors='replace')[-2000:])
+                saved=state_store.load(main.STATE_FILE)['recordings']['r1']
+                if phase in ('crash','lost'):
+                    self.assertEqual(saved['backup_error'],main._SYNC_PENDING)
+                    self.assertIs(saved['backup_checksum_required'],True)
+                else:
+                    self.assertNotIn('backup_error',saved)
+                    self.assertNotIn('backup_checksum_required',saved)
+                self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    async def test_first_sync_interrupted_after_primary_publication_is_not_usable(self):
+        import copy
+        main.settings['backup_mirrors']=[{'destination':'mirror:fixture'}]
+        job={'id':'job','state':'running','action':'sync','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        entered=asyncio.Event()
+        async def call(op,**kw):
+            if op=='sync':return {**self.result,'ref':copy.deepcopy(self.ref)}
+            self.assertEqual(op,'replicate');entered.set();await asyncio.Future()
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+             patch.object(main,'call_backup',side_effect=call):
+            task=asyncio.create_task(main._run_backup(job))
+            try:await asyncio.wait_for(entered.wait(),2)
+            finally:
+                task.cancel();await asyncio.gather(task,return_exceptions=True)
+        saved=state_store.load(main.STATE_FILE)['recordings']['r1']
+        self.assertIn('backup',saved)
+        self.assertEqual(saved.get('backup_error'),main._SYNC_PENDING)
+        self.assertIs(saved.get('backup_checksum_required'),True)
+        self.assertEqual(job['state'],'interrupted')
+        self.assertEqual(self.media.read_bytes(),b'fixture media')
+
+    async def test_sync_final_sample_rejects_local_identity_change(self):
+        self.rec['backup']=self.ref
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        job={'id':'job','state':'running','action':'sync','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        pings=0
+        async def call(op,**kw):
+            nonlocal pings
+            if op=='sync':return {**self.result,'proof_identity':ticket}
+            self.assertEqual(op,'ping');pings+=1
+            if pings==2:self.media.write_bytes(b'changed media')
+            return {'proof_identity':ticket}
+        with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+             patch.object(main,'call_backup',side_effect=call):
+            await main._run_backup(job)
+        self.assertEqual(job['succeeded'],0)
+        self.assertTrue(state_store.load(main.STATE_FILE)['recordings']['r1'].get('backup_checksum_required'))
+        self.assertEqual(self.media.read_bytes(),b'changed media')
+
+    async def test_sync_admission_cannot_invalidate_another_operation(self):
+        self.rec['backup']=self.ref
+        self.assertTrue(main._save_state_sync(durable=True))
+        job={'id':'job','state':'running','action':'sync','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        with patch.object(main,'_backup_operations',{'r1'}),patch.object(main,'_backup_busy',{'r1'}),patch.object(main,'_journal_backup'), \
+             patch.object(main,'_backup_progress',{}),patch.object(main,'call_backup',AsyncMock()) as call:
+            await main._run_backup(job)
+            call.assert_not_awaited()
+            self.assertEqual(main._backup_busy,{'r1'})
+        self.assertEqual(job['succeeded'],0)
+        self.assertNotIn('backup_error',state_store.load(main.STATE_FILE)['recordings']['r1'])
+        self.assertNotIn('backup_checksum_required',self.rec)
+
+    async def test_sync_final_sample_preserves_committed_policy_change(self):
+        import sqlite3
+        self.rec['backup']=self.ref
+        ticket={'schema':1,'instance':'1'*32,'epoch':3}
+        job={'id':'job','state':'running','action':'sync','ids':['r1'],'done':0,
+             'succeeded':0,'failed':{},'processed_bytes':0,'destination':'gdrive:fixture','mirrors':[]}
+        pings=0
+        async def call(op,**kw):
+            nonlocal pings
+            if op=='sync':return {**self.result,'proof_identity':ticket}
+            self.assertEqual(op,'ping');pings+=1
+            if pings==2:
+                with sqlite3.connect(main.STATE_FILE.with_suffix('.sqlite3')) as db:
+                    db.execute("UPDATE entities SET payload=? WHERE kind='settings' AND id='backup_destination'",
+                               (json.dumps('different:fixture'),))
+            return {'proof_identity':ticket}
+        with state_store.application_owner(main.STATE_FILE) as owner:
+            checkpoint=state_store.RemovalCheckpoint(main.STATE_FILE)
+            with patch.object(main,'_state_owner_check',owner),patch.object(main,'_state_owner_revision',None), \
+                 patch.object(main,'_state_removal_checkpoint',checkpoint),patch.object(main,'_journal_backup'), \
+                 patch.object(main,'_backup_progress',{}),patch.object(main,'call_backup',side_effect=call):
+                self.assertTrue(main._save_state_sync(durable=True))
+                await main._run_backup(job)
+                self.assertEqual(job['succeeded'],0)
+                self.assertTrue(main._state_load_failed)
+                self.assertEqual(state_store.load(main.STATE_FILE)['settings']['backup_destination'],'different:fixture')
+                self.assertEqual(state_store.load(main.STATE_FILE)['recordings']['r1']['backup_error'],main._SYNC_PENDING)
 
     async def test_sync_job_requires_one_current_primary_and_mirror_proof(self):
         import copy

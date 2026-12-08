@@ -368,7 +368,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             path=Path(d)/'state.json';socket=Path(d)/'worker.sock';socket.touch()
             recs={k:{'id':k,'status':'completed','bytes':100,'filename':k+'.mp4'} for k in ('r1','r2')}
             progress={'running':False}
-            async def copy(rec,dest,action):
+            async def copy(rec,dest,action,*,operation_job=None):
                 if rec['id']=='r1':main._backup_job['state']='pausing'
             with patch.object(main,'STATE_FILE',path),patch.object(main,'BACKUP_SOCKET',socket),patch.object(main,'recordings',recs),patch.object(main,'settings',{'backup_destination':'gdrive:fixture'}),patch.object(main,'_backup_progress',progress),patch.object(main,'_backup_job',None),patch.object(main,'_backup_task',None),patch.object(main,'_backup_busy',set()),patch.object(main,'_backup_one',AsyncMock(side_effect=copy)) as transfer,patch.object(main,'_save_state_sync',return_value=True):
                 main._start_backup('sync',['r1','r2']);await main._backup_task
@@ -444,7 +444,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 await main._backup_task
                 self.assertEqual(progress['last_periodic_finished'],before)
                 self.assertGreater(progress['last_finished'],before)
-                self.assertEqual(rec['backup_error'],'Remote unavailable')
+                self.assertEqual(state_store.jobs(path)[0]['failed']['r'],'Remote unavailable')
                 self.assertFalse(main._backup_interval_elapsed())
 
     async def test_auto_backup_rechecks_pending_jobs_after_validation(self):
@@ -590,7 +590,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             settings={'backup_destination':'gdrive:primary','backup_mirrors':[{'destination':'gdrive:secondary','identity':None}]}
             old={'destination':'gdrive:old','bytes':7}
             rec['backup']=old
-            with patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{}),patch.object(main,'settings',settings),patch.object(main,'RECORDINGS_DIR',Path(d)),patch.object(main,'_save_state_sync',return_value=True),patch.object(main,'HARDENED',False),patch.object(main,'call_backup',AsyncMock(side_effect=[{'ref':receipt,'signature':main._backup_signature(path)},RuntimeError('Secondary unavailable')])):
+            with patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{}),patch.object(main,'settings',settings),patch.object(main,'RECORDINGS_DIR',Path(d)),patch.object(main,'_save_state_sync',return_value=True),patch.object(main,'_state_export_current',True),patch.object(main,'HARDENED',False),patch.object(main,'call_backup',AsyncMock(side_effect=[{'ref':receipt,'signature':main._backup_signature(path)},RuntimeError('Secondary unavailable')])):
                 raw=json.dumps({'schema':1,'media':receipt['media'],'md5':digest,'bytes':7,'recording':main._backup_metadata(rec)},ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
                 receipt.update(metadata_md5=hashlib.md5(raw,usedforsecurity=False).hexdigest(),metadata_bytes=len(raw))
                 receipt['metadata']=receipt['media'].rsplit('/',1)[0]+'/recording-'+receipt['metadata_md5']+'.json'
