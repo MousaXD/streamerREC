@@ -24,6 +24,7 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         md5=hashlib.md5(self.media.read_bytes(),usedforsecurity=False).hexdigest()
         self.ref={'destination':'gdrive:fixture','media':'StreamRec/TikTok/creator/r1/'+md5+'/test.mp4','metadata':'StreamRec/TikTok/creator/r1/'+md5+'/recording.json','md5':md5,'bytes':self.media.stat().st_size,'verified_at':123,'signature':main._backup_signature(self.media)}
         payload=json.dumps({'schema':1,'media':self.ref['media'],'md5':md5,'bytes':self.ref['bytes'],'recording':self.meta},ensure_ascii=False,sort_keys=True,separators=(',',':')).encode();self.ref.update(metadata_md5=hashlib.md5(payload,usedforsecurity=False).hexdigest(),metadata_bytes=len(payload))
+        self.ref['metadata']=self.ref['media'].rsplit('/',1)[0]+'/recording-'+self.ref['metadata_md5']+'.json'
         self.result={'ref':self.ref,'signature':main._backup_signature(self.media)}
 
     async def test_evict_preserves_recording_metadata_and_library(self):
@@ -53,7 +54,7 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         main.settings.update(backup_destination=root,backup_destination_identity=identity,backup_destination_kind='mounted_folder',backup_fast_mounted_checks=True)
         ref={**self.ref,'destination':root,'destination_identity':{'device':9,'inode':9}}
         self.rec['backup']=ref;self.rec['backup_error']='Destination filesystem changed'
-        updated={**ref,'destination_identity':identity,'verification_method':'size_and_metadata','quick_checked_at':456}
+        updated={**ref,'destination_identity':identity,'verification_method':'size_and_metadata','quick_checked_at':456,'remote_mtime_ns':789}
         with patch.object(main,'call_backup',AsyncMock(side_effect=[{'media_verified':True,'verified':False},{'ref':updated}])) as call:
             await main._backup_one(self.rec,root,'sync')
             self.assertEqual([c.args[0] for c in call.await_args_list],['check_local','sync_metadata_fast'])
@@ -273,7 +274,8 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_metadata_reuse_requires_local_media_match_and_old_worker_cannot_reuse_digest(self):
         root,ref,job=self.quick_removal_fixture()
-        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'media_verified':False,'verified':False},self.result])) as call:
+        result={**self.result,'ref':ref}
+        with patch.object(main,'call_backup',AsyncMock(side_effect=[{'media_verified':False,'verified':False},result])) as call:
             await main._backup_one(self.rec,root,'sync')
             self.assertEqual([c.args[0] for c in call.await_args_list],['check_local','sync_fast'])
             prior=call.await_args.kwargs['prior'];self.assertNotIn('signature',prior)
@@ -517,6 +519,90 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.rec['backup'],self.ref)
         self.assertEqual(self.rec['backup_copies'],[other])
 
+    async def test_quick_check_rejects_stale_or_mismatched_receipt_and_failed_commit(self):
+        for fault in ('receipt','metadata','policy','wrong_media','commit'):
+            self.rec['viewer_samples']=[{'seconds':1,'viewers':9}]
+            root,ref,_=self.quick_removal_fixture()
+            updated={**ref,'quick_checked_at':999}
+            async def call(op,**kw):
+                if op=='check_local':
+                    return {'verified':True}
+                self.assertEqual(op,'check_fast')
+                if fault=='receipt':ref['verified_at']=999
+                elif fault=='metadata':self.rec['viewer_samples'][0]['viewers']+=1
+                elif fault=='policy':main.settings['backup_fast_mounted_checks']=False
+                elif fault=='wrong_media':updated['media']='unrelated'
+                return {'ref':updated}
+            with self.subTest(fault=fault),patch.object(main,'call_backup',side_effect=call), \
+                 patch.object(main,'_save_state_sync',return_value=False):
+                with self.assertRaises(RuntimeError):await main._backup_one(self.rec,root,'check')
+            self.assertIs(self.rec['backup'],ref)
+            self.assertTrue(self.media.exists())
+
+    async def test_nested_sync_does_not_publish_after_policy_or_metadata_change(self):
+        for fault in ('receipt','metadata','policy','wrong_media'):
+            self.rec['viewer_samples']=[{'seconds':1,'viewers':9}]
+            root,ref,_=self.quick_removal_fixture(nested=True)
+            updated={**ref,'quick_checked_at':999}
+            async def call(op,**kw):
+                if op=='check_local':return {'verified':True}
+                self.assertEqual(op,'sync_metadata_fast')
+                if fault=='receipt':ref['verified_at']=999
+                elif fault=='metadata':self.rec['viewer_samples'][0]['viewers']+=1
+                elif fault=='policy':main.settings['backup_legacy_nested_destination']['identity']['inode']=77
+                elif fault=='wrong_media':updated['media']='unrelated'
+                return {'ref':updated}
+            with self.subTest(fault=fault),patch.object(main,'call_backup',side_effect=call), \
+                 patch.object(main,'_save_state_sync') as save:
+                with self.assertRaises(RuntimeError):await main._backup_one(self.rec,root,'sync')
+                save.assert_not_called()
+            self.assertIs(self.rec['backup'],ref)
+
+    async def test_evict_rejects_unrelated_sync_result_before_publication(self):
+        for changes in ({'destination':'other:fixture'},{'bytes':1},
+                        {'media':self.ref['media'].replace('/r1/','/other/')},
+                        {'metadata_md5':'0'*32},{'signature':[1,2,3]},
+                        {'verification_method':'size_and_metadata'}):
+            candidate={**self.ref,**changes}
+            with self.subTest(changes=changes),patch.object(main,'call_backup',AsyncMock(side_effect=[
+                    {**self.result,'ref':candidate},{'verified':True}])) as call, \
+                 patch.object(main,'_save_state_sync',return_value=True) as save:
+                with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','evict')
+                save.assert_not_called()
+                self.assertEqual(call.await_count,1)
+            self.assertTrue(self.media.exists())
+            self.assertNotIn('backup',self.rec)
+
+    async def test_full_check_failed_commit_does_not_publish_new_proof(self):
+        import copy
+        self.media.unlink();self.rec['backup']=self.ref
+        before=copy.deepcopy(self.rec)
+        with patch.object(main,'call_backup',AsyncMock(return_value={'verified':True})), \
+             patch.object(main,'_save_state_sync',return_value=False):
+            with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','check')
+        self.assertEqual(self.rec,before)
+
+    async def test_catalog_recovery_rejects_cancelled_job_before_publishing(self):
+        root,ref,job=self.quick_removal_fixture()
+        job.update(quick_recover=True,catalog_legacy=False,catalog_target=main._catalog_location())
+        relative=ref['media'].replace('/r1/','/r2/').rsplit('/',1)[0]+'/recording-'+ref['metadata_md5']+'.json'
+        candidate={**ref,'media':ref['media'].replace('/r1/','/r2/')}
+        candidate.pop('signature',None)
+        candidate.pop('verified_at',None)
+        data={**self.meta,'id':'r2'}
+        raw=json.dumps({'schema':1,'media':candidate['media'],'md5':candidate['md5'],'bytes':candidate['bytes'],'recording':data},ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
+        candidate.update(metadata_md5=hashlib.md5(raw,usedforsecurity=False).hexdigest(),metadata_bytes=len(raw))
+        relative=candidate['media'].rsplit('/',1)[0]+'/recording-'+candidate['metadata_md5']+'.json'
+        candidate['metadata']=relative
+        async def call(op,**kw):
+            if op=='ping':return {'catalog_record_fast_protocol':1}
+            job['state']='cancelling'
+            return {'ref':candidate,'recording':{**self.meta,'id':'r2'}}
+        with patch.object(main,'call_backup',side_effect=call),patch.object(main,'_save_state_sync') as save:
+            with self.assertRaises(RuntimeError):await main._recover_one(relative,job)
+            save.assert_not_called()
+        self.assertNotIn('r2',main.recordings)
+
     async def test_mirror_sync_rejects_stale_primary_or_target_and_rolls_back_failed_commit(self):
         import copy
         target={'destination':'mirror:fixture','identity':None}
@@ -557,6 +643,29 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):await main._backup_one(self.rec,'gdrive:fixture','check')
             self.assertEqual(self.rec,before)
             save.assert_not_called()
+
+    async def test_eviction_rejects_expired_final_proof_after_commit(self):
+        for quick in (False,True):
+            self.rec.pop('backup',None)
+            self.rec.pop('backup_copies',None)
+            if quick:
+                dest,ref,job=self.quick_removal_fixture()
+                responses=[{'verified':True},{'ref':{**ref,'quick_checked_at':999}}]
+            else:
+                dest,job='gdrive:fixture',None
+                responses=[self.result,{'verified':True}]
+            clock=[0]
+            real_save=main._save_state_sync
+            def save(*args,**kwargs):
+                result=real_save(*args,**kwargs)
+                clock[0]+=301
+                return result
+            with self.subTest(quick=quick),patch.object(main,'call_backup',AsyncMock(side_effect=responses)), \
+                 patch.object(main.time,'monotonic',side_effect=lambda:clock[0]), \
+                 patch.object(main,'_save_state_sync',side_effect=save):
+                with self.assertRaisesRegex(RuntimeError,'expired|changed before removal'):
+                    await main._backup_one(self.rec,dest,'evict',eviction_job=job)
+            self.assertTrue(self.media.exists())
 
     async def test_evict_rejects_receipt_changed_during_final_verification(self):
         self.rec['backup']=self.ref

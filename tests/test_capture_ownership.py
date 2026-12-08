@@ -668,6 +668,43 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Could not commit capture journal',rec['error'])
         self.assertNotIn('capture_journal',rec)
 
+    async def test_cancel_during_spawn_retains_ownership_and_reaps_late_child(self):
+        rec=self.record('cancel-spawn')
+        entered=asyncio.Event();release=asyncio.Event()
+        proc=FixtureProcess();proc.returncode=None
+        def kill(pid,force=False):
+            self.assertEqual(pid,proc.pid)
+            proc.returncode=-15
+        async def spawn(*cmd,**kwargs):
+            # The child has started, but the spawning coroutine has not yet
+            # returned its process handle to the recording task.
+            self.output(cmd).write_bytes(b'owned late child capture')
+            entered.set()
+            await release.wait()
+            return proc
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn), \
+             patch.object(main,'_kill_proc',side_effect=kill) as signal:
+            task=asyncio.create_task(main.run_recording(rec['id']))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertEqual(self.channels[rec['id']]['recording_id'],rec['id'])
+                self.assertIn('capture_journal',rec)
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+                signal.assert_called_once_with(proc.pid,force=False)
+            finally:
+                release.set()
+                if not task.done():task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertIsNone(self.channels[rec['id']]['recording_id'])
+        self.assertNotIn('pid',rec)
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned late child capture')
+
     async def test_crash_before_first_poll_recovers_only_committed_workspace(self):
         rec,workspace,stem,journal=self.journal_fixture('early')
         media=workspace/(stem+'.mp4');media.write_bytes(b'owned early capture')

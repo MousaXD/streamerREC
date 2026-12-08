@@ -486,7 +486,18 @@ class BackupWorker:
         return len(matches)==1 and isinstance(matches[0],str) and matches[0].lower()==md5
 
     def copy_verified(self, path, destination, relative, md5, size):
-        if not self.stat_matches(destination,relative,md5,size):
+        def observe():
+            try:
+                before=self.mounted_object_identity(destination,relative,size)
+            except (FileNotFoundError,RuntimeError):
+                return False,None
+            if not self.stat_matches(destination,relative,md5,size):
+                return False,None
+            if self.mounted_object_identity(destination,relative,size)!=before:
+                raise RuntimeError('Mounted backup changed during verification')
+            return True,before
+        verified,identity=observe()
+        if not verified:
             if destination.startswith('/'):
                 # A failed verification is not proof that an object is absent.
                 # Do not retry writing to a known existing immutable object.
@@ -494,8 +505,10 @@ class BackupWorker:
                 except FileNotFoundError: pass
                 else: raise RuntimeError('Existing immutable backup could not verify; local file retained')
             self.run('copyto','--immutable','--checksum','--',str(path),self.target_file(destination,relative),timeout=7200)
-        if not self.stat_matches(destination,relative,md5,size):
-            raise RuntimeError('Destination could not verify size and MD5; local file retained')
+            verified,identity=observe()
+            if not verified:
+                raise RuntimeError('Destination could not verify size and MD5; local file retained')
+        return identity
 
     def mounted_media_stat(self, destination, relative, size, mtime_ns=None):
         """Stat the decrypted file, never open or hash its video bytes."""
@@ -519,11 +532,16 @@ class BackupWorker:
     def copy_mounted_quick(self, path, destination, relative, size, mtime_ns=None):
         # Content-addressed paths are immutable. Never overwrite an existing
         # file or download its video to calculate a destination checksum.
+        def observe():
+            identity=self.mounted_object_identity(destination,relative,size)
+            if mtime_ns is not None and identity[3]!=mtime_ns:
+                raise RuntimeError('Mounted backup timestamp changed; manual verification required')
+            return identity
         try:
-            return self.mounted_media_stat(destination,relative,size,mtime_ns)
+            return observe()
         except FileNotFoundError:
             self.run('copyto','--immutable','--size-only','--ignore-checksum','--',str(path),self.target_file(destination,relative),timeout=7200)
-            return self.mounted_media_stat(destination,relative,size)
+            return self.mounted_object_identity(destination,relative,size)
 
     @staticmethod
     def metadata_payload(ref, metadata):
@@ -565,9 +583,30 @@ class BackupWorker:
             return False
 
     def verify(self, ref):
-        self.validate_receipt(ref)
-        target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
-        return self._verify_target(ref,target) and self.identity(target)==identity
+        deadline=time.monotonic()+240
+        verified=False
+        try:
+            self.validate_receipt(ref)
+            target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
+            verified=(self._verify_target(ref,target) and self.identity(target)==identity
+                      and time.monotonic()<deadline)
+            return verified
+        finally:
+            if not verified:
+                self.invalidate_playback_proofs()
+
+    def invalidate_playback_proofs(self):
+        # An explicit failed proof must revoke both warm cache entries and
+        # already admitted readers, including different verification modes.
+        # Conservative global invalidation avoids trusting an alias or a
+        # changed mount/remote identity that cannot be keyed reliably.
+        with self.playback_lock:
+            self.playback_cache.clear()
+            self.fast_metadata_cache.clear()
+            self.remote_cache.clear()
+            self.playback_generation+=1
+            self.fast_metadata_generation+=1
+            self.remote_generation+=1
 
     def replicate(self, ref, destination, identity=None):
         """Copy an existing verified backup to another configured destination."""
@@ -766,6 +805,7 @@ class BackupWorker:
         Remote verification is a provider-reported object check, not a
         per-block checksum. Recheck periodically during playback.
         """
+        deadline=time.monotonic()+240
         if type(offset) is not int or type(count) is not int or offset<0 or not 1<=count<=MAX_REMOTE_RANGE:
             raise ValueError('Invalid playback range')
         self.validate_receipt(ref,playback=True)
@@ -790,7 +830,12 @@ class BackupWorker:
                     raise RuntimeError('Remote backup failed verification')
                 checked=time.monotonic()
             count=min(count,ref['bytes']-offset)
-            data=self._bounded_output(('cat','--offset',str(offset),'--count',str(count),'--',media),timeout=60,limit=count)
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise RuntimeError('Backup playback timed out')
+            data=self._bounded_output(('cat','--offset',str(offset),'--count',str(count),'--',media),timeout=min(60,remaining),limit=count)
+            if time.monotonic()>=deadline:
+                raise RuntimeError('Backup playback timed out')
             if len(data)!=count:
                 raise RuntimeError('Remote playback range unavailable')
             # Only a complete small object can be checked against the
@@ -810,6 +855,8 @@ class BackupWorker:
                     raise RuntimeError('Remote backup failed verification')
                 checked=time.monotonic()
             with self.playback_lock:
+                if time.monotonic()>=deadline:
+                    raise RuntimeError('Backup playback timed out')
                 if generation!=self.remote_generation:
                     raise RuntimeError('Remote verification invalidated during playback')
                 if key not in self.remote_cache and len(self.remote_cache)>=32:self.remote_cache.clear()
@@ -1240,6 +1287,17 @@ class BackupWorker:
         return {'restored':True}
 
     def execute(self, req):
+        # Read-only proof operations may run concurrently with range reads.
+        # Failure must revoke cached evidence even if no range itself failed.
+        if req.get('op')=='check_fast':
+            try:
+                return self._execute(req)
+            except BaseException:
+                self.invalidate_playback_proofs()
+                raise
+        return self._execute(req)
+
+    def _execute(self, req):
         # Do not age-reap token files by mtime: rclone preserves historical
         # timestamps and another request may be consuming a fresh restore.
         # The caller explicitly discards its token when done.
@@ -1270,19 +1328,24 @@ class BackupWorker:
             return {'destination':target,'identity':self.identity(target),'kind':kind}
         if op=='verify': return {'verified':self.verify(req['ref']),'checked_at':time.time()}
         if op=='check_fast':
+            deadline=time.monotonic()+120
             ref=req['ref']; self.validate_receipt(ref)
             target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity'))
             stamp=self.mounted_media_stat(target,ref['media'],ref['bytes'],ref.get('remote_mtime_ns'))
             media_identity=self.mounted_object_identity(target,ref['media'],ref['bytes'])
             if media_identity[3]!=stamp: raise RuntimeError('Mounted backup changed during check')
             # Only read the small JSON sidecar, never the video bytes.
+            metadata_identity=self.mounted_object_identity(target,ref['metadata'],ref['metadata_bytes'])
             if not self.stat_matches(target,ref['metadata'],ref['metadata_md5'],ref['metadata_bytes']):
                 raise RuntimeError('Backup metadata missing or changed; sync required')
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
             self.mounted_media_stat(target,ref['media'],ref['bytes'],stamp)
             if self.mounted_object_identity(target,ref['media'],ref['bytes'])!=media_identity:
                 raise RuntimeError('Mounted backup changed during check')
+            if self.mounted_object_identity(target,ref['metadata'],ref['metadata_bytes'])!=metadata_identity:
+                raise RuntimeError('Backup metadata changed during check')
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
+            if time.monotonic()>=deadline: raise RuntimeError('Backup check timed out')
             return {'ref':{**ref,'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}}
         if op=='replicate': return self.replicate(req['ref'],req['destination'],req.get('destination_identity'))
         if op=='catalog': return self.catalog(req['destination'],req.get('destination_identity'),req.get('offset',0))
@@ -1314,7 +1377,7 @@ class BackupWorker:
             if self.mounted_object_identity(target,ref['media'],ref['bytes'])!=media_identity:
                 raise RuntimeError('Mounted backup changed during backup')
             with tempfile.NamedTemporaryFile() as f:
-                f.write(payload);f.flush();self.copy_verified(Path(f.name),target,relative,md5,len(payload))
+                f.write(payload);f.flush();metadata_identity=self.copy_verified(Path(f.name),target,relative,md5,len(payload))
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             if self.mounted_object_identity(target,ref['media'],ref['bytes'])!=media_identity:
                 raise RuntimeError('Mounted backup changed during backup')
@@ -1324,6 +1387,9 @@ class BackupWorker:
                 evidence={'verification_method':'size_and_metadata','quick_checked_at':time.time(),'remote_mtime_ns':stamp}
             else:
                 evidence={'verification_method':'checksum','verified_at':time.time(),'remote_mtime_ns':None}
+            if self.mounted_object_identity(target,relative,len(payload))!=metadata_identity:
+                raise RuntimeError('Backup metadata changed during backup')
+            if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             return {'ref':{**ref,'metadata':relative,'metadata_md5':md5,'metadata_bytes':len(payload),**evidence}}
         if op=='check_local':
             ref=req['ref'];self.validate_receipt(ref)
@@ -1362,6 +1428,7 @@ class BackupWorker:
                 name=component(source.stem)[:100-len(source.suffix)]+source.suffix
             media=base+'/'+name
             reused=False
+            media_identity=None
             fast=op=='sync_fast'
             if fast and (not target.startswith('/') or not req.get('destination_identity')):
                 raise ValueError('Quick sync requires an approved mounted folder')
@@ -1377,11 +1444,18 @@ class BackupWorker:
                 try: old_media.lstat()
                 except FileNotFoundError: pass
                 else:
+                    try:
+                        media_identity=self.mounted_object_identity(old,media,before[0])
+                    except RuntimeError:
+                        if fast: raise
+                        raise RuntimeError('Existing nested media could not be verified; no duplicate media uploaded') from None
                     if fast:
                         self.mounted_media_stat(old,media,before[0])
                     elif not self.stat_matches(old,media,md5,before[0]):
                         raise RuntimeError('Existing nested media could not be verified; no duplicate media uploaded')
                     if self.identity(old)!=old_identity: raise RuntimeError('Destination filesystem changed during backup')
+                    if self.mounted_object_identity(old,media,before[0])!=media_identity:
+                        raise RuntimeError('Mounted backup changed during backup')
                     target=old; identity=old_identity; reused=True
             # Immutable, content-addressed media and independently versioned metadata.
             payload=self.metadata_payload({'media':media,'md5':md5,'bytes':before[0]},meta)
@@ -1395,14 +1469,19 @@ class BackupWorker:
                 expected_stamp=prior.get('remote_mtime_ns') if (
                     prior.get('destination')==target and prior.get('media')==media
                     and prior.get('md5')==md5 and prior.get('bytes')==before[0]) else None
-                stamp=self.copy_mounted_quick(source,target,media,before[0],expected_stamp)
+                observed=self.copy_mounted_quick(source,target,media,before[0],expected_stamp)
+                if reused and observed!=media_identity:
+                    raise RuntimeError('Mounted backup changed during backup')
+                media_identity=observed
+                stamp=media_identity[3]
             elif not reused:
-                self.copy_verified(source,target,media,md5,before[0])
-            media_identity=self.mounted_object_identity(target,media,before[0])
+                media_identity=self.copy_verified(source,target,media,md5,before[0])
+            if self.mounted_object_identity(target,media,before[0])!=media_identity:
+                raise RuntimeError('Mounted backup changed during backup')
             if fast and media_identity[3]!=stamp: raise RuntimeError('Mounted backup changed during backup')
             self.check_source(req['source'],source,source_identity)
             with tempfile.NamedTemporaryFile() as f:
-                f.write(payload);f.flush();self.copy_verified(Path(f.name),target,metadata,meta_md5,len(payload))
+                f.write(payload);f.flush();metadata_identity=self.copy_verified(Path(f.name),target,metadata,meta_md5,len(payload))
             self.check_source(req['source'],source,source_identity)
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             if self.mounted_object_identity(target,media,before[0])!=media_identity:
@@ -1414,6 +1493,9 @@ class BackupWorker:
             else:
                 evidence={'verification_method':'checksum','verified_at':time.time()}
             self.check_source(req['source'],source,source_identity)
+            if self.mounted_object_identity(target,metadata,len(payload))!=metadata_identity:
+                raise RuntimeError('Backup metadata changed during backup')
+            if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             return {'ref':{'destination':target,'destination_identity':identity,'media':media,'metadata':metadata,'md5':md5,'bytes':before[0],'metadata_md5':meta_md5,'metadata_bytes':len(payload),'signature':before,**evidence},'signature':before}
         raise ValueError('Unsupported backup operation')
 

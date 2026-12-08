@@ -514,11 +514,18 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'test.mp4';path.write_bytes(b'fixture')
             rec={'id':'r','status':'completed','filepath':str(path),'filename':'test.mp4','account_display_name':'creator','account_username':'creator','bytes':7}
-            receipt={'destination':'gdrive:primary','destination_identity':None,'bytes':7,'md5':'fixture','metadata_md5':'fixture','signature':main._backup_signature(path)}
+            import hashlib
+            digest=hashlib.md5(b'fixture',usedforsecurity=False).hexdigest()
+            receipt={'destination':'gdrive:primary','destination_identity':None,'bytes':7,'md5':digest,
+                     'media':'StreamRec/Other/creator/r/'+digest+'/test.mp4',
+                     'verified_at':123,'signature':main._backup_signature(path)}
             settings={'backup_destination':'gdrive:primary','backup_mirrors':[{'destination':'gdrive:secondary','identity':None}]}
             old={'destination':'gdrive:old','bytes':7}
             rec['backup']=old
             with patch.object(main,'recordings',{'r':rec}),patch.object(main,'channels',{}),patch.object(main,'settings',settings),patch.object(main,'RECORDINGS_DIR',Path(d)),patch.object(main,'_save_state_sync',return_value=True),patch.object(main,'HARDENED',False),patch.object(main,'call_backup',AsyncMock(side_effect=[{'ref':receipt,'signature':main._backup_signature(path)},RuntimeError('Secondary unavailable')])):
+                raw=json.dumps({'schema':1,'media':receipt['media'],'md5':digest,'bytes':7,'recording':main._backup_metadata(rec)},ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
+                receipt.update(metadata_md5=hashlib.md5(raw,usedforsecurity=False).hexdigest(),metadata_bytes=len(raw))
+                receipt['metadata']=receipt['media'].rsplit('/',1)[0]+'/recording-'+receipt['metadata_md5']+'.json'
                 with self.assertRaises(RuntimeError):await main._backup_one(rec,'gdrive:primary','evict')
                 self.assertTrue(path.exists());self.assertEqual(rec['backup']['destination'],'gdrive:primary')
                 self.assertIn(old,rec['backup_copies'])

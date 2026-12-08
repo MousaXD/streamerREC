@@ -901,6 +901,65 @@ class FastMountedPlaybackTests(unittest.TestCase):
         with patch.object(self.worker,'stat_matches',side_effect=stat_matches):
             self.assertFalse(self.worker.verify(self.ref))
 
+    def test_explicit_failed_verify_revokes_inflight_and_warm_playback(self):
+        self.worker.read_range(self.ref,0,1)
+        self.worker.read_range_fast(self.ref,0,1)
+        original=os.pread
+        def read(fd,count,offset):
+            with patch.object(self.worker,'stat_matches',return_value=False):
+                self.assertFalse(self.worker.verify(self.ref))
+            return original(fd,count,offset)
+        with patch('backup_worker.os.pread',side_effect=read):
+            with self.assertRaisesRegex(RuntimeError,'invalidated'):
+                self.worker.read_range(self.ref,1,1)
+        self.assertFalse(self.worker.playback_cache)
+        self.assertFalse(self.worker.fast_metadata_cache)
+        with patch('backup_worker.bounded_digest',return_value='0'*32):
+            with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                self.worker.read_range_fast(self.ref,0,1)
+
+    def test_remote_explicit_failed_verify_revokes_warm_range(self):
+        ref={**self.ref,'destination':'fixture:folder','destination_identity':None}
+        with (patch.object(self.worker,'checked_destination',return_value=ref['destination']),
+              patch.object(self.worker,'checked_destination_snapshot',return_value=(ref['destination'],None)),
+              patch.object(self.worker,'_verify_target',side_effect=[True,False,False]) as verify,
+              patch.object(self.worker,'_bounded_output',return_value=self.payload[:1]) as read):
+            self.worker.read_range(ref,0,1)
+            self.assertFalse(self.worker.verify(ref))
+            with self.assertRaisesRegex(RuntimeError,'failed verification'):
+                self.worker.read_range(ref,0,1)
+        self.assertEqual(verify.call_count,3)
+        self.assertEqual(read.call_count,1)
+
+    def test_quick_check_rejects_sidecar_replaced_after_checksum(self):
+        real_stat=self.worker.mounted_media_stat
+        def stat_media(*args):
+            stamp=real_stat(*args)
+            if len(args)==4 and stat_check.call_count==2:
+                self.meta.write_bytes(b'!'*self.ref['metadata_bytes'])
+            return stamp
+        with patch.object(self.worker,'mounted_media_stat',side_effect=stat_media) as stat_check, \
+             patch.object(self.worker,'stat_matches',return_value=True):
+            with self.assertRaisesRegex(RuntimeError,'metadata changed'):
+                self.worker.execute({'op':'check_fast','ref':self.ref})
+
+    def test_remote_range_rejects_late_provider_read_even_with_fresh_proof(self):
+        ref={**self.ref,'destination':'fixture:folder','destination_identity':None}
+        elapsed=[100.]
+        def verify(*args):
+            elapsed[0]+=239
+            return True
+        def read(*args,**kwargs):
+            elapsed[0]+=2
+            return self.payload[:1]
+        with (patch.object(self.worker,'checked_destination',return_value=ref['destination']),
+              patch.object(self.worker,'_verify_target',side_effect=verify),
+              patch.object(self.worker,'_bounded_output',side_effect=read),
+              patch('backup_worker.time.monotonic',side_effect=lambda:elapsed[0])):
+            with self.assertRaisesRegex(RuntimeError,'timed out'):
+                self.worker.read_range(ref,0,1)
+        self.assertFalse(self.worker.remote_cache)
+
     def test_metadata_sync_rejects_media_mutation_during_metadata_copy(self):
         for op in ('sync_metadata','sync_metadata_fast'):
             with self.subTest(op=op):
@@ -913,6 +972,18 @@ class FastMountedPlaybackTests(unittest.TestCase):
                       patch.object(self.worker,'copy_verified',side_effect=copy)):
                     with self.assertRaisesRegex(RuntimeError,'Mounted backup changed'):
                         self.worker.execute({'op':op,'ref':ref,'metadata':{'id':'r1','revision':1}})
+
+    def test_metadata_sync_rejects_replaced_sidecar_after_copy_verification(self):
+        def copy(path,destination,relative,md5,size):
+            target=Path(self.worker.target_file(destination,relative))
+            target.write_bytes(path.read_bytes())
+            identity=self.worker.mounted_object_identity(destination,relative,size)
+            target.write_bytes(b'!'*size)
+            return identity
+        with patch.object(self.worker,'stat_matches',return_value=True), \
+             patch.object(self.worker,'copy_verified',side_effect=copy):
+            with self.assertRaisesRegex(RuntimeError,'metadata changed'):
+                self.worker.execute({'op':'sync_metadata','ref':self.ref,'metadata':{'id':'r1','revision':2}})
 
     def test_quick_check_rejects_remount_during_final_media_stat(self):
         old=self.ref['destination_identity'];new={**old,'inode':old['inode']+1}
