@@ -20,6 +20,66 @@ async def receive():
 
 
 class MediaAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_open_holds_admission_until_thread_drains(self):
+        import os
+        import threading
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'fixture.mp4';path.write_bytes(b'fixture bytes')
+            entered=threading.Event();release=threading.Event();opened=[]
+            original=main._open_local_media
+            def blocked(*args):
+                result=original(*args);opened.append(result[0]);entered.set()
+                if not release.wait(3):os.close(result[0]);raise RuntimeError('fixture timeout')
+                return result
+            async def inner(s,r,send):
+                await main._local_media_response(path,path.stat(),SimpleNamespace(headers={}))(s,r,send)
+            middleware=main.MediaAdmissionMiddleware(inner,slots=1)
+            async def discard(message):pass
+            with patch.object(main,'_open_local_media',side_effect=blocked):
+                task=asyncio.create_task(middleware(scope('/api/preview/r'),receive,discard))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                    task.cancel();await asyncio.sleep(.02);task.cancel();await asyncio.sleep(.02)
+                    self.assertFalse(task.done());self.assertEqual(middleware.active,1)
+                    messages=[]
+                    async def collect(m):messages.append(m)
+                    await middleware(scope('/api/download/r'),receive,collect)
+                    self.assertEqual(messages[0]['status'],503);self.assertEqual(len(opened),1)
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+                finally:
+                    release.set();await asyncio.gather(task,return_exceptions=True)
+            self.assertEqual(middleware.active,0)
+            with self.assertRaises(OSError):os.fstat(opened[0])
+
+    async def test_cancelled_read_does_not_close_descriptor_before_thread_exits(self):
+        import os
+        import threading
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'fixture.mp4';path.write_bytes(b'fixture bytes')
+            entered=threading.Event();release=threading.Event();opened=[];observed=[]
+            original=main._open_local_media;read=os.read
+            def remember(*args):
+                result=original(*args);opened.append(result[0]);return result
+            def blocked(fd,count):
+                if fd not in opened:return read(fd,count)
+                entered.set()
+                if not release.wait(3):raise RuntimeError('fixture timeout')
+                observed.append(os.fstat(fd).st_ino)
+                return read(fd,count)
+            response=main._local_media_response(path,path.stat(),SimpleNamespace(headers={}))
+            with patch.object(main,'_open_local_media',side_effect=remember),patch.object(main.os,'read',side_effect=blocked):
+                task=asyncio.create_task(anext(response.body_iterator))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                    task.cancel();await asyncio.sleep(.02)
+                    self.assertFalse(task.done());self.assertEqual(os.fstat(opened[0]).st_ino,path.stat().st_ino)
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,2)
+                finally:release.set();await asyncio.gather(task,return_exceptions=True);await response.body_iterator.aclose()
+            self.assertEqual(observed,[path.stat().st_ino])
+            with self.assertRaises(OSError):os.fstat(opened[0])
+
     async def test_slow_streams_reserve_capacity_and_reclaim_descriptors(self):
         import os
         with tempfile.TemporaryDirectory() as folder:

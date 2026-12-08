@@ -159,6 +159,26 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             rec['backup']={**ref}
             with self.assertRaises(RuntimeError):await anext(response.body_iterator)
 
+    async def test_backup_preview_refuses_in_place_receipt_mutation_between_chunks(self):
+        import base64
+        from types import SimpleNamespace
+        ref={'destination':'/mnt/fixture','bytes':1024*1024,'media':'fixture/a.mp4',
+             'destination_identity':{'device':1,'inode':2}}
+        rec={'id':'r','status':'completed','filename':'fixture.mp4','backup':ref}
+        calls=[]
+        async def read(op,**kw):
+            calls.append(kw['ref'])
+            self.assertIsNot(kw['ref'],ref)
+            if kw['offset']:
+                ref['destination_identity']['inode']=3
+            return {'data':base64.b64encode(b'x'*kw['count']).decode()}
+        with patch.object(main,'recordings',{'r':rec}),patch.object(main,'settings',{}),patch.object(main,'call_backup',side_effect=read):
+            response=await main._backup_preview(rec,SimpleNamespace(headers={}))
+            self.assertEqual(len(await anext(response.body_iterator)),512*1024)
+            with self.assertRaisesRegex(RuntimeError,'receipt changed'):await anext(response.body_iterator)
+        self.assertEqual(len(calls),2)
+        self.assertEqual([x['destination_identity']['inode'] for x in calls],[2,2])
+
     async def test_unreaped_child_preserves_active_ownership_until_exit(self):
         from types import SimpleNamespace
         release=asyncio.Event(); waiting=asyncio.Event()
@@ -401,7 +421,8 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         ref = rec['backup']; calls = []; delays = []; failures = {0:1, 512*1024:1, 1024*1024:1}
         async def read(op, **kw):
             self.assertEqual(op, 'read_range')
-            self.assertIs(kw['ref'], ref)
+            self.assertEqual(kw['ref'], ref)
+            self.assertIsNot(kw['ref'], ref)
             offset = kw['offset']; calls.append(offset)
             if failures[offset]:
                 failures[offset] -= 1

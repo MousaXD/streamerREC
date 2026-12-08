@@ -217,6 +217,75 @@ class CaptureOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec['capture_interruption'],'stalled');self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned fixture')
         self.assertIsNone(ch['recording_id'])
 
+    async def test_native_finalization_uses_identity_from_verified_observation(self):
+        import capture_evidence
+        rec=self.record('proof-race','Bigo')
+        resolution=main._bigo_resolution(rec['url'],'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
+        path=None;proofs=0;armed=False;preserved=None
+        real_proof=capture_evidence.read_open_evidence;real_info=main._capture_file_info
+        async def spawn(*cmd,**kwargs):
+            nonlocal path
+            out=self.output(cmd)
+            with out.open('xb') as fd:
+                write_open_evidence(out,fd.fileno(),cmd[cmd.index('--ownership-nonce')+1]);fd.write(b'owned fixture')
+            path=out
+            return FixtureProcess()
+        def proof(p,*args,**kwargs):
+            nonlocal proofs,armed
+            result=real_proof(p,*args,**kwargs)
+            if p==path and result:
+                proofs+=1
+                if proofs==2:armed=True
+            return result
+        def info(p,**kwargs):
+            nonlocal armed,preserved
+            result=real_info(p,**kwargs)
+            if armed and p==path and result:
+                armed=False;preserved=path.with_name('preserved-owned.ts');path.rename(preserved);path.write_bytes(b'foreign replacement')
+            return result
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn),patch.object(capture_evidence,'read_open_evidence',side_effect=proof),patch.object(main,'_capture_file_info',side_effect=info):
+            await main._run_recording(rec['id'],bigo_resolution=resolution)
+        self.assertIsNotNone(preserved)
+        self.assertEqual(preserved.read_bytes(),b'owned fixture')
+        self.assertEqual(path.read_bytes(),b'foreign replacement')
+        self.assertFalse((path.parent.parent/path.name).exists())
+        self.assertFalse(rec.get('filepath'));self.assertIn('capture_recovery_review',rec)
+        self.assertEqual(rec['status'],'error')
+
+    async def test_sustained_native_poll_uses_one_verified_observation_per_tick(self):
+        import capture_evidence
+        rec=self.record('sustained','Bigo');ch=self.channels[rec['id']]
+        resolution=main._bigo_resolution(rec['url'],'','',{'alive':True,'hls_src':'https://cdn.invalid/fixture.m3u8'})
+        proc=FixtureProcess();proc.returncode=None;finished=asyncio.Event();path=None;polls=0;counts={}
+        real_proof=capture_evidence.read_open_evidence
+        async def stdout():
+            await finished.wait()
+            if False:yield b''
+        async def wait():await finished.wait();return proc.returncode
+        proc.stdout=stdout();proc.wait=wait
+        async def spawn(*cmd,**kwargs):
+            nonlocal path
+            path=self.output(cmd)
+            with path.open('xb') as fd:
+                write_open_evidence(path,fd.fileno(),cmd[cmd.index('--ownership-nonce')+1]);fd.write(b'owned fixture')
+            return proc
+        def interval():
+            nonlocal polls
+            polls+=1
+            if polls%12==0 and polls<=120:
+                with path.open('ab') as fd:fd.write(b'next segment')
+            return .002
+        def proof(p,*args,**kwargs):
+            if p==path and not finished.is_set():counts[polls]=counts.get(polls,0)+1
+            return real_proof(p,*args,**kwargs)
+        def kill(pid,force=False):proc.returncode=-15;finished.set()
+        with patch.object(main.asyncio,'create_subprocess_exec',side_effect=spawn),patch.object(capture_evidence,'read_open_evidence',side_effect=proof),patch.object(main,'get_size_poll_interval',side_effect=interval),patch.object(main,'_space_available',side_effect=lambda extra=0:not extra and polls<120),patch.object(main,'_kill_proc',side_effect=kill):
+            await asyncio.wait_for(main._run_recording(rec['id'],bigo_resolution=resolution),4)
+        self.assertEqual(sum(counts.get(i,0) for i in range(1,121)),120)
+        self.assertTrue(all(counts.get(i)==1 for i in range(1,121)))
+        self.assertTrue(rec['storage_stop']);self.assertIsNone(ch['recording_id'])
+        self.assertEqual(Path(rec['filepath']).read_bytes(),b'owned fixture'+b'next segment'*10)
+
     async def test_disk_pressure_during_capture_preserves_partial_owned_media(self):
         rec=self.record('lowdisk');finished=asyncio.Event();available=True
         proc=FixtureProcess();proc.returncode=None

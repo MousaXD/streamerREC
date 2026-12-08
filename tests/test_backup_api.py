@@ -472,6 +472,38 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         restore.assert_not_called()
         self.assertFalse(self.media.exists())
 
+    async def test_restore_rechecks_reserve_after_local_copy(self):
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir();ops=[]
+        async def call(op,**kw):
+            ops.append(op);p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True}
+            p.unlink();return {}
+        with patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'),patch.object(main,'_space_available',side_effect=[True,True,False]) as space,patch.object(main,'call_backup',side_effect=call):
+            with self.assertRaisesRegex(RuntimeError,'reserve exhausted'):await main._backup_one(self.rec,'gdrive:fixture','restore')
+        self.assertEqual([c.args for c in space.call_args_list],[(2*self.ref['bytes'],),(self.ref['bytes'],),()])
+        self.assertEqual(ops,['restore','discard_stage']);self.assertFalse(self.media.exists());self.assertFalse(list(self.root.glob('.streamrec-restore-*')))
+
+    @unittest.skipUnless(main.sys.platform.startswith('linux'),'pinned Linux final-link durability')
+    async def test_restore_fsync_failure_after_unlink_retains_output_without_commit(self):
+        payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
+        stage=self.root/'staging';stage.mkdir();ops=[];observations=[]
+        async def call(op,**kw):
+            ops.append(op);p=stage/(kw['token']+'.media')
+            if op=='restore':p.write_bytes(payload);return {'restored':True}
+            p.unlink();return {}
+        real_fsync=main.os.fsync
+        def fail_final(fd):
+            if self.media.exists():
+                observations.append((self.media.stat().st_nlink,list(self.root.glob('.streamrec-restore-*'))))
+                if not observations[-1][1]:raise OSError('fixture final link sync failure')
+            return real_fsync(fd)
+        before=dict(self.ref)
+        with patch.object(main,'BACKUP_SOCKET',self.root/'worker.sock'),patch.object(main,'_space_available',return_value=True),patch.object(main,'call_backup',side_effect=call),patch.object(main.os,'fsync',side_effect=fail_final),patch.object(main,'_save_state_sync') as save:
+            with self.assertRaisesRegex(OSError,'final link sync failure'):await main._backup_one(self.rec,'gdrive:fixture','restore')
+        self.assertEqual(observations,[(1,[])]);self.assertEqual(self.media.read_bytes(),payload)
+        self.assertEqual(self.ref,before);save.assert_not_called();self.assertEqual(ops,['restore','discard_stage'])
+
     async def test_cancelled_restore_waits_for_copy_and_never_publishes(self):
         payload=self.media.read_bytes();self.media.unlink();self.rec['backup']=self.ref
         stage=self.root/'staging';stage.mkdir();entered=threading.Event();release=threading.Event();ops=[]

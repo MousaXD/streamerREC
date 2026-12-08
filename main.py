@@ -2830,27 +2830,33 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
     def owned_capture():
         if _capture_workspace(journal, rec_id) != workspace:
             return None
-        path = _capture_candidate(workspace, stem, preferred_ext, exact=platform == "bigo" or capture_engine == "streamlink")
+        native = platform == "bigo" or capture_engine == "streamlink"
+        path = workspace / f"{stem}.{preferred_ext}" if native else _capture_candidate(workspace, stem, preferred_ext)
+        if path is None:
+            return None
+        opened = None
         if journal.get("evidence_nonce"):
-            if path is None:
-                return None
             from capture_evidence import read_open_evidence
             opened = read_open_evidence(path, journal["evidence_nonce"], journal["workspace_identity"])
-            if opened is None or not _capture_file_matches(path, opened):
+            if opened is None:
                 return None
             if journal["opened_identity"] is not None and journal["opened_identity"] != opened:
                 return None
-        return path
+        info = _capture_file_info(path)
+        # Return one identity/size observation bound to the proof. A second
+        # path stat after this function returned could describe a replacement
+        # inode, and duplicate sidecar reads amplified every native size poll.
+        if info is None or (opened is not None and info[0] != opened):
+            return None
+        return path, info
 
-    def progress_bytes():
+    def progress_bytes(observed):
+        if platform == "bigo" or capture_engine == "streamlink":
+            return observed[1][1] if observed is not None else 0
         if _capture_workspace(journal, rec_id) != workspace:
             return 0
         # yt-dlp may download separate format streams before merging. Count
         # these for freshness, but never mistake them for final media.
-        if platform == "bigo" or capture_engine == "streamlink":
-            path = owned_capture()
-            info = _capture_file_info(path) if path else None
-            return info[1] if info else 0
         try:
             return sum(item[1] for p in workspace.iterdir()
                        if p.name.startswith(stem + ".") and p.suffix.lower() in MEDIA_SUFFIXES
@@ -2915,8 +2921,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
             seen_media = False
             while True:
                 await asyncio.sleep(get_size_poll_interval())
-                f = owned_capture()
-                sz = progress_bytes()
+                observed = owned_capture()
+                sz = progress_bytes(observed)
                 if sz > 0:
                     try:
                         if sz > 0:
@@ -2948,7 +2954,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                             if grew or not rec.get("last_media_at"):
                                 rec["last_media_at"] = now
                             changed = False
-                            if f is not None and (info := _capture_file_info(f)):
+                            if observed is not None:
+                                f, info = observed
                                 identity = info[0]
                                 changed = rec.get("capture_path") != str(f) or rec.get("capture_identity") != identity
                                 rec["capture_path"] = str(f)
@@ -3123,8 +3130,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         rec.pop("filepath", None)
         rec.pop("filename", None)
         cleanup = []
-        if captured is not None and (info := _capture_file_info(captured)):
-            source, identity = captured, info[0]
+        if captured is not None:
+            source, info = captured
+            identity = info[0]
             # Track the original before any asynchronous remux. The persisted
             # inode allows restart recovery to reject a replaced capture path.
             rec["capture_path"] = str(source)
@@ -3231,6 +3239,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     rec.pop("capture_identity", None)
                     rec["capture_recovery_review"] = journal
                     rec["bytes"] = 0
+                    rec["status"] = "error"
+                    rec["error"] = "Capture ownership changed before publication"
                 rec["log"].append("[StreamRec] Preferred capture publication failed; original media preserved")
         else:
             rec.pop("capture_path", None)
@@ -4829,11 +4839,38 @@ def _open_local_media(path, expected, stable):
         raise
 
 
+async def _owned_media_io(fn, *args, abandon_result=None):
+    """Drain the bounded thread call before relinquishing descriptor ownership.
+
+    AnyIO shields its own cancel scopes, but a raw asyncio Task.cancel can
+    otherwise abandon a running open/read. Never close/reuse the descriptor
+    while its thread may still be operating on it.
+    """
+    async def run():
+        with anyio.CancelScope(shield=True):
+            return await anyio.to_thread.run_sync(fn, *args)
+    task = asyncio.create_task(run())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled() and task.exception() is None and abandon_result is not None:
+                abandon_result(task.result())
+        raise
+
+
 async def _iter_local_media(path, expected, parts, *, stable, closing=b""):
     # Open in the iterator, not at response construction: a never-started
     # response cannot leak a descriptor. Shield ownership transfer and cleanup.
-    with anyio.CancelScope(shield=True):
-        fd, opened = await anyio.to_thread.run_sync(_open_local_media, path, expected, stable)
+    fd, opened = await _owned_media_io(_open_local_media, path, expected, stable,
+                                       abandon_result=lambda result: os.close(result[0]))
     try:
         def read(count):
             data = os.read(fd, count)
@@ -4845,12 +4882,12 @@ async def _iter_local_media(path, expected, parts, *, stable, closing=b""):
                 raise OSError("Recording changed or truncated during playback")
             return data
         for start, end, prefix, suffix in parts:
-            await anyio.to_thread.run_sync(os.lseek, fd, start, os.SEEK_SET)
+            await _owned_media_io(os.lseek, fd, start, os.SEEK_SET)
             if prefix:
                 yield prefix
             remaining = end - start + 1
             while remaining:
-                data = await anyio.to_thread.run_sync(read, min(PREVIEW_READ_CHUNK, remaining))
+                data = await _owned_media_io(read, min(PREVIEW_READ_CHUNK, remaining))
                 remaining -= len(data)
                 yield data
             if suffix:
@@ -4859,7 +4896,7 @@ async def _iter_local_media(path, expected, parts, *, stable, closing=b""):
             yield closing
     finally:
         with anyio.CancelScope(shield=True):
-            await anyio.to_thread.run_sync(os.close, fd)
+            await _owned_media_io(os.close, fd)
 
 
 def _download_ranges(header, size):
@@ -4939,12 +4976,17 @@ def _preview_byte_range(header, size, *, cap_explicit=False, open_cap=PREVIEW_RA
 
 
 async def _backup_preview(rec, request):
+    import copy
     ref = rec.get("backup")
     mode, reason = _backup_playback_policy(rec)
     if mode is None:
         raise HTTPException(409, reason or "Backup playback is unavailable")
-    size = ref["bytes"]
-    read_size = 512*1024 if ref["destination"].startswith("/") else 4*1024*1024
+    # Receipt objects may be edited in place (e.g. verification timestamps,
+    # restored signatures or destination identity). Never splice chunks from
+    # different receipt contents into the same advertised response.
+    expected_ref = copy.deepcopy(ref)
+    size = expected_ref["bytes"]
+    read_size = 512*1024 if expected_ref["destination"].startswith("/") else 4*1024*1024
     header = request.headers.get("range")
     start, end = _preview_byte_range(header, size, cap_explicit=True)
     if mode == "mounted_quick":
@@ -4956,7 +4998,7 @@ async def _backup_preview(rec, request):
         if type(protocol) is not int or protocol != 1:
             raise HTTPException(503, "Update the host backup worker for bandwidth-saving playback; no full-video check was started")
     def require_current():
-        if (recordings.get(rec.get("id")) is not rec or rec.get("backup") is not ref
+        if (recordings.get(rec.get("id")) is not rec or rec.get("backup") is not ref or ref != expected_ref
                 or _recording_finalizing(rec.get("id"), rec) or _backup_playback_policy(rec)[0] != mode):
             raise RuntimeError("Backup playback policy or receipt changed")
 
@@ -4972,7 +5014,7 @@ async def _backup_preview(rec, request):
         while True:
             require_current()
             try:
-                data = await call_backup(op, timeout=300, ref=ref, offset=offset, count=count)
+                data = await call_backup(op, timeout=300, ref=expected_ref, offset=offset, count=count)
                 break
             except RuntimeError as exc:
                 if str(exc) not in busy_errors:
@@ -5125,12 +5167,25 @@ def _publish_prepared_restore(prepared, target):
                 os.link(f"/proc/self/fd/{media_fd}", target.name, dst_dir_fd=dir_fd, follow_symlinks=True)
                 linked = os.stat(target.name, dir_fd=dir_fd, follow_symlinks=False)
                 if (_restore_file_identity(linked)[:4] != identity[:4]
+                        or linked.st_nlink != 2
                         or _restore_file_identity(linked) != _restore_file_identity(os.fstat(media_fd))):
                     raise RuntimeError("Restore publication changed")
+                # Persist the final one-link file, not the intermediate pair.
+                # Never remove an unrelated replacement at the temporary name.
+                current = os.stat(tmp.name, dir_fd=dir_fd, follow_symlinks=False)
+                if _restore_file_identity(current) != _restore_file_identity(linked):
+                    raise RuntimeError("Restore temporary output changed")
+                os.unlink(tmp.name, dir_fd=dir_fd)
+                final = os.fstat(media_fd)
+                if (final.st_nlink != 1 or _restore_file_identity(final)[:4] != identity[:4]
+                        or _restore_file_identity(os.stat(target.name, dir_fd=dir_fd, follow_symlinks=False)) != _restore_file_identity(final)):
+                    raise RuntimeError("Restore final output changed")
+                os.fsync(media_fd)
                 os.fsync(dir_fd)
                 parent = target.parent.lstat()
                 if ((parent.st_dev, parent.st_ino) != parent_identity
-                        or _restore_file_identity(target.lstat()) != _restore_file_identity(linked)):
+                        or _restore_file_identity(target.lstat()) != _restore_file_identity(final)
+                        or _restore_file_identity(os.fstat(media_fd)) != _restore_file_identity(final)):
                     raise RuntimeError("Restore parent or output changed")
             finally:
                 os.close(media_fd)
@@ -5138,8 +5193,14 @@ def _publish_prepared_restore(prepared, target):
             os.close(dir_fd)
     else:
         os.link(tmp, target)  # never overwrites an existing file
-        if _restore_file_identity(target.lstat())[:4] != identity[:4]:
+        linked = target.lstat()
+        if (_restore_file_identity(linked)[:4] != identity[:4] or linked.st_nlink != 2
+                or _restore_file_identity(tmp.lstat()) != _restore_file_identity(linked)):
             raise RuntimeError("Restore publication changed")
+        tmp.unlink()
+        final = target.lstat()
+        if final.st_nlink != 1 or _restore_file_identity(final)[:4] != identity[:4]:
+            raise RuntimeError("Restore final output changed")
         if not IS_WINDOWS:
             dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
@@ -5322,6 +5383,8 @@ async def _backup_one(rec, destination, action, *, eviction_job=None):
                 raise RuntimeError("Not enough space above recording reserve for restore output")
             prepared = await _prepare_restore_async(BACKUP_SOCKET.parent / "staging" / (token + ".media"), target, expected_ref)
             check_restore_owner()
+            if not _space_available():
+                raise RuntimeError("Recording reserve exhausted during restore copy; output not published")
             _publish_prepared_restore(prepared, target)
             previous_fields = {key: rec[key] for key in ("local_removed_at", "backup_error") if key in rec}
             ref["signature"] = _backup_signature(target)
