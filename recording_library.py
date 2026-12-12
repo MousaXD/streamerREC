@@ -14,6 +14,27 @@ MEDIA_SUFFIXES = frozenset({'.mp4', '.mkv', '.ts', '.mp3', '.flv', '.webm', '.m4
 FINISHED = frozenset({'completed', 'archived', 'error'})
 
 
+def valid_mounted_identity(value):
+    """Legacy stat identity or a stat identity bound to a persistent vault marker."""
+    if not isinstance(value, dict):
+        return False
+    fields = set(value)
+    if fields not in ({'device','inode'}, {'device','inode','mount_id','marker'}):
+        return False
+    if any(type(value[key]) is not int or value[key] < 0 for key in ('device','inode')):
+        return False
+    return ('marker' not in value or
+            (type(value['mount_id']) is int and value['mount_id'] > 0
+             and isinstance(value['marker'], str) and re.fullmatch(r'[0-9a-f]{64}', value['marker']) is not None))
+
+
+def same_persistent_mount(previous, current):
+    """A durable authorization, never a substitute for per-operation stat checks."""
+    return (valid_mounted_identity(previous) and valid_mounted_identity(current)
+            and 'marker' in previous and 'marker' in current
+            and previous['marker'] == current['marker'])
+
+
 def media_duration(value):
     if isinstance(value, bool):
         return None

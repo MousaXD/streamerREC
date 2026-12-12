@@ -20,7 +20,7 @@ import tempfile
 import time
 import threading
 
-from recording_library import MEDIA_SUFFIXES
+from recording_library import MEDIA_SUFFIXES, valid_mounted_identity
 from offline_transcription import configured_engine, transcribe_file
 
 MAX_REQUEST = 16 * 1024 * 1024
@@ -43,6 +43,10 @@ MAX_RECEIPT_BYTES = 2**63-2
 SAFE_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}\Z')
 SAFE_PART = re.compile(r'[a-zA-Z0-9_.-]{1,180}\Z')
 DIGEST = re.compile(r'[0-9a-f]{32}\Z')
+# A logical folder identifier inside the encrypted filesystem. It is created
+# only when the operator explicitly saves a mounted destination.
+VAULT_MARKER = '.streamrec-destination-id'
+VAULT_FSTYPES = frozenset(('fuse.fuse-nio-adapter',))
 WORKER_PROTOCOL_VERSION = 1
 READ_RANGE_FAST_PROTOCOL = 1
 CATALOG_RECORD_FAST_PROTOCOL = 1
@@ -416,11 +420,88 @@ class BackupWorker:
                 'free_bytes': shutil.disk_usage(path).free if selectable else None,
                 'same_disk': path.stat().st_dev == self.root.stat().st_dev if selectable else None}
 
-    def identity(self, destination):
-        if destination.startswith('/'):
-            st=Path(destination).stat()
-            return {'device':st.st_dev,'inode':st.st_ino}
+    @staticmethod
+    def vault_mount_instance(destination, device):
+        """Return the current kernel mount ID for a supported Cryptomator mount."""
+        path=Path(destination)
+        best=None
+        with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as stream:
+            for line in stream:
+                left,sep,right=line.partition(' - ')
+                fields=left.split(); detail=right.split()
+                if not sep or len(fields)<6 or not detail: continue
+                mount=Path(re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),fields[4]))
+                if path.is_relative_to(mount):
+                    # Inspect the deepest enclosing mount, never an outer
+                    # Cryptomator mount shadowed by another filesystem.
+                    rank=(len(mount.parts),int(fields[0]))
+                    if best is None or rank>best[0]:
+                        best=(rank,fields[2],detail[0])
+        if (best and best[1]==f'{os.major(device)}:{os.minor(device)}'
+                and best[2] in VAULT_FSTYPES):
+            return best[0][1]
         return None
+
+    def identity(self, destination):
+        if not destination.startswith('/'):
+            return None
+        path=Path(destination)
+        st=path.stat()
+        raw={'device':st.st_dev,'inode':st.st_ino}
+        marker=path/VAULT_MARKER
+        try: marker.lstat()
+        except FileNotFoundError: return raw
+        mount_id=self.vault_mount_instance(destination,st.st_dev)
+        if mount_id is None:
+            # A file on the unlocked mount's underlying directory cannot
+            # authorize it as the vault, even if someone copied the marker.
+            return raw
+        with pinned_file(marker,65) as (stream,info):
+            if info.st_dev!=st.st_dev:
+                raise RuntimeError('Backup destination marker is on a different filesystem')
+            payload=stream.read(66)
+        if not re.fullmatch(rb'[0-9a-f]{64}\n',payload):
+            raise RuntimeError('Invalid backup destination marker; original vault required')
+        after=path.stat()
+        if ((after.st_dev,after.st_ino)!=(st.st_dev,st.st_ino)
+                or self.vault_mount_instance(destination,after.st_dev)!=mount_id):
+            raise RuntimeError('Destination filesystem changed during validation')
+        return {**raw,'mount_id':mount_id,'marker':payload[:-1].decode('ascii')}
+
+    def enroll_vault_destination(self, destination, expected_identity, expected_marker=None):
+        """Explicit enrollment, never create or replace an ID during a retry."""
+        identity=self.identity(destination)
+        if not valid_mounted_identity(expected_identity) or identity!=expected_identity:
+            raise RuntimeError('Destination filesystem changed during enrollment')
+        if expected_marker is not None:
+            if identity.get('marker')!=expected_marker:
+                raise RuntimeError('Original backup vault marker is missing or different; unlock the original vault')
+            return identity
+        if 'marker' in identity:
+            return identity
+        mount_id=self.vault_mount_instance(destination,identity['device'])
+        if mount_id is None:
+            if Path(destination).is_relative_to(Path.home()/'.local/share/Cryptomator/mnt'):
+                raise RuntimeError('Unlock the Cryptomator vault before saving its destination')
+            return identity
+        # Exclusive, fixed-name creation relative to a pinned directory.
+        # No marker is overwritten, including after an interrupted enrollment.
+        fd=os.open(destination,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            st=os.fstat(fd)
+            if (st.st_dev,st.st_ino)!=(identity['device'],identity['inode']) or self.vault_mount_instance(destination,st.st_dev)!=mount_id:
+                raise RuntimeError('Destination filesystem changed during enrollment')
+            token=os.urandom(32).hex()
+            marker_fd=os.open(VAULT_MARKER,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+            with os.fdopen(marker_fd,'wb') as stream:
+                stream.write((token+'\n').encode('ascii'));stream.flush();os.fsync(stream.fileno())
+            # A locked or substituted mount must never receive authorization.
+            observed=self.identity(destination)
+            if observed!={**identity,'mount_id':mount_id,'marker':token}:
+                raise RuntimeError('Destination filesystem changed during enrollment')
+            return observed
+        finally:
+            os.close(fd)
 
     def checked_destination(self, target, expected=None):
         destination=self.destination(target)
@@ -797,8 +878,7 @@ class BackupWorker:
         """Recover mounted metadata and current media stat, not video integrity."""
         parts=self.catalog_parts(relative)
         if (not isinstance(destination,str) or not destination.startswith('/')
-                or not isinstance(identity,dict) or set(identity)!={'device','inode'}
-                or any(type(value) is not int or value<0 for value in identity.values())):
+                or not valid_mounted_identity(identity)):
             raise ValueError('Fast catalog recovery requires a mounted destination identity')
         target=self.checked_destination(destination,identity)
         meta=Path(self.target_file(target,relative))
@@ -946,8 +1026,7 @@ class BackupWorker:
         stamp=ref.get('remote_mtime_ns')
         destination=ref.get('destination')
         if (not isinstance(destination,str) or not destination.startswith('/')
-                or not isinstance(expected,dict) or set(expected)!={'device','inode'}
-                or any(type(value) is not int or value<0 for value in expected.values())
+                or not valid_mounted_identity(expected)
                 or ref.get('verification_method')!='size_and_metadata'
                 or type(stamp) is not int or stamp<0
                 or type(checked) not in (int,float) or not 0<checked<=time.time()
@@ -968,7 +1047,7 @@ class BackupWorker:
         with pinned_file(media,ref['bytes']) as (f,media_info), pinned_file(meta,ref['metadata_bytes'],limit=MAX_REQUEST) as (m,meta_info):
             if media_info.st_mtime_ns!=stamp:
                 raise RuntimeError('Mounted backup timestamp changed; manual verification required')
-            key=(str(meta),ref['metadata_md5'],ref['metadata_bytes'],expected['device'],expected['inode'],file_identity(meta_info))
+            key=(str(meta),ref['metadata_md5'],ref['metadata_bytes'],tuple(sorted(expected.items())),file_identity(meta_info))
             with self.playback_lock:
                 if epoch!=self.proof_epoch:
                     raise RuntimeError('Mounted metadata verification invalidated during preflight')
@@ -1042,7 +1121,7 @@ class BackupWorker:
             raise ValueError('Direct playback requires a mounted folder')
         media = Path(self.target_file(target,ref['media']))
         meta = Path(self.target_file(target,ref['metadata']))
-        key=(str(media),str(meta),ref['md5'],ref['metadata_md5'],identity['device'],identity['inode'])
+        key=(str(media),str(meta),ref['md5'],ref['metadata_md5'],tuple(sorted(identity.items())))
         def check_paths(before):
             if (self.checked_destination(target,identity)!=target
                     or Path(self.target_file(target,ref['media']))!=media
@@ -1374,7 +1453,10 @@ class BackupWorker:
                 rows=self.run('listremotes','--long',timeout=15).splitlines()
                 backend=next((row[len(name):].strip().split()[0] for row in rows if row.startswith(name+' ') and row[len(name):].strip()),'')
                 kind='direct_cloud' if backend in ('drive','onedrive','dropbox','s3','b2','azureblob','google cloud storage','googlecloudstorage') else 'unknown_remote'
-            return {'destination':target,'identity':self.identity(target),'kind':kind}
+            identity=(self.enroll_vault_destination(target,req.get('expected_identity'),req.get('expected_marker'))
+                      if target.startswith('/') and req.get('enroll_mount') is True
+                      else self.identity(target))
+            return {'destination':target,'identity':identity,'kind':kind}
         if op=='verify': return {'verified':self.verify(req['ref']),'checked_at':time.time()}
         if op=='check_fast':
             deadline=time.monotonic()+120

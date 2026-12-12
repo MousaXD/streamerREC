@@ -45,7 +45,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
 from tiktok_capture import validate_stream as _validate_tiktok_http_stream
-from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED, query_library, LIBRARY_PAGE_SIZE, MAX_LIBRARY_PAGE_SIZE
+from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED, query_library, LIBRARY_PAGE_SIZE, MAX_LIBRARY_PAGE_SIZE, valid_mounted_identity, same_persistent_mount
 from media_metadata import probe_media, validate_media_metadata
 from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
 from tiktok_viewers import (note_viewer_extractor, note_viewer_observation,
@@ -5233,7 +5233,11 @@ def _valid_catalog_metadata(relative):
 
 
 def _store_receipt(rec, ref, primary=False):
-    def key(c): return (c.get("destination"),c.get("destination_identity"))
+    def key(c):
+        identity = c.get("destination_identity")
+        if valid_mounted_identity(identity) and "marker" in identity:
+            return (c.get("destination"), identity["marker"])
+        return (c.get("destination"), identity)
     copies=[c for c in _all_receipts(rec) if key(c)!=key(ref)]
     if primary or not rec.get("backup"):
         rec["backup"]=ref
@@ -6868,7 +6872,8 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
         _require_removal_export(rec,_state_export_proof)
         return
     fast = action == "sync" and quick_mode
-    if action == "sync" and ref and (fast or settings.get("backup_legacy_nested_destination")) and (location := _backup_receipt_location(ref)):
+    if action == "sync" and ref and (fast or settings.get("backup_legacy_nested_destination")
+            or _has_persistent_mount(settings.get("backup_destination_identity"))) and (location := _backup_receipt_location(ref)):
         # An existing copy in the approved nested tree is not a new upload.
         # Rebind stale mount identity only after verifying both stored hashes.
         location = deepcopy(location)
@@ -7226,8 +7231,147 @@ async def _recover_one(metadata, job):
     return 0 if quick else rec["bytes"]
 
 
+_MOUNT_CHANGED = "Backup destination filesystem changed. Confirm the original drive or vault is mounted, then click Save destination and start Sync now."
+_MOUNT_UNAVAILABLE = "Backup destination could not be verified. Check the host backup worker and reconnect or unlock the original drive or vault. If its filesystem changed, save the destination again."
+_MOUNT_BUSY = "Backup destination could not be checked while the host worker is busy. Retry after the current operation."
+_MOUNT_WRONG_VAULT = "The original backup vault is not recognized. Unlock the original Cryptomator vault; automatic sync is blocked."
+_MOUNT_RECONNECTING = "Original backup vault recognized. StreamRec will reconnect and reconcile existing backups automatically when idle."
+_mount_validation_lock = asyncio.Lock()
+
+
+def _has_persistent_mount(identity):
+    return valid_mounted_identity(identity) and "marker" in identity
+
+
+def _mounted_backup_snapshot():
+    from copy import deepcopy
+    return (settings.get("backup_destination") or "", deepcopy(settings.get("backup_destination_identity")))
+
+
+async def _validate_backup_destination(destination, *, timeout, **options):
+    # Serialize dashboard/monitor preflights and explicit settings validation
+    # so a health poll cannot occupy the host transfer lock during Save.
+    async with _mount_validation_lock:
+        return await call_backup("validate", timeout=timeout, destination=destination, **options)
+
+
+async def _observe_mounted_backup(destination):
+    try:
+        result = await _validate_backup_destination(destination, timeout=5)
+    except RuntimeError as exc:
+        if "already running" in str(exc) or "busy" in str(exc).lower():
+            return None, _MOUNT_BUSY
+        return None, _MOUNT_UNAVAILABLE
+    current = result.get("identity")
+    if result.get("destination") != destination or not valid_mounted_identity(current):
+        return None, _MOUNT_CHANGED
+    return current, None
+
+
+async def _mounted_backup_problem(destination, identity):
+    """Read-only preflight; never silently adopt a different mounted folder."""
+    if not destination.startswith("/"):
+        return None
+    if not valid_mounted_identity(identity):
+        return _MOUNT_CHANGED
+    current, problem = await _observe_mounted_backup(destination)
+    if problem:
+        return problem
+    if current != identity:
+        if _has_persistent_mount(identity):
+            return _MOUNT_RECONNECTING if same_persistent_mount(identity, current) else _MOUNT_WRONG_VAULT
+        return _MOUNT_CHANGED
+    return None
+
+
+def _persistent_mount_snapshot():
+    from copy import deepcopy
+    return (*_mounted_backup_snapshot(), deepcopy(settings.get("backup_legacy_nested_destination")))
+
+
+async def _inspect_persistent_mounts(snapshot):
+    destination, old, legacy = snapshot
+    current, problem = await _observe_mounted_backup(destination)
+    if problem:
+        return None, None, problem
+    if not same_persistent_mount(old, current):
+        return None, None, _MOUNT_WRONG_VAULT
+    if legacy is not None:
+        if (not isinstance(legacy, dict) or legacy.get("destination") != destination.rstrip("/") + "/StreamRec"
+                or not valid_mounted_identity(legacy.get("identity"))):
+            return None, None, _MOUNT_CHANGED
+        nested, problem = await _observe_mounted_backup(legacy["destination"])
+        if problem:
+            return None, None, problem
+        if nested != legacy["identity"] and not same_persistent_mount(legacy["identity"], nested):
+            return None, None, _MOUNT_WRONG_VAULT
+        # Nested archives must still reside on the same mounted vault, not a
+        # separately mounted directory underneath it.
+        if (nested["device"] != current["device"] or nested.get("mount_id") != current["mount_id"]):
+            return None, None, _MOUNT_WRONG_VAULT
+        legacy = {**legacy, "identity": nested}
+    return current, legacy, None
+
+
+async def _refresh_persistent_mount():
+    """Refresh transient mount identity only for the previously enrolled vault."""
+    from copy import deepcopy
+    snapshot = _persistent_mount_snapshot()
+    if not _has_persistent_mount(snapshot[1]):
+        return None
+    if (_backup_task and not _backup_task.done()) or _backup_operations or _maintenance_enabled():
+        return _MOUNT_BUSY
+    policy = deepcopy(_removal_policy_snapshot())
+    identity, legacy, problem = await _inspect_persistent_mounts(snapshot)
+    if problem:
+        return problem
+    if (snapshot != _persistent_mount_snapshot() or policy != _removal_policy_snapshot()
+            or (_backup_task and not _backup_task.done()) or _backup_operations
+            or _maintenance_enabled() or not _metadata_owner_current()):
+        return _MOUNT_BUSY
+    if (identity, legacy) == snapshot[1:]:
+        return None
+    # Keep all old recording receipts intact. Existing sync/check paths must
+    # reconcile them against the new mount before playback/removal is allowed.
+    settings.update(backup_destination_identity=identity, backup_legacy_nested_destination=legacy)
+    if not _save_state_sync(durable=True, backup_policy=policy if _state_owner_check is not None else None):
+        settings.update(backup_destination_identity=snapshot[1], backup_legacy_nested_destination=snapshot[2])
+        return "Could not persist the recognized backup vault; backup deferred."
+    _backup_progress["last_periodic_finished"] = None
+    logger.info("Recognized original Cryptomator backup vault; refreshed mount identity")
+    return None
+
+
+async def _require_persistent_mount_ready():
+    problem = await _refresh_persistent_mount()
+    if problem:
+        raise HTTPException(409, problem)
+
+
+async def _mounted_sync_problem(job):
+    problem = await _mounted_backup_problem(job["destination"], job.get("destination_identity"))
+    if problem:
+        return problem
+    legacy = settings.get("backup_legacy_nested_destination")
+    if _has_persistent_mount(job.get("destination_identity")) and legacy:
+        return await _mounted_backup_problem(legacy["destination"], legacy.get("identity"))
+    return None
+
+
 async def _run_backup(job):
     try:
+        # Do not invalidate hundreds of recording receipts if a shared mount
+        # is already unavailable or has changed since explicit authorization.
+        mounted_sync = job["action"] == "sync" and job.get("destination", "").startswith("/")
+        if mounted_sync:
+            problem = await _mounted_sync_problem(job)
+            if job["state"] in ("pausing", "cancelling") or problem:
+                if problem:
+                    job["error"] = problem
+                    if job["state"] == "running":
+                        job["state"] = "cancelled"
+                job["state"] = {"pausing": "paused", "cancelling": "cancelled"}.get(job["state"], job["state"])
+                return
         for index in range(job["done"], len(job["ids"])):
             if job["state"] in ("pausing", "cancelling"):
                 break
@@ -7285,6 +7429,14 @@ async def _run_backup(job):
                 job["failed"][rid] = error
                 job["error"] = error
                 _backup_progress["error"] = error
+                if mounted_sync and job["state"] == "running":
+                    # A mount can disappear after the preflight. Distinguish
+                    # a destination-wide outage from an individual file error.
+                    problem = await _mounted_sync_problem(job)
+                    if problem:
+                        job["error"] = problem
+                        if job["state"] == "running":
+                            job["state"] = "cancelling"
             finally:
                 if owns_busy:
                     _backup_busy.discard(rid)
@@ -7442,6 +7594,12 @@ async def backup_job_control(job_id: str, req: BackupJobControl):
         raise HTTPException(409, "Job cannot be resumed")
     if job.get("action") == "evict" and job.get("verified_only") and "automatic_cleanup" not in job:
         raise HTTPException(409, "Legacy eviction authorization is ambiguous; cancel and select recordings again")
+    if (job.get("action") == "sync" and job["destination"] == settings.get("backup_destination")
+            and same_persistent_mount(job.get("destination_identity"), settings.get("backup_destination_identity"))):
+        await _require_persistent_mount_ready()
+        if (job["destination"] == settings.get("backup_destination")
+                and same_persistent_mount(job.get("destination_identity"), settings.get("backup_destination_identity"))):
+            job["destination_identity"] = settings.get("backup_destination_identity")
     if (job["destination"] != settings.get("backup_destination") or
             job.get("destination_identity") != settings.get("backup_destination_identity") or job.get("mirrors",[])!=_mirror_targets()):
         raise HTTPException(409, "Restore the original destination before resuming")
@@ -7473,6 +7631,8 @@ async def backup_bulk(req: BackupBulkRequest):
             raise HTTPException(409, "Verification requires an existing backup receipt")
         if req.action == "restore" and (_library_media_path(rec) or not rec.get("backup")):
             raise HTTPException(409, "Restore selection must contain backup-only recordings")
+    if req.action in ("sync", "check"):
+        await _require_persistent_mount_ready()
     _start_backup(req.action, ids, verified_only=req.action == "evict", quick_remove=quick_remove)
     return {"ok":True, "job":_job_public(_backup_job)}
 
@@ -7531,9 +7691,14 @@ def _automatic_backup_ready(*, ignore_interval=False):
 async def _backup_monitor():
     while True:
         await asyncio.sleep(30)
-        if not _automatic_backup_ready(ignore_interval=True):
-            continue
         try:
+            # Recognition runs even with automatic uploads disabled. Never
+            # change an active or destructive job's saved authorization.
+            if _has_persistent_mount(settings.get("backup_destination_identity")):
+                if await _refresh_persistent_mount():
+                    continue
+            if not _automatic_backup_ready(ignore_interval=True):
+                continue
             periodic = _backup_interval_elapsed()
             if periodic and settings.get("backup_auto_cleanup") and settings.get("backup_destination_kind")=="direct_cloud" and not _space_available():
                 destination=settings["backup_destination"]
@@ -7564,9 +7729,41 @@ async def _backup_monitor():
                 if status == "pending" or (periodic and status not in ("verified", "backup_only", "working") and (status != "quick_checked" or not _fast_mounted_backup_enabled())):
                     pending.append(rid)
             if pending:
+                snapshot = _mounted_backup_snapshot()
+                if snapshot[0].startswith("/"):
+                    if await _mounted_backup_problem(*snapshot):
+                        continue
+                    # Recheck after awaiting the host; settings and job
+                    # admission may have changed while validation was running.
+                    if snapshot != _mounted_backup_snapshot() or not _automatic_backup_ready(ignore_interval=not periodic):
+                        continue
                 _start_backup("sync", pending, fresh_only=not periodic)
         except (HTTPException,RuntimeError,OSError):
             pass
+
+
+@app.get("/api/backup/attention")
+async def backup_attention():
+    """Lightweight dashboard warning, including immediately after a reboot."""
+    snapshot = _mounted_backup_snapshot()
+    if not snapshot[0].startswith("/"):
+        return {"checked": True, "error": None}
+    if _backup_task and not _backup_task.done():
+        # The worker serializes validation with transfers. Do not report
+        # a busy worker as an unplugged disk or clear a known warning.
+        return {"checked": False, "error": None}
+    if _has_persistent_mount(snapshot[1]):
+        persistent = _persistent_mount_snapshot()
+        identity, legacy, problem = await _inspect_persistent_mounts(persistent)
+        if persistent != _persistent_mount_snapshot():
+            return {"checked": False, "error": None}
+        if not problem and (identity, legacy) != persistent[1:]:
+            problem = _MOUNT_RECONNECTING
+    else:
+        problem = await _mounted_backup_problem(*snapshot)
+    if problem == _MOUNT_BUSY or snapshot != _mounted_backup_snapshot() or (_backup_task and not _backup_task.done()):
+        return {"checked": False, "error": None}
+    return {"checked": True, "error": problem}
 
 
 @app.get("/api/backup")
@@ -7605,6 +7802,7 @@ async def backup_status():
         if status in counts:
             counts[status] += 1
     return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
+            "persistent_destination": _has_persistent_mount(settings.get("backup_destination_identity")),
             "legacy_nested_destination": settings.get("backup_legacy_nested_destination"),
             "fast_mounted_checks": fast_checks, "catalog_fast_available": catalog_fast_available,
             "job": _job_public(_backup_job),
@@ -7631,8 +7829,26 @@ async def backup_folders(path: str | None = None, show_hidden: bool = False):
         raise HTTPException(400, str(exc)) from None
 
 
+async def _enroll_mounted_settings_target(target, identity, previous):
+    if not valid_mounted_identity(identity):
+        raise RuntimeError("Mounted destination identity could not be validated")
+    options = {"enroll_mount": True, "expected_identity": identity}
+    if _has_persistent_mount(previous):
+        options["expected_marker"] = previous["marker"]
+    result = await _validate_backup_destination(target, timeout=20, **options)
+    observed = result.get("identity")
+    if (result.get("destination") != target or not valid_mounted_identity(observed)
+            or any(observed[k] != identity[k] for k in ("device", "inode"))
+            or (_has_persistent_mount(identity) and identity != observed)
+            or (_has_persistent_mount(previous) and not same_persistent_mount(previous, observed))):
+        raise RuntimeError("Mounted destination changed during authorization; confirm the original vault")
+    return observed
+
+
 @app.put("/api/backup/settings")
 async def backup_settings(req: BackupSettingsRequest):
+    from copy import deepcopy
+    previous_policy = deepcopy(_removal_policy_snapshot())
     if _backup_task and not _backup_task.done():
         raise HTTPException(409, "Wait for the running backup to finish")
     if not 5 <= req.interval_minutes <= 1440:
@@ -7642,7 +7858,7 @@ async def backup_settings(req: BackupSettingsRequest):
     validated = {}
     if req.destination.strip():
         try:
-            validated = await call_backup("validate", timeout=20, destination=req.destination.strip())
+            validated = await _validate_backup_destination(req.destination.strip(), timeout=20)
             target, identity = validated["destination"], validated.get("identity")
         except RuntimeError as exc:
             raise HTTPException(400, str(exc)) from None
@@ -7656,7 +7872,7 @@ async def backup_settings(req: BackupSettingsRequest):
         nested = target.rstrip("/") + "/StreamRec"
         if nested in known:
             try:
-                nested_result = await call_backup("validate", timeout=20, destination=nested)
+                nested_result = await _validate_backup_destination(nested, timeout=20)
                 if nested_result.get("destination") != nested or not nested_result.get("identity"):
                     raise RuntimeError("Legacy nested backup folder could not be validated")
                 legacy = {"destination": nested, "identity": nested_result["identity"]}
@@ -7673,7 +7889,7 @@ async def backup_settings(req: BackupSettingsRequest):
         mirrors=[]
         for value in dict.fromkeys(req.mirrors):
             try:
-                other=await call_backup("validate",timeout=20,destination=value)
+                other=await _validate_backup_destination(value, timeout=20)
             except RuntimeError as exc:
                 raise HTTPException(400,str(exc)) from None
             if other["destination"]!=target:
@@ -7696,6 +7912,23 @@ async def backup_settings(req: BackupSettingsRequest):
         raise HTTPException(400,"Automatic cleanup requires automatic sync, a direct cloud destination and a positive disk reserve; mounted folders are not sufficient")
     if auto_cleanup and (not settings.get("backup_auto_cleanup") or target!=settings.get("backup_destination") or identity!=settings.get("backup_destination_identity") or mirrors!=_mirror_targets() or keep_days!=settings.get("backup_keep_local_days",7)) and not req.confirm_cleanup:
         raise HTTPException(400,"Explicit automatic cleanup confirmation required")
+    if target.startswith("/"):
+        try:
+            prior = settings.get("backup_destination_identity") if target == settings.get("backup_destination") else None
+            identity = await _enroll_mounted_settings_target(target, identity, prior)
+            if legacy:
+                prior_legacy = settings.get("backup_legacy_nested_destination") or {}
+                prior = prior_legacy.get("identity") if prior_legacy.get("destination") == legacy["destination"] else None
+                legacy["identity"] = await _enroll_mounted_settings_target(legacy["destination"], legacy["identity"], prior)
+                if _has_persistent_mount(identity) and (
+                        not _has_persistent_mount(legacy["identity"])
+                        or legacy["identity"]["device"] != identity["device"]
+                        or legacy["identity"]["mount_id"] != identity["mount_id"]):
+                    raise RuntimeError("Historical backup folder is not on the same vault")
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from None
+    if previous_policy != _removal_policy_snapshot() or (_backup_task and not _backup_task.done()):
+        raise HTTPException(409, "Backup settings changed during validation; reload and try again")
     previous = {k: settings.get(k) for k in ("backup_destination", "backup_destination_identity", "backup_legacy_nested_destination", "backup_fast_mounted_checks", "backup_auto", "backup_interval_minutes","backup_mirrors","backup_destination_kind","backup_auto_cleanup","backup_keep_local_days")}
     settings.update(backup_destination=target, backup_destination_identity=identity, backup_auto=req.auto_sync, backup_interval_minutes=req.interval_minutes,
                     backup_legacy_nested_destination=legacy,backup_fast_mounted_checks=fast_checks,backup_mirrors=mirrors,backup_destination_kind=kind,backup_auto_cleanup=auto_cleanup,backup_keep_local_days=keep_days)
@@ -7707,12 +7940,14 @@ async def backup_settings(req: BackupSettingsRequest):
 
 @app.post("/api/backup/sync")
 async def backup_sync():
+    await _require_persistent_mount_ready()
     _start_backup("sync")
     return {"ok": True}
 
 
 @app.post("/api/backup/check")
 async def backup_check():
+    await _require_persistent_mount_ready()
     _start_backup("check")
     return {"ok": True}
 
@@ -7722,6 +7957,7 @@ async def backup_sync_recording(rec_id: str):
     rec = recordings.get(rec_id)
     if not rec or not _backup_eligible(rec):
         raise HTTPException(409, "Recording is not ready for backup")
+    await _require_persistent_mount_ready()
     _start_backup("sync", [rec_id])
     return {"ok": True}
 

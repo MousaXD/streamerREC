@@ -55,6 +55,8 @@ nav{display:flex;gap:2px;margin-left:8px}
 .user-chip .uav{width:26px;height:26px;border-radius:50%;background:var(--acc);color:#fff;display:grid;place-items:center;font-size:11px;font-weight:700}
 
 .main{flex:1;overflow:hidden;position:relative}
+#backupDestinationAlert{flex-shrink:0;display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;padding:9px clamp(12px,3vw,28px);background:var(--panel2);border-bottom:1px solid var(--warn);color:var(--warn);font-size:13px}
+#backupDestinationAlert span{flex:1;min-width:180px;overflow-wrap:anywhere}
 .view{display:none;height:100%;flex-direction:column;overflow:hidden}
 .view.active{display:flex}
 
@@ -504,6 +506,7 @@ header nav{gap:4px;min-width:0;margin:0}
     </button>
   </div>
 </header>
+<div id="backupDestinationAlert" hidden><span id="backupDestinationAlertText" role="alert"></span><button class="btn btn-ghost" type="button" onclick="openBackup()">Backup settings</button></div>
 <div class="main">
 
   <!-- CHANNELS -->
@@ -1848,6 +1851,7 @@ function renderBackupSchedule(){
     else if(d.auto_sync===true){
       if(!d.destination)parts.push('No saved destination');
       if(d.fast_mounted_checks)parts.push('Bandwidth-saving checks enabled for automatic and manual checks');
+      if(d.persistent_destination)parts.push('Persistent Cryptomator vault identity saved; reconnects automatically after restart');
       if(d.legacy_nested_destination?.destination)parts.push('Existing nested backups retained in place; new recordings use the parent folder');
       if(d.worker_available===false)parts.push('Backup worker unavailable');
       if(maintenanceData?.enabled===true)parts.push(maintenanceFailed?'Last reported drain enabled':'Deferred by maintenance drain');
@@ -2040,7 +2044,7 @@ async function saveBackup(){
   if($('backupInterval').value===''||!Number.isSafeInteger(interval)||interval<5||interval>1440){renderBackupSchedule();return toast('Enter a whole sync interval from 5 to 1440 minutes.',true)}
   if(auto&&!confirm('Enable automatic uploads to the selected primary and secondary destinations?'))return;
   if(cleanup&&!confirm('Enable automatic local removal of verified non-favorite recordings older than the selected age, only when free space drops below the reserve?'))return;
-  const generation=authGeneration;invalidateBackupLoad();backupCatalogSettingsSaving=true;resetBackupCatalog();renderBackupCatalog();try{const saved=await api('/api/backup/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({destination,mirrors:backupMirrorDraft,auto_sync:auto,interval_minutes:interval,auto_cleanup:cleanup,keep_local_days:Number($('backupKeepDays').value),confirm_cleanup:cleanup,fast_mounted_checks:$('backupFastChecks').checked})});if(generation!==authGeneration)return;backupData=saved;backupStale=false;backupDraft=backupData.destination||'';backupMirrorDraft=(backupData.mirrors||[]).map(m=>m.destination);$('backupCleanup').checked=!!backupData.auto_cleanup;$('backupFastChecks').checked=!!backupData.fast_mounted_checks;$('backupAuto').checked=backupData.auto_sync===true;$('backupInterval').value=backupData.interval_minutes??interval;renderBackupRows();toast('Backup settings saved')}catch(e){if(generation===authGeneration){backupStale=true;renderBackupRows();toast(e.message,true)}}finally{if(generation===authGeneration){backupCatalogSettingsSaving=false;renderBackupCatalog()}}
+  const generation=authGeneration;invalidateBackupLoad();backupAttentionEpoch++;backupCatalogSettingsSaving=true;resetBackupCatalog();renderBackupCatalog();try{const saved=await api('/api/backup/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({destination,mirrors:backupMirrorDraft,auto_sync:auto,interval_minutes:interval,auto_cleanup:cleanup,keep_local_days:Number($('backupKeepDays').value),confirm_cleanup:cleanup,fast_mounted_checks:$('backupFastChecks').checked})});if(generation!==authGeneration)return;backupData=saved;backupStale=false;backupDraft=backupData.destination||'';backupMirrorDraft=(backupData.mirrors||[]).map(m=>m.destination);$('backupCleanup').checked=!!backupData.auto_cleanup;$('backupFastChecks').checked=!!backupData.fast_mounted_checks;$('backupAuto').checked=backupData.auto_sync===true;$('backupInterval').value=backupData.interval_minutes??interval;renderBackupRows();toast('Backup settings saved')}catch(e){if(generation===authGeneration){backupStale=true;renderBackupRows();toast(e.message,true)}}finally{if(generation===authGeneration){backupCatalogSettingsSaving=false;renderBackupCatalog();backupAttentionAt=0;pollBackupAttention()}}
 }
 async function runBackup(action){if(!backupMutationAllowed())return;if(action==='sync'&&!confirm('Copy finished recordings and metadata to the saved destination?'))return;try{await api('/api/backup/'+action,{method:'POST'});toast(action==='sync'?'Sync started':'Verification started');await loadBackup(false)}catch(e){toast(e.message,true)}}
 function backupRecordAllowed(r,action){return !!(r&&!r.publication_required&&backupData&&!backupStale&&backupData.worker_available&&!backupData.progress.running&&(action==='sync'?backupData.destination&&!backupSettingsDirty():action==='evict'?backupData.destination&&r.local_available&&(!backupData.fast_mounted_checks||backupCanRemove(r)):action==='restore'&&backupCanRestore(r)))}
@@ -2145,7 +2149,7 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
+function clearAccountViews(){authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;resetBackupAttention();closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}
@@ -2153,6 +2157,19 @@ async function logoutAcc(){try{await api('/api/account/logout',{method:'POST'})}
 
 /* In-app job notifications; do not send recording metadata to external services. */
 let backupAlertSeen=null,backupAlertPolling=false,backupAlertAt=0;
+let backupAttentionAt=0,backupAttentionPolling=false,backupAttentionEpoch=0;
+function resetBackupAttention(){backupAttentionEpoch++;backupAttentionAt=0;$('backupDestinationAlert').hidden=true;$('backupDestinationAlertText').textContent=''}
+async function pollBackupAttention(){
+  if(backupAttentionPolling||backupCatalogSettingsSaving||Date.now()-backupAttentionAt<15000||acc.exists&&!acc.authed)return;
+  backupAttentionPolling=true;backupAttentionAt=Date.now();const generation=authGeneration,epoch=backupAttentionEpoch;
+  try{
+    const d=await api('/api/backup/attention',{signal:AbortSignal.timeout(12000)});
+    if(generation!==authGeneration||epoch!==backupAttentionEpoch||backupCatalogSettingsSaving||d.checked!==true)return;
+    const message=typeof d.error==='string'?d.error:'';
+    const el=$('backupDestinationAlertText');if(el.textContent!==message){el.textContent=message;if(message)toast(message,true)}
+    $('backupDestinationAlert').hidden=!message;
+  }catch{}finally{backupAttentionPolling=false}
+}
 function setBackupAlerts(enabled){backupAlertSeen=null;backupAlertAt=0;if(enabled)pollBackupAlerts()}
 async function pollBackupAlerts(){
   if(!$('backupAlerts').checked||backupAlertPolling||Date.now()-backupAlertAt<15000||acc.exists&&!acc.authed)return;
@@ -2165,7 +2182,7 @@ async function pollBackupAlerts(){
 /* polling — pauses when tab hidden to stay light on resources */
 function startPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(()=>{
   if(document.hidden)return;
-  fetchSlots();if(acc.exists&&!acc.authed)return;fetchChannels();pollBackupAlerts();
+  fetchSlots();if(acc.exists&&!acc.authed)return;fetchChannels();pollBackupAlerts();pollBackupAttention();
   if(logCh&&$('logDrawer').classList.contains('open'))refreshLog();
   if($('view-recordings').classList.contains('active'))fetchRecordings(true);
   if(playerId&&!$('transcriptPanel').hidden)updateTranscriptControls();
@@ -2174,7 +2191,7 @@ function startPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval
 },5000)}
 
 /* init */
-(async()=>{try{const v=await api('/api/version');hardened=!!v.hardened;$('egressNotice').hidden=v.egress_policy!=='public-web'}catch{}$('guestBtn').hidden=hardened;await Promise.allSettled([fetchChannels(),loadAcc(),fetchSlots()]);startPoll()})();
+(async()=>{try{const v=await api('/api/version');hardened=!!v.hardened;$('egressNotice').hidden=v.egress_policy!=='public-web'}catch{}$('guestBtn').hidden=hardened;await Promise.allSettled([fetchChannels(),loadAcc(),fetchSlots()]);startPoll();pollBackupAttention()})();
 </script>
 </body>
 </html>

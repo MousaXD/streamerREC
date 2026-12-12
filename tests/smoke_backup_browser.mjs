@@ -13,10 +13,12 @@ try {
   window.fetch=async(path,opt)=>{requests.push([path,opt?.method,opt?.body]);let data={};if(path==='/api/version')data={hardened:true};else if(path==='/api/account')data={exists:true,username:'fixture'};else if(path==='/api/channels')data=[];else if(path==='/api/backup/settings'){let body=JSON.parse(opt.body);destination=body.destination;auto=body.auto_sync;interval=body.interval_minutes;data=status()}else if(path==='/api/backup/destinations')data={remotes:['gdrive:']};else if(path.startsWith('/api/backup/folders')){const params=new URL(path,'http://localhost').searchParams,folder=params.get('path'),hidden=params.get('show_hidden')==='true';data=folder==='/home/fixture'?{path:folder,parent:null,selectable:false,folders:hidden?[{name:'.local',path:'/home/fixture/.local'}]:[]}:folder==='/home/fixture/.local'?{path:folder,parent:'/home/fixture',selectable:true,folders:[],free_bytes:10000000,same_disk:true}:folder==='/media'?{path:'/media',parent:null,selectable:false,folders:[{name:'Backup disk',path:'/media/Backup disk'}]}:folder==='/media/Backup disk'?{path:folder,parent:'/media',selectable:true,folders:[],free_bytes:10000000,same_disk:false}:{path:null,parent:null,selectable:false,folders:[{name:'Removable drives',path:'/media'}]}}else if(path==='/api/backup'){if(failBackup)return new Response(JSON.stringify({detail:'Unavailable'}),{status:503});data=status()}return new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}})};
   function status(){if(largeBackup)return {destination,auto_sync:auto,worker_available:true,progress:{running:false},counts:{pending:123,verified:0,backup_only:0,unverified:0,different_destination:0,outdated:0,working:0},recordings:Array.from({length:123},(_,i)=>({id:'large-'+i,account:'Fixture',platform:'Bigo',filename:'recording-'+i+'.mp4',bytes:100,local_available:true,status:'pending'}))};return {destination,auto_sync:auto,interval_minutes:interval,worker_available:true,progress:{running:false,last_finished:lastFinished},counts:{pending:1,verified:0,backup_only:1,unverified:0,different_destination:0,outdated:0},recordings:[{id:'r1',account:'Fixture creator',platform:'TikTok',filename:'sample.mp4',bytes:100,local_available:false,status:'backup_only',backup:ref},{id:'r2',account:'Second creator',platform:'Bigo',filename:'new.mp4',bytes:200,local_available:true,status:'pending'}]}}
   let catalogHold=false,pendingCatalog=null,catalogFailure=false,statusHold=false,pendingStatus=null,saveHold=false,pendingSave=null;
+  let mountAttention={checked:true,error:null};
   const baseFetch=window.fetch;
   const catalogEntry=(legacy,indexed=false)=>({id:legacy?'legacy-fixture':'root-fixture',account:'Fixture',platform:'TikTok',metadata:'StreamRec/TikTok/fixture/'+(legacy?'legacy':'root')+'/'+'a'.repeat(32)+'/recording-'+'b'.repeat(32)+'.json',indexed});
   const catalogResponse=legacy=>new Response(JSON.stringify({entries:[catalogEntry(legacy),{...catalogEntry(legacy,true),id:'already-indexed'}],total:3,next_offset:2}),{status:200,headers:{'Content-Type':'application/json'}});
   window.fetch=(path,opt)=>{
+    if(path==='/api/backup/attention')return Promise.resolve(new Response(JSON.stringify(mountAttention),{status:200,headers:{'Content-Type':'application/json'}}));
     if(path==='/api/backup'&&statusHold){requests.push([path,opt?.method,opt?.body]);const response=new Response(JSON.stringify(status()),{status:200});return new Promise(resolve=>pendingStatus={release:()=>resolve(response),signal:opt.signal})}
     if(path==='/api/backup/settings'&&saveHold){const response=baseFetch(path,opt);return new Promise(resolve=>pendingSave=()=>resolve(response))}
     if(path.startsWith('/api/backup/catalog?')){requests.push([path,opt?.method,opt?.body]);const legacy=new URL(path,'http://localhost').searchParams.get('legacy')==='true';if(catalogHold)return new Promise(resolve=>pendingCatalog={resolve,legacy,signal:opt.signal});return Promise.resolve(catalogFailure?new Response(JSON.stringify({detail:'Catalog fixture unavailable'}),{status:503}):catalogResponse(legacy))}
@@ -25,6 +27,16 @@ try {
   </script>`;
   const test=`<script>
   (async()=>{try{await new Promise(r=>setTimeout(r,60));clearInterval(pollTimer);acc.exists=true;acc.authed=true;
+    // Critical mount warnings do not depend on the optional job alerts checkbox.
+    mountAttention={checked:true,error:'Destination changed; Save destination'};
+    // The initial dashboard poll may still be resolving on a slow browser.
+    for(let i=0;i<20&&backupAttentionPolling;i++)await new Promise(r=>setTimeout(r,10));
+    backupAttentionAt=0;await pollBackupAttention();
+    if($('backupDestinationAlert').hidden||!$('backupDestinationAlertText').textContent.includes('Save destination')||$('backupAlerts').checked)throw Error('Persistent mount warning unavailable');
+    mountAttention={checked:false,error:null};backupAttentionAt=0;await pollBackupAttention();
+    if($('backupDestinationAlert').hidden)throw Error('Busy worker cleared the warning');
+    mountAttention={checked:true,error:null};backupAttentionAt=0;await pollBackupAttention();
+    if(!$('backupDestinationAlert').hidden)throw Error('Validated mount did not clear warning');
     statusHold=true;const cold=loadBackup(false,true),coldRequest=pendingStatus,coldCount=requests.length;await loadBackup(false,true);if(requests.length!==coldCount||coldRequest.signal.aborted)throw Error('Initial polling duplicated or aborted an in-flight status request');statusHold=false;coldRequest.release();await cold;openBackup();await loadBackup(true);
     if($('backupRemote').options.length!==3||!$('backupSync').disabled||$('backupDestination'))throw Error('Remote choices or default disabled sync incorrect');
     if(!$('backupRows').textContent.includes('Fixture creator')||!$('backupRows').textContent.includes('Restore local file'))throw Error('Backup-only ownership or restore control missing');

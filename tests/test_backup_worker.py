@@ -1877,6 +1877,80 @@ class WorkerTests(unittest.TestCase):
         self.media=self.source/'sample.mp4';self.media.write_bytes(b'fixture media'*1024);self.worker=BackupWorker(self.source,self.control)
         self.meta={'id':'r1','platform':'TikTok','account_username':'creator','viewer_samples':[{'seconds':1,'viewers':9}]}
     def sync(self):return self.worker.execute({'op':'sync','source':self.media.name,'destination':str(self.dest),'metadata':self.meta})['ref']
+    def test_cryptomator_enrollment_and_remount_keep_logical_identity(self):
+        from recording_library import same_persistent_mount
+        target=str(self.dest)
+        request={'op':'validate','destination':target}
+        marker=self.dest/backup_worker.VAULT_MARKER
+        with patch.object(self.worker,'vault_mount_instance',return_value=11) as mount:
+            initial=self.worker.execute(request)['identity']
+            self.assertFalse(marker.exists())
+            enrolled=self.worker.execute({**request,'enroll_mount':True,'expected_identity':initial})['identity']
+            token=enrolled['marker']
+            self.assertEqual(enrolled['mount_id'],11)
+            self.assertEqual(marker.read_text(),token+'\n')
+            self.assertEqual(self.worker.execute(request)['identity'],enrolled)
+            # Real folder renaming/recreation simulates an inode change;
+            # copying only the fixture marker models an unlocked same vault.
+            old=self.base/'old-mount'
+            self.dest.rename(old);self.dest.mkdir()
+            shutil.copyfile(old/backup_worker.VAULT_MARKER,marker)
+            mount.return_value=22
+            refreshed=self.worker.execute(request)['identity']
+            self.assertNotEqual(refreshed,enrolled)
+            self.assertTrue(same_persistent_mount(enrolled,refreshed))
+            with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
+                self.worker.checked_destination(target,enrolled)
+            self.assertEqual(self.worker.checked_destination(target,refreshed),target)
+            with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
+                self.worker.execute({**request,'enroll_mount':True,'expected_identity':enrolled})
+            # Same device/inode and mount ID cannot approve a different marker.
+            marker.write_text('b'*64+'\n' if token!='b'*64 else 'c'*64+'\n')
+            other=self.worker.execute(request)['identity']
+            self.assertFalse(same_persistent_mount(enrolled,other))
+            with self.assertRaisesRegex(RuntimeError,'marker is missing or different'):
+                self.worker.execute({**request,'enroll_mount':True,'expected_identity':other,'expected_marker':token})
+            self.assertNotEqual(marker.read_text(),token+'\n')
+            marker.unlink()
+            self.assertNotIn('marker',self.worker.execute(request)['identity'])
+            self.assertFalse(marker.exists())
+            # A copied marker outside a mounted vault cannot be trusted.
+            marker.write_text(token+'\n');mount.return_value=None
+            self.assertNotIn('marker',self.worker.execute(request)['identity'])
+
+    def test_cryptomator_marker_no_symlink_or_overwrite_and_mount_fenced(self):
+        target=str(self.dest); marker=self.dest/backup_worker.VAULT_MARKER
+        original=self.worker.identity(target)
+        external=self.base/'external';external.write_text('a'*64+'\n')
+        with patch.object(self.worker,'vault_mount_instance',return_value=11):
+            marker.symlink_to(external)
+            with self.assertRaises(RuntimeError):self.worker.identity(target)
+            self.assertEqual(external.read_text(),'a'*64+'\n')
+            marker.unlink()
+            with patch.object(self.worker,'vault_mount_instance',side_effect=[11,22]):
+                with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
+                    self.worker.enroll_vault_destination(target,original)
+            self.assertFalse(marker.exists())
+
+    def test_enrolled_quick_receipts_still_require_current_mount_instance(self):
+        target=str(self.dest)
+        with patch.object(self.worker,'vault_mount_instance',return_value=11) as mount:
+            identity=self.worker.enroll_vault_destination(target,self.worker.identity(target))
+            ref=self.worker.execute({'op':'sync_fast','source':self.media.name,'destination':target,
+                                     'destination_identity':identity,'metadata':self.meta})['ref']
+            self.assertEqual(ref['destination_identity'],identity)
+            self.assertEqual(self.worker.execute({'op':'check_fast','ref':ref})['ref']['destination_identity'],identity)
+            self.assertEqual(self.worker.execute({'op':'catalog_record_fast','destination':target,
+                'destination_identity':identity,'metadata':ref['metadata']})['ref']['destination_identity'],identity)
+            self.assertTrue(self.worker.execute({'op':'read_range_fast','ref':ref,'offset':0,'count':5})['data'])
+            mount.return_value=22
+            with self.assertRaisesRegex(RuntimeError,'filesystem changed'):
+                self.worker.execute({'op':'read_range_fast','ref':ref,'offset':0,'count':5})
+            current=self.worker.identity(target)
+            candidate={**ref,'destination_identity':current}
+            checked=self.worker.execute({'op':'check_fast','ref':candidate})['ref']
+            self.assertTrue(self.worker.execute({'op':'read_range_fast','ref':checked,'offset':0,'count':5})['data'])
+
     def test_fast_mounted_sync_does_not_hash_remote_video(self):
         target=str(self.dest); identity=self.worker.identity(target)
         request={'op':'sync_fast','source':self.media.name,'destination':target,'destination_identity':identity,'metadata':self.meta}

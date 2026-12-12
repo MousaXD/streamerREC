@@ -6,7 +6,7 @@ import stat
 import sys
 import time
 from pathlib import Path
-from recording_library import MEDIA_SUFFIXES
+from recording_library import MEDIA_SUFFIXES, valid_mounted_identity
 from network_policy import approved_url
 from library_annotations import normalize_labels
 from transcript_tools import validate_cues
@@ -136,8 +136,7 @@ def recover_record(payload, root, *, allow_quick=False):
                 or not isinstance(destination,str) or not 0<len(destination)<=1024
                 or not destination.startswith('/') or destination.startswith('//') or destination=='/'
                 or posixpath.normpath(destination)!=destination or any(ord(c)<32 for c in destination)
-                or not isinstance(identity,dict) or set(identity)!={'device','inode'}
-                or any(type(v) is not int or v<0 for v in identity.values())
+                or not valid_mounted_identity(identity)
                 or type(ref.get('remote_mtime_ns')) is not int or ref['remote_mtime_ns']<0
                 or not number(checked) or not 0<checked<=time.time()):
             raise ValueError('Invalid quick backup receipt')

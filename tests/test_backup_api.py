@@ -27,6 +27,177 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
         self.ref['metadata']=self.ref['media'].rsplit('/',1)[0]+'/recording-'+self.ref['metadata_md5']+'.json'
         self.result={'ref':self.ref,'signature':main._backup_signature(self.media)}
 
+    def mounted_sync_job(self):
+        root='/mnt/vault/rec'; identity={'device':64,'inode':2}
+        main.settings.update(backup_destination=root, backup_destination_identity=identity,
+                             backup_destination_kind='mounted_folder')
+        return {'id':'job','action':'sync','state':'running','ids':['r1','r2','r3'],
+                'destination':root,'destination_identity':identity,'done':0,'succeeded':0,
+                'failed':{},'processed_bytes':0,'mirrors':[]}
+
+    async def test_changed_mount_cancels_before_admitting_any_recording(self):
+        job=self.mounted_sync_job()
+        for reply in ({'destination':job['destination'],'identity':{'device':64,'inode':88}},
+                      RuntimeError('Backup operation failed')):
+            with self.subTest(reply=reply):
+                job.update(state='running',error=None)
+                self.rec['backup']=self.ref
+                old=self.rec.copy()
+                with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+                     patch.object(main,'call_backup',AsyncMock(side_effect=[reply])) as call, \
+                     patch.object(main,'_backup_one',AsyncMock()) as backup:
+                    await main._run_backup(job)
+                    call.assert_awaited_once_with('validate',timeout=5,destination=job['destination'])
+                    backup.assert_not_awaited()
+                    self.assertEqual(job['state'],'cancelled')
+                    self.assertEqual((job['done'],job['succeeded'],job['failed']), (0,0,{}))
+                    self.assertIn('destination',job['error'])
+                    self.assertEqual(main._backup_progress['error'],job['error'])
+                    self.assertFalse(main._backup_progress['running'])
+                self.assertEqual(self.rec,old)
+                self.assertTrue(self.media.exists())
+
+    async def test_mid_job_remount_stops_remaining_files_but_file_failure_does_not(self):
+        for changed in (True,False):
+            with self.subTest(changed=changed):
+                job=self.mounted_sync_job()
+                main.recordings.update(r2={**self.rec,'id':'r2'},r3={**self.rec,'id':'r3'})
+                valid={'destination':job['destination'],'identity':job['destination_identity']}
+                after={**valid,'identity':{'device':64,'inode':88}} if changed else valid
+                with patch.object(main,'_journal_backup'),patch.object(main,'_backup_progress',{}), \
+                     patch.object(main,'call_backup',AsyncMock(side_effect=[valid,after])), \
+                     patch.object(main,'_backup_one',AsyncMock(side_effect=[None,RuntimeError('File error'),None])) as backup:
+                    await main._run_backup(job)
+                self.assertEqual(backup.await_count,2 if changed else 3)
+                self.assertEqual(job['state'],'cancelled' if changed else 'completed')
+                self.assertEqual((job['done'],job['succeeded']), (2,1) if changed else (3,2))
+                self.assertEqual(job['failed'],{'r2':'File error'})
+                if changed:self.assertEqual(job['error'],main._MOUNT_CHANGED)
+
+    async def test_automatic_sync_does_not_create_jobs_against_changed_mount(self):
+        job=self.mounted_sync_job()
+        main.settings.update(backup_auto=True)
+        with patch.object(main,'_backup_task',None),patch.object(main,'_automatic_backup_ready',return_value=True), \
+             patch.object(main,'_backup_interval_elapsed',return_value=True), \
+             patch.object(main,'_backup_record_status',return_value='pending'), \
+             patch.object(main,'_start_backup') as start, \
+             patch.object(main,'call_backup',AsyncMock(return_value={'destination':job['destination'],'identity':{'device':64,'inode':88}})) as call, \
+             patch.object(main.asyncio,'sleep',side_effect=[None,None,asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await main._backup_monitor()
+            start.assert_not_called()
+            self.assertEqual(call.await_count,2)
+        # A later healthy validation allows automatic sync without changing
+        # authorization or waiting for a failed job to be cleared.
+        with patch.object(main,'_backup_task',None),patch.object(main,'_automatic_backup_ready',return_value=True), \
+             patch.object(main,'_backup_interval_elapsed',return_value=True), \
+             patch.object(main,'_backup_record_status',return_value='pending'), \
+             patch.object(main,'_start_backup') as start, \
+             patch.object(main,'call_backup',AsyncMock(return_value={'destination':job['destination'],'identity':job['destination_identity']})), \
+             patch.object(main.asyncio,'sleep',side_effect=[None,asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await main._backup_monitor()
+            start.assert_called_once_with('sync',['r1'],fresh_only=False)
+
+    async def test_mount_warning_clears_only_after_validation_or_configuration_change(self):
+        job=self.mounted_sync_job(); current={'device':64,'inode':88}
+        valid={'destination':job['destination'],'identity':current}
+        with patch.object(main,'_backup_task',None),patch.object(main,'call_backup',AsyncMock(side_effect=[
+                valid,RuntimeError('Backup transfer already running; retry after current file'),valid])) as call:
+            self.assertEqual(await main.backup_attention(),{'checked':True,'error':main._MOUNT_CHANGED})
+            self.assertEqual(await main.backup_attention(),{'checked':False,'error':None})
+            main.settings['backup_destination_identity']=current
+            self.assertEqual(await main.backup_attention(),{'checked':True,'error':None})
+            self.assertEqual(call.await_count,3)
+        # A late response to a different saved destination cannot report success.
+        async def change_policy(*args,**kwargs):
+            main.settings['backup_destination']='/mnt/new-vault'
+            return valid
+        with patch.object(main,'_backup_task',None),patch.object(main,'call_backup',side_effect=change_policy):
+            self.assertEqual(await main.backup_attention(),{'checked':False,'error':None})
+
+    async def test_persistent_vault_refresh_rebinds_mount_not_receipts(self):
+        from copy import deepcopy
+        job=self.mounted_sync_job()
+        old={**job['destination_identity'],'mount_id':11,'marker':'a'*64}
+        new={'device':65,'inode':88,'mount_id':22,'marker':'a'*64}
+        nested=job['destination']+'/StreamRec'
+        old_nested={**old,'inode':3,'marker':'b'*64}
+        new_nested={**new,'inode':89,'marker':'b'*64}
+        main.settings.update(backup_destination_identity=old,
+                             backup_legacy_nested_destination={'destination':nested,'identity':old_nested})
+        self.rec['backup']={**self.ref,'destination':nested,'destination_identity':old_nested}
+        before=deepcopy(self.rec)
+        responses=[{'destination':job['destination'],'identity':new},{'destination':nested,'identity':new_nested}]
+        with patch.object(main,'_backup_task',None),patch.object(main,'_backup_operations',set()), \
+             patch.object(main,'_backup_progress',{'last_periodic_finished':123}), \
+             patch.object(main,'call_backup',AsyncMock(side_effect=responses)):
+            self.assertIsNone(await main._refresh_persistent_mount())
+            self.assertIsNone(main._backup_progress['last_periodic_finished'])
+        self.assertEqual(main.settings['backup_destination_identity'],new)
+        self.assertEqual(main.settings['backup_legacy_nested_destination']['identity'],new_nested)
+        self.assertEqual(state_store.load(main.STATE_FILE)['settings']['backup_destination_identity'],new)
+        self.assertEqual(self.rec,before)
+        self.assertEqual(main._backup_record_status(self.rec),'different_destination')
+        self.assertTrue(self.media.exists())
+
+    async def test_persistent_vault_rejects_wrong_or_missing_marker_and_nested_swap(self):
+        from copy import deepcopy
+        job=self.mounted_sync_job()
+        old={**job['destination_identity'],'mount_id':11,'marker':'a'*64}
+        new={**old,'inode':88,'mount_id':22}
+        nested=job['destination']+'/StreamRec'
+        old_nested={**old,'inode':3,'marker':'b'*64}
+        main.settings.update(backup_destination_identity=old,
+                             backup_legacy_nested_destination={'destination':nested,'identity':old_nested})
+        before=deepcopy(main.settings)
+        for replies in (
+            [{'destination':job['destination'],'identity':{**new,'marker':'c'*64}}],
+            [{'destination':job['destination'],'identity':{'device':64,'inode':88}}],
+            [{'destination':job['destination'],'identity':new},{'destination':nested,'identity':{**new,'marker':'b'*64,'mount_id':23}}],
+        ):
+            with self.subTest(replies=replies),patch.object(main,'_backup_task',None), \
+                 patch.object(main,'_backup_operations',set()),patch.object(main,'_save_state_sync') as save, \
+                 patch.object(main,'call_backup',AsyncMock(side_effect=replies)):
+                self.assertEqual(await main._refresh_persistent_mount(),main._MOUNT_WRONG_VAULT)
+                save.assert_not_called()
+                self.assertEqual(main.settings,before)
+        self.assertTrue(self.media.exists())
+
+    async def test_persistent_mount_automatic_monitor_reconnects_and_reconciles(self):
+        job=self.mounted_sync_job()
+        old={**job['destination_identity'],'mount_id':11,'marker':'a'*64}
+        new={**old,'inode':88,'mount_id':22}
+        main.settings.update(backup_destination_identity=old,backup_auto=True)
+        with patch.object(main,'_backup_task',None),patch.object(main,'_backup_operations',set()), \
+             patch.object(main,'_backup_progress',{'last_periodic_finished':__import__('time').time()}), \
+             patch.object(main,'_automatic_backup_ready',return_value=True), \
+             patch.object(main,'_backup_record_status',return_value='different_destination'), \
+             patch.object(main,'_start_backup') as start, \
+             patch.object(main,'call_backup',AsyncMock(return_value={'destination':job['destination'],'identity':new})), \
+             patch.object(main.asyncio,'sleep',side_effect=[None,asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await main._backup_monitor()
+            start.assert_called_once_with('sync',['r1'],fresh_only=False)
+        self.assertEqual(main.settings['backup_destination_identity'],new)
+
+    async def test_save_destination_enrolls_once_and_preserves_marker_on_subsequent_saves(self):
+        job=self.mounted_sync_job(); root=job['destination'];raw=job['destination_identity']
+        identity={**raw,'mount_id':11,'marker':'a'*64}
+        valid={'destination':root,'identity':raw,'kind':'mounted_folder'}
+        enrolled={**valid,'identity':identity}
+        with patch.object(main,'_backup_task',None),patch.object(main,'call_backup',AsyncMock(side_effect=[valid,enrolled])) as call:
+            with patch.object(main,'backup_status',AsyncMock(return_value={})):
+                await main.backup_settings(main.BackupSettingsRequest(destination=root))
+            call.assert_any_await('validate',timeout=20,destination=root,enroll_mount=True,expected_identity=raw)
+        self.assertEqual(main.settings['backup_destination_identity'],identity)
+        wrong={**enrolled,'identity':{**identity,'marker':'b'*64}}
+        with patch.object(main,'_backup_task',None),patch.object(main,'call_backup',AsyncMock(side_effect=[wrong,wrong])) as call:
+            with self.assertRaises(main.HTTPException):
+                await main.backup_settings(main.BackupSettingsRequest(destination=root))
+            call.assert_any_await('validate',timeout=20,destination=root,enroll_mount=True,expected_identity=wrong['identity'],expected_marker=identity['marker'])
+        self.assertEqual(main.settings['backup_destination_identity'],identity)
+
     async def test_evict_preserves_recording_metadata_and_library(self):
         with patch.object(main,'call_backup',AsyncMock(side_effect=[self.result,{'verified':True}])):
             await main._backup_one(self.rec,'gdrive:fixture','evict')
