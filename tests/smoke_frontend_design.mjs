@@ -90,6 +90,23 @@ try {
       $('q').value='Aurora';$('q').dispatchEvent(new Event('input'));
       check(summary()==='4,3,2,2'&&$('grid').querySelectorAll('.card').length===1&&$('dashboardListCount').textContent.includes('1 of 4'),'filter changed workspace totals');
       $('q').value='';$('q').dispatchEvent(new Event('input'));
+      const scope=name=>document.querySelector('[data-scope="'+name+'"]');
+      scope('live').click();
+      check($('grid').children.length===2&&scope('live').getAttribute('aria-pressed')==='true','confirmed live filter');
+      $('platformFilter').value='Twitch';$('platformFilter').dispatchEvent(new Event('change'));
+      check($('grid').children.length===1&&summary()==='4,3,2,2','platform and status intersection');
+      scope('paused').click();$('grid').querySelector('.empty button').click();
+      check($('grid').children.length===4&&scope('all').getAttribute('aria-pressed')==='true','empty filter reset');
+      document.querySelector('#gridLayout button:last-child').click();
+      check($('grid').classList.contains('list-layout'),'list mode not applied');
+      document.querySelector('#gridLayout button:first-child').click();
+      document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'/',bubbles:true}));
+      check(document.activeElement===$('q'),'search shortcut');
+      $('q').blur();
+      $('tab-channels').focus();openAdd();await pause();
+      check($('addOv').contains(document.activeElement),'dialog did not receive focus');
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await pause();
+      check(!visible($('addOv'))&&document.activeElement===$('tab-channels'),'dialog focus was not restored');
       failChannels=true;await fetchChannels();
       check(summary()==='4,3,2,2'&&!$('channelNotice').hidden&&/last received/i.test($('summaryNotice').textContent),'failed refresh concealed stale status');
       failChannels=false;await fetchChannels();
@@ -100,17 +117,20 @@ try {
         check(innerWidth===width,'incorrect iframe viewport '+innerWidth+' vs '+width);
         const nav=document.querySelector('nav[aria-label="Workspace navigation"]');
         check(visible(nav),'workspace navigation hidden');
-        for(const view of ['channels','recordings','settings']){
+        for(const view of ['channels','recordings','backup','settings']){
           const tab=$('tab-'+view);reachable(tab,'navigation '+view,width);check(tab.tagName==='BUTTON','navigation is not a native button');tab.focus();check(document.activeElement===tab,'navigation not focusable');tab.click();await pause();
           check(document.querySelectorAll('.nav-btn[aria-current="page"]').length===1&&tab.getAttribute('aria-current')==='page','current navigation state');
-          check(document.querySelectorAll('.view.active').length===1&&visible($('view-'+view)),'active view missing');
-          for(const other of ['channels','recordings','settings'].filter(v=>v!==view))check(!visible($('view-'+other)),'inactive view visible: '+other);
+          const screen=view==='backup'?'settings':view;
+          check(document.querySelectorAll('.view.active').length===1&&visible($('view-'+screen)),'active view missing');
+          for(const other of ['channels','recordings','settings'].filter(v=>v!==screen))check(!visible($('view-'+other)),'inactive view visible: '+other);
           horizontal(document.documentElement,'document',width);
           horizontal(document.querySelector('header'),'workspace header',width);
-          horizontal($('view-'+view),'view '+view,width);
+          horizontal($('view-'+screen),'view '+view,width);
           if(view==='channels'){
             horizontal($('dashboardSummary'),'summary',width);
             horizontal($('grid'),'channel grid',width);
+            for(const button of document.querySelectorAll('.summary-tile,#gridLayout button'))reachable(button,'channel filter or layout',width);
+            reachable($('platformFilter'),'platform picker',width);
             reachable($('q'),'channel search',width);reachable($('sortSel'),'channel sort',width);
             reachable(document.querySelector('[onclick="openAdd()"]'),'add channel',width);
             for(const c of $('grid').querySelectorAll('.card'))for(const button of c.querySelectorAll('button'))reachable(button,'channel action '+(button.getAttribute('aria-label')||button.title),width);
@@ -119,11 +139,24 @@ try {
           }else if(view==='recordings'){
             reachable($('rq'),'library search',width);
             reachable($('libraryAll'),'all recordings',width);
+          }else if(view==='backup'){
+            check(visible($('pane-backup'))&&!visible($('settingsActions'))&&!visible($('settingsMobile')),'dedicated backup navigation');
+            horizontal($('pane-backup'),'backup screen',width);
+            for(const control of $('pane-backup').querySelectorAll('button:not([disabled]),select:not([disabled]),input:not([disabled]):not([type=file]),summary')){
+              if(visible(control))reachable(control,'backup control '+(control.id||control.textContent.trim()),width);
+            }
           }else{
+            check(!visible($('pane-backup')),'backup view leaked into settings');
             await until(()=>!settingsRequest,'settings load');
-            const panes=['general','recording','network','notify','accounts','cookies','backup','system'];
+            const panes=['general','recording','network','notify','accounts','cookies','system'];
             for(const pane of panes){
-              const tab=document.querySelector('[data-pane="'+pane+'"]');reachable(tab,'settings tab '+pane,width);tab.click();await pause();
+              if(width<=880){
+                const picker=$('settingsMobile');reachable(picker,'mobile settings picker',width);
+                picker.value=pane;picker.dispatchEvent(new Event('change'));
+              }else{
+                const tab=document.querySelector('[data-pane="'+pane+'"]');reachable(tab,'settings tab '+pane,width);tab.click();
+              }
+              await pause();
               check(visible($('pane-'+pane)),'settings pane '+pane+' not reachable');
               if(pane==='accounts'){
                 await until(()=>$('platformAccounts').querySelectorAll('.platform-account').length===2,'platform cards');

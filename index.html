@@ -4,24 +4,23 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>StreamRec</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23e11d48'/><circle cx='50' cy='50' r='24' fill='%23fff'/><circle cx='50' cy='50' r='11' fill='%23e11d48'/></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='6' fill='%236255dd'/><path d='M3 10v4m4.5-8v12M12 3v18m4.5-13v8M21 10v4' stroke='white' stroke-width='2' stroke-linecap='round'/></svg>">
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
-  --bg:#101114;--panel:#181a1f;--panel2:#202229;--card:#1a1c21;
-  --line:#2d3038;--line2:#3d414c;
-  --text:#f2f2f5;--dim:#b5bac5;--mut:#9198a7;
-  --acc:#f06a84;--acc-dim:rgba(230,73,105,.10);--acc-line:rgba(230,73,105,.48);--primary:#c52d50;--shadow:0 12px 32px #0002;
-  --ok:#34d399;--ok-dim:rgba(52,211,153,.12);
-  --warn:#fbbf24;--blue:#60a5fa;
+  --bg:#0d1017;--panel:#131720;--panel2:#202634;--card:#171c27;
+  --line:#2a3040;--line2:#3b4459;--text:#f3f5fd;--dim:#c0c7db;--mut:#98a3bc;
+  --accent:#b5afff;--tint:#9282ff21;--tint-line:#978bff70;--primary:#6756d9;
+  --acc:#ff798a;--acc-dim:#ff546618;--acc-line:#ff657550;--shadow:0 5px 18px #05061020;
+  --ok:#4adbb5;--ok-dim:#34d39917;--warn:#ffc76a;--blue:#8abaFF;
   --mono:ui-monospace,'Cascadia Mono','SF Mono',Consolas,monospace;
 }
 html.light{
-  --bg:#f2f3f5;--panel:#fff;--panel2:#f6f7f9;--card:#fff;
-  --line:#e4e6ea;--line2:#d3d7de;
-  --text:#20232c;--dim:#4b5362;--mut:#626c7c;--acc:#b92148;--primary:#b92148;--ok:#08764f;--warn:#946000;--blue:#245db5;--shadow:0 8px 24px #19283e0b;
-  --acc-dim:rgba(225,29,72,.08);--acc-line:rgba(225,29,72,.35);
-  --ok-dim:rgba(16,150,100,.1);
+  --bg:#f4f5fa;--panel:#fff;--panel2:#eef0f7;--card:#fff;
+  --line:#e0e3ee;--line2:#cbd0df;--text:#191e30;--dim:#454e65;--mut:#606b82;
+  --accent:#5342c3;--tint:#eeeaff;--tint-line:#bcb2fa;--primary:#5c49cf;
+  --acc:#bc2545;--acc-dim:#ffeef1;--acc-line:#f6bac6;--shadow:0 4px 14px #202a5008;
+  --ok:#02775d;--ok-dim:#ddf8ef;--warn:#905700;--blue:#2158c2;
 }
 html,body{height:100%;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);overflow:hidden;-webkit-font-smoothing:antialiased}
 button{font-family:inherit;color:inherit;background:none;border:none;cursor:pointer}
@@ -194,8 +193,7 @@ select.sel{height:34px;padding:0 26px 0 10px;border-radius:8px;background:var(--
   header{height:auto;min-height:56px;padding:8px 12px;gap:8px;flex-wrap:wrap}
   header nav{order:3;width:100%;margin:0;justify-content:stretch}
   header nav .nav-btn{flex:1;padding:9px 4px;min-width:0}
-  .brand small{display:none}
-  .slots{display:none}
+    .slots{display:none}
   .user-chip #hdName{display:none}
   .set-wrap{flex-direction:column}
   .set-nav{width:100%;flex-direction:row;overflow-x:auto;border-right:none;border-bottom:1px solid var(--line);padding:8px 10px}
@@ -228,7 +226,6 @@ header{gap:18px;padding:0 22px;height:68px;min-width:0}
 .brand-dot svg{width:19px;height:19px}
 .brand-wordmark{display:grid;gap:4px}
 .brand small{margin:0;font:500 11px/1.3 system-ui,sans-serif;letter-spacing:.01em;color:var(--mut)}
-.workspace-label{display:none}
 header nav{gap:4px;min-width:0;margin:0}
 .nav-btn{display:flex;align-items:center;gap:9px;font-size:14px;padding:10px 13px;white-space:nowrap;border:1px solid transparent;line-height:1.25}
 .nav-btn svg{width:18px;height:18px;flex-shrink:0}
@@ -251,13 +248,6 @@ header nav{gap:4px;min-width:0;margin:0}
 .dashboard-intro{font-size:14px;color:var(--dim);margin-top:7px;line-height:1.55}
 .dashboard-status{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.summary-notice{font-size:12px;color:var(--dim);padding:7px 11px;border-radius:7px;background:var(--panel);border:1px solid var(--line)}
 .summary-notice.stale{color:var(--warn)}
-.summary-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-.summary-tile{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;display:flex;flex-direction:column;gap:6px;box-shadow:var(--shadow)}
-.summary-tile span{font-size:13px;font-weight:650;color:var(--dim)}
-.summary-tile b{font-size:34px;font-weight:720;letter-spacing:-.055em;line-height:1.15;font-variant-numeric:tabular-nums}
-.summary-tile small{font-size:12px;color:var(--mut);line-height:1.35}
-.summary-recording{border-color:var(--acc-line)}
-.summary-recording b{color:var(--acc)}
 .dashboard-notices{display:grid;gap:7px;margin-top:12px}
 .dashboard-notices>p{border:1px solid var(--line2);background:var(--panel);padding:10px 13px;border-radius:8px;overflow-wrap:anywhere}
 #dashboardDrainNotice{border-color:var(--acc-line);color:var(--text)}
@@ -401,29 +391,10 @@ header nav{gap:4px;min-width:0;margin:0}
 .empty{padding:58px 20px;border:1px dashed var(--line2);border-radius:14px}
 .empty b{font-size:17px}
 .empty span{font-size:14px}
-@media(min-width:1100px){
-  .shell{display:grid;grid-template-columns:216px minmax(0,1fr)}
-  header{height:100%;padding:28px 14px 18px;flex-direction:column;align-items:stretch;border-bottom:0;border-right:1px solid var(--line);gap:30px;overflow:auto}
-  header .brand{padding:0 8px}
-  header nav{display:flex;flex-direction:column;gap:5px}
-  .workspace-label{display:block;font-size:11px;font-weight:700;letter-spacing:.11em;color:var(--mut);padding:0 11px 6px;text-transform:uppercase}
-  header .nav-btn{width:100%;text-align:left;justify-content:flex-start;min-height:45px}
-  .hd-right{margin: auto 0 0;display:grid;grid-template-columns:1fr auto;gap:9px;border-top:1px solid var(--line);padding-top:16px}
-  .slots{display:flex;align-items:center;white-space:nowrap}
-  .hd-right .user-chip{grid-column:1/-1;width:100%;justify-content:flex-start;padding:8px}
-  .main{height:100%;min-height:0}
-}
-@media(min-width:721px) and (max-width:1099px){
-  header{padding:0 16px;gap:12px}
-  .nav-btn{padding:9px 10px}
-  .brand{font-size:17px}
-  .slots{display:none}
-}
 @media(max-width:720px){
   header{height:auto;min-height:0;gap:8px;padding:10px 12px 8px}
   .brand{font-size:18px;gap:8px}
   .brand-dot{width:32px;height:32px}
-  .brand small{display:none}
   header nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));flex:0 0 100%;width:100%;gap:4px;margin:0;order:3}
   header nav .nav-btn{width:100%;min-width:0;justify-content:center;gap:4px;padding:9px 3px;font-size:12px;min-height:42px}
   .nav-btn svg{width:16px;height:16px}
@@ -434,10 +405,6 @@ header nav{gap:4px;min-width:0;margin:0}
   .dashboard-heading{gap:10px;margin-bottom:15px}
   .dashboard-heading h1,.settings-heading h1{font-size:28px}
   .dashboard-intro{font-size:13px}
-  .summary-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-  .summary-tile{padding:12px 13px;border-radius:11px;gap:4px}
-  .summary-tile b{font-size:27px}
-  .summary-tile span,.summary-tile small{font-size:12px}
   .summary-notice{padding:5px 8px}
   .section-heading{margin-top:23px}
   .section-heading h2{font-size:17px}
@@ -503,19 +470,293 @@ header nav{gap:4px;min-width:0;margin:0}
 #pane-backup .backup-row details[open] summary{margin-bottom:8px}
 #backupScheduleDraft,#backupHeadline[data-warning=true]{color:var(--warn)}
 @media(max-width:600px){#backupCounts{grid-template-columns:repeat(2,minmax(0,1fr))}#pane-backup .backup-overview{padding:12px}#pane-backup .backup-row-top{flex-wrap:wrap}#pane-backup .backup-filters>*{width:100%;flex:1 1 100%}}
+/* Workspace navigation */
+:root{--content:1472px;--gutter:clamp(22px,4vw,72px)}
+[hidden]{display:none!important}
+body{font-variant-numeric:tabular-nums}
+header{padding-inline:var(--gutter);gap:clamp(16px,4vw,72px);height:72px}
+.brand-dot{background:linear-gradient(135deg,#9182ff,#5443c9);color:white;box-shadow:inset 0 1px #ffffff50}
+.brand-dot svg{width:24px;height:24px;stroke-width:2.25}
+.nav-btn.active,.set-nav button.active{background:var(--tint);border-color:transparent;color:var(--accent)}
+.hd-btn,.user-chip,.slots{background:transparent}
+.hd-btn,.user-chip{border-color:var(--line)}
+.slots{font:600 12px system-ui;color:var(--mut);border:none}
+.hd-right .uav{border-radius:50%;background:var(--tint);color:var(--accent)}
+.hd-btn:hover,.user-chip:hover,.layout-switch button:hover{color:var(--text);background-color:var(--panel2)}
+.btn-acc{background:var(--primary);box-shadow:0 2px 4px #12102518,inset 0 1px #fff2}
+.btn-ghost{border-color:var(--line2)}
+button:disabled{cursor:not-allowed}
+.search input,select.sel,.tin,.fg input,.fg select{background-color:var(--panel);border-color:var(--line2)}
+input:focus-visible,select:focus-visible,.fg input:focus,.fg select:focus,.search input:focus{border-color:var(--accent);outline:2px solid var(--tint-line);outline-offset:1px}
+.dashboard-scroll,#libraryScroll{padding:32px var(--gutter) 58px}
+.dashboard-scroll>*,#grid,#libraryScroll>*{max-width:var(--content);margin-inline:auto}
+.dashboard-heading{align-items:center}
+.dashboard-status{margin-top:5px;gap:12px;color:var(--mut);font-size:12px}
+.summary-notice{background:none;border:0;border-radius:0;padding:0;color:var(--mut)}
+.summary-notice:before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin:0 7px 1px 0}
+.summary-notice.ready:before{background:var(--ok)}
+#dashboardListCount{border-left:1px solid var(--line2);padding-left:12px}
+.heading-actions{display:flex;gap:10px}
+.summary-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+.summary-tile{--signal:var(--accent);padding:16px;display:flex;align-items:center;gap:10px;background:var(--card);color:var(--dim);border-radius:13px;border:1px solid var(--line);font-weight:600;transition:background-color .15s}
+.summary-tile[data-scope=recording]{--signal:var(--acc)}
+.summary-tile[data-scope=live]{--signal:var(--ok)}
+.summary-tile[data-scope=monitoring]{--signal:var(--blue)}
+.summary-tile[data-scope=paused]{--signal:var(--mut)}
+.summary-tile svg{width:34px;height:34px;padding:7px;color:var(--signal);background:color-mix(in srgb,var(--signal) 11%,transparent);border-radius:10px;flex-shrink:0}
+.summary-tile b{font-size:23px;letter-spacing:-.04em;line-height:1.3;margin-left:auto;color:var(--text)}
+.summary-tile[aria-pressed=true]{border-color:color-mix(in srgb,var(--signal) 64%,var(--line));background:color-mix(in srgb,var(--signal) 9%,var(--card));color:var(--text)}
+.summary-tile:hover{border-color:var(--signal)}
+.dashboard-notices:empty,.dashboard-notices:not(:has(p:not([hidden]))){display:none}
+.channel-toolbar .search{flex-basis:300px}
+.channel-toolbar{margin:24px auto 16px;gap:9px}
+.search{max-width:400px;min-width:170px}
+@media(min-width:950px){
+  .search:not(:focus-within)::after{content:"/";position:absolute;right:10px;top:9px;line-height:20px;width:20px;text-align:center;border:1px solid var(--line2);color:var(--mut);border-radius:5px;font-size:12px;pointer-events:none}
+  .search input{padding-right:36px}
+}
+.layout-switch{border:1px solid var(--line2);padding:3px;display:flex;background:var(--panel);gap:2px;border-radius:10px}
+.layout-switch button{display:grid;place-items:center;color:var(--mut);width:34px;height:32px;border-radius:6px}
+.layout-switch button[aria-pressed=true]{background:var(--tint);color:var(--accent)}
+.layout-switch svg{width:17px;height:17px}
+/* Channel status and controls */
+.grid{align-items:stretch;grid-template-columns:repeat(auto-fill,minmax(min(360px,100%),1fr))}
+.card.channel-tile{padding:18px;gap:13px;box-shadow:var(--shadow);position:relative;overflow:hidden}
+.card.channel-tile.rec{border:1px solid var(--acc-line);background:linear-gradient(115deg,var(--acc-dim),transparent 55%),var(--card)}
+.card.channel-tile.live{border-color:color-mix(in srgb,var(--ok) 35%,var(--line))}
+.card-top{gap:12px}
+.av,.av img,.av .ini,.library-icon{width:46px;height:46px;border-radius:50%}
+.av .ini,.library-icon{background:linear-gradient(140deg,hsl(var(--hue) 57% 56%),hsl(calc(var(--hue) + 32) 57% 36%));font-weight:700;color:#fff;border:0;font-size:16px;letter-spacing:-.03em}
+.csub{margin-top:2px}
+.badge{font-size:10px;border-radius:20px;letter-spacing:.055em;padding:5px 9px}
+.badge:before{content:'';display:inline-block;background:currentColor;border-radius:50%;width:6px;height:6px;margin:0 6px 1px 0}
+.badge.live,.badge.rec,.badge.off{border:0}
+.stitle{background:none;padding:0;color:var(--text);border-radius:0}
+.metrics{display:grid;grid-template-columns:1fr 1fr}
+.metric{padding:0;border:none;background:none}
+.live-metrics{justify-content:space-between;flex-wrap:wrap}
+.viewer-chip{background:none;border:none;padding:0}
+.cact{padding-top:12px;gap:6px}
+.cact-l{font-weight:500}
+.cact-r{gap:4px;margin-left:auto}
+.ibtn{border-color:transparent;color:var(--dim);width:34px;height:34px}
+.cact-r .ibtn:is([title="Record now"],[title="Stop"]){display:flex;align-items:center;justify-content:center;width:auto;padding:0 10px 0 7px;gap:3px;font-size:12px;font-weight:650}
+.ibtn.rec-on{background:#c52d50;border-color:#c52d50}
+.sw.on{background:var(--primary)}
+.card.channel-tile:hover,.rec-card:hover{border-color:var(--tint-line)}
+#grid.list-layout{grid-template-columns:1fr;gap:8px}
+#grid.list-layout .card{padding:13px 17px;gap:10px}
+#grid.list-layout .av,#grid.list-layout .av>*{width:38px;height:38px;font-size:14px}
+#grid.list-layout .cname{font-size:15px}
+@media(min-width:950px){
+  #grid.list-layout .card{display:grid;grid-template-columns:minmax(300px,1fr) 1fr auto;align-items:center;column-gap:20px}
+  #grid.list-layout .card-top{grid-area:1/1}
+  #grid.list-layout .cact{grid-area:1/3;margin:0;border:none;padding:0}
+  #grid.list-layout .card>:not(.card-top,.cact){grid-column:1/-1}
+  #grid.list-layout .card>.stitle{grid-area:1/2}
+  #grid.list-layout .card>.live-metrics{justify-content:flex-start;gap:20px}
+  #grid.list-layout .card>.metrics{display:flex;gap:20px}
+}
+.empty,.library-empty{background:var(--card);color:var(--dim)}
+.empty svg{color:var(--accent);opacity:.85}
+.dashboard-operations{margin-top:42px}
+.dashboard-operations summary,#pane-backup summary{cursor:pointer}
+.dashboard-operations>.sbox,.backup-history{box-shadow:none}
+/* Library */
+#libraryScroll .toolbar{border:none;background:none;padding:0;margin-bottom:16px}
+#libraryScroll .search{flex-basis:190px}
+#libraryScroll #libraryTools{background:var(--card);padding:10px 14px;border-radius:12px;border:1px solid var(--line)}
+#libraryTools summary{font-weight:600;cursor:pointer;font-size:13px}
+#filterCount{color:var(--accent)}
+#libraryScroll #libraryTools .toolbar{margin:12px 0 0}
+#libraryScroll #libraryTools{margin-bottom:18px}
+#libraryTools .sel{max-width:26%}
+.library-header{padding:0;background:none;border:0;border-radius:0;gap:14px}
+.library-header h1,.library-detail-head h2{font-size:32px;letter-spacing:-.04em}
+.library-total{border-left:1px solid var(--line2);padding-left:18px}
+.library-total b{font-size:20px}
+.library-platform-head{padding:0 2px}
+.library-account:hover{background:var(--tint)}
+.library-arrow{color:var(--accent)}
+.rec-thumb{isolation:isolate;background:radial-gradient(ellipse at 25% 0%,hsl(var(--hue) 42% 36%),transparent 70%),linear-gradient(145deg,#1c2538,hsl(calc(var(--hue) + 50) 42% 18%));color:white}
+.rec-thumb:before{content:'';position:absolute;inset:0;background:repeating-radial-gradient(ellipse at 92% 150%,transparent 0 11px,#ffffff15 12px,transparent 13px 19px);pointer-events:none}
+.play-symbol{display:grid;place-items:center;width:48px;height:48px;border-radius:50%;background:#15152875;border:1px solid #ffffff75;transition:.15s}
+.play-symbol svg{width:25px;height:25px;opacity:1}
+.rec-thumb:hover .play-symbol,.rec-thumb:focus-visible .play-symbol{background:var(--primary);transform:scale(1.06);z-index:1}
+.file-name{color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rec-act .ibtn:last-child{margin-left:auto}
+.rec-act .ibtn[title="Player and viewer timeline"]{color:var(--accent);background:var(--tint);order:-1}
+.rec-grid.list-layout{grid-template-columns:1fr;gap:9px}
+.rec-grid.list-layout .rec-card{display:grid;grid-template-columns:160px minmax(0,1fr);align-items:center;padding:12px;gap:8px 16px}
+.rec-grid.list-layout .rec-thumb{grid-column:1;grid-row:1;align-self:start;border-radius:9px}
+.rec-grid.list-layout .rec-body{grid-column:2;padding:0;gap:5px}
+.rec-grid.list-layout .rec-act{grid-column:1/-1;padding:6px 0 0}
+.rec-grid.list-layout .play-symbol{width:32px;height:32px}
+.rec-grid.list-layout .dur{font-size:10px;bottom:3px;right:3px}
+@media(min-width:1030px){
+  .rec-grid.list-layout .rec-card{grid-template-columns:160px minmax(0,1fr) auto}
+  .rec-grid.list-layout .rec-act{grid-area:1/3;margin:0;padding:0;border:none}
+}
+/* Settings and dialogs */
+.set-wrap{max-width:1260px;width:100%;margin:0 auto}
+.set-nav{background:none;border:none;padding:36px 6px 24px 20px;width:237px}
+.set-nav h2{font-size:19px;margin:0 12px 16px;letter-spacing:-.035em}
+.set-nav button{font-weight:550}
+#settingsMobile{display:none}
+.settings-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.backup-view .set-nav{display:none}
+.backup-view .set-body{max-width:1100px;margin:auto;height:100%}
+#settingsActions{display:flex;flex-wrap:wrap;align-items:center;gap:10px 20px}
+#settingsActions #settingsNotice{flex:1 1 145px}
+#pane-general h3:not(:first-child){margin-top:22px}
+#settingsActions.has-draft{position:sticky;top:0;z-index:3;border-color:var(--tint-line);box-shadow:0 8px 22px #0a112524}
+#settingsActions .backup-actions{gap:8px}
+#settingsActions:has(#settingsSave:disabled):not(.has-draft) #settingsSave{display:none}
+#accLogin .btn-acc{width:100%}
+#accLogin .mact{margin-top:4px}
+#pane-backup #backupCounts button[aria-pressed=true],#pane-backup #backupCounts button:hover{background:var(--tint);border-color:var(--tint-line)}
+#backupCounts b{color:var(--accent)}
+.sbox,.backup-row,.stat-box,.player-section,.chart-wrap{border-radius:14px}
+.srow{padding:17px 20px}
+.fg label{text-transform:none;letter-spacing:0;color:var(--dim);font-size:13px}
+.ov{background:#060814b8;backdrop-filter:blur(5px)}
+.modal{box-shadow:0 22px 88px #05071666;overscroll-behavior:contain}
+.modal>*{flex-shrink:0}
+.mrow>*{min-width:0}
+.mrow select{width:100%}
+.mact{flex-wrap:wrap}
+.capture-options{border:1px solid var(--line);border-radius:10px;padding:12px}
+.capture-options summary{cursor:pointer;color:var(--dim);font-weight:600}
+.capture-options .mrow{margin-top:12px}
+.player-actions{border:0;padding:0;flex-wrap:wrap}
+.player-jumps{position:sticky;top:-22px;border-block:1px solid var(--line);padding:9px 0;display:flex;align-items:center;gap:6px;overflow:auto;background:var(--panel);z-index:4}
+.player-jumps .btn{white-space:nowrap;min-height:34px;font-size:12px;padding:7px 11px}
+#playerOv .modal{scroll-padding-top:68px}
+#playerTitle{font-size:18px}
+#playerClose{flex-shrink:0}
+#playerOv .player-section{padding:16px;border:1px solid var(--line);background:var(--card)}
+#playerOv .chart-title{flex-wrap:wrap}
+#playerOv .stat-box{background:var(--card)}
+#playerOv .stat-box b{color:var(--accent)}
+@media(max-width:1120px){
+  header{gap:20px;padding:0 20px}
+  .slots,#hdName{display:none}
+  .user-chip{padding:5px}
+  .nav-btn{padding:9px;gap:6px}
+  .summary-tile{flex-wrap:wrap;gap:5px 8px;padding:13px}
+  .summary-tile span{order:2;flex:1 0 100%}
+}
+@media(max-width:900px){
+  .channel-toolbar .search{flex:1 0 180px}
+}
+@media(max-width:880px){
+  header{gap:10px}
+  .nav-btn{font-size:13px}
+  .nav-btn svg{display:none}
+  .set-wrap{flex-direction:column}
+  .set-nav{display:none}
+  .view:not(.backup-view) #settingsMobile{display:block;max-width:55%}
+  .settings-heading h1{font-size:23px;overflow-wrap:anywhere}
+  .channel-toolbar .tb-spacer{display:none}
+  .channel-toolbar .search{flex:1 0 30%}
+}
+@media(max-width:720px){
+  :root{--gutter:14px}
+  header{height:auto;gap:7px;padding:9px 12px 0}
+  header nav{grid-template-columns:repeat(4,minmax(0,1fr));gap:1px}
+  header nav .nav-btn{flex-direction:column;gap:3px;padding:6px 1px;font-size:11px;position:relative;border-radius:9px 9px 0 0}
+  header nav .nav-btn svg{display:block}
+  .nav-btn .dot{position:absolute;right:25%;top:6px}
+  .dashboard-scroll,#libraryScroll{padding:20px var(--gutter) 32px}
+  .dashboard-heading{margin-bottom:16px;gap:12px}
+  .dashboard-heading h1{font-size:27px}
+  .heading-actions{gap:6px}
+  .heading-actions .btn{min-height:36px;font-size:12px;padding:7px 10px}
+  .summary-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}
+  .summary-tile{grid-column:span 2;justify-content:center;gap:6px;padding:8px 3px;flex-wrap:nowrap}
+  .summary-tile:nth-child(n+4){grid-column:span 3}
+  .summary-tile svg{display:none}
+  .summary-tile b{font-size:15px;order:-1}
+  .summary-tile span{flex:0 0 auto}
+  .summary-tile b{margin:0}
+  .summary-tile span{font-size:12px}
+  .summary-tile[aria-pressed=true]{background:var(--tint);border-color:var(--tint-line)}
+  .channel-toolbar{margin:12px 0;gap:7px}
+  .channel-toolbar .search{flex:1 1 100%}
+  .channel-toolbar .sel{min-width:0;font-size:12px;padding-left:8px}
+  .channel-toolbar .layout-switch button{width:30px}
+  .grid{gap:10px}
+  .card.channel-tile{padding:14px}
+  .av,.av img,.av .ini{width:39px;height:39px}
+  .badge{font-size:9px}
+  .ibtn{width:36px;height:36px}
+  .cact-r .ibtn{width:34px;height:36px}
+  .cact-r{gap:2px}
+  .library-total{border:none;padding:0}
+  .library-header h1,.library-detail-head h2{font-size:25px}
+  .library-header{margin-bottom:16px}
+  #libraryScroll .toolbar{gap:7px}
+  #libraryScroll .toolbar .btn{padding:7px 10px;font-size:12px}
+  #libraryScroll .search{flex:1 0 100%;order:-1}
+  #libraryScroll #libraryTools .sel{flex-basis:45%;max-width:none}
+  #libraryDay{min-width:150px}
+  .rec-grid.list-layout .rec-card{grid-template-columns:112px minmax(0,1fr);gap:9px;padding:10px}
+  .rec-grid.list-layout .rec-thumb{aspect-ratio:1}
+  .rec-grid.list-layout .rec-body+.rec-body{grid-column:1/-1}
+  .rec-grid.list-layout .dur{max-width:100%;white-space:normal}
+  .srow{padding:15px 12px}
+  #settingsActions .backup-actions{width:100%}
+  #settingsActions .btn{flex:1 1 auto;font-size:12px}
+  .player-jumps{top:-14px}
+  #playerOv .player-section{padding:11px}
+  .modal .mact .btn{font-size:12px}
+  #settingsActions{padding:10px}
+  #settingsActions:not(.has-draft) .backup-actions{width:auto}
+  .heading-actions .btn{white-space:nowrap}
+  .card.channel-tile .cact-r .ibtn:is([title="Record now"],[title="Stop"]){width:auto;padding:0 8px 0 5px}
+  .card.channel-tile{container-type:inline-size}
+  .channel-toolbar .sel{flex:auto;width:calc(50% - 44px)}
+  #settingsActions #settingsNotice{font-size:12px}
+}
+@media(max-width:475px){
+  .dashboard-heading{display:grid;grid-template-columns:1fr auto;gap:10px}
+  .dashboard-heading>div:first-child{display:contents}
+  .dashboard-status{grid-area:2/1/3/-1;margin:0}
+  .heading-actions .btn-ghost{gap:0}
+  .heading-actions .btn-ghost svg{width:18px;height:18px}
+  .heading-actions .btn-ghost span{display:none}
+}
+@container(max-width:345px){
+  .card .cact-r{gap:1px}
+  .card .cact-l{gap:5px;font-size:11px}
+}
+@container(max-width:308px){
+  .card .cact-l span{display:none}
+}
+@media(max-width:370px){
+  .channel-toolbar .sel{flex:1 0 40%;width:42%}
+  .channel-toolbar .search{flex-basis:60%}
+  .channel-toolbar .layout-switch{order:-1}
+  .channel-toolbar .search{order:-2}
+  .summary-tile span{font-size:11px}
+  .summary-tile b{font-size:13px}
+  .dashboard-heading h1{font-size:23px}
+  .heading-actions .btn{padding-inline:7px}
+  .summary-tile{flex-wrap:wrap;gap:3px}
+}
 </style>
 </head>
 <body>
 <div class="shell">
 <header>
   <div class="brand">
-    <div class="brand-dot"><svg viewBox="0 0 24 24" fill="#fff"><circle cx="12" cy="12" r="7"/></svg></div>
-    <span class="brand-wordmark">StreamRec<small>Capture studio</small></span>
+    <div class="brand-dot"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4m4.5-8v12M12 3v18m4.5-13v8M21 10v4"/></svg></div>
+    <span class="brand-wordmark">StreamRec</span>
   </div>
   <nav aria-label="Workspace navigation">
-    <span class="workspace-label">Workspace</span>
     <button class="nav-btn active" id="tab-channels" aria-current="page" onclick="switchView('channels')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/><circle cx="12" cy="10.5" r="3"/></svg><span>Channels</span><span class="dot" id="liveDot"></span></button>
     <button class="nav-btn" id="tab-recordings" onclick="switchView('recordings')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16m10-16v16M3 9h4m-4 6h4m10-6h4m-4 6h4m-11-6 5 3-5 3z"/></svg><span>Recordings</span></button>
+    <button class="nav-btn" id="tab-backup" onclick="openBackup()"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18H5a4 4 0 0 1-.4-8A7 7 0 0 1 18 8a5 5 0 0 1 .5 10H18M12 21V11m-4 4 4-4 4 4"/></svg><span>Backups</span></button>
     <button class="nav-btn" id="tab-settings" onclick="switchView('settings')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="var(--panel)"/><circle cx="15" cy="12" r="2" fill="var(--panel)"/><circle cx="10" cy="18" r="2" fill="var(--panel)"/></svg><span>Settings</span></button>
   </nav>
   <div class="hd-right">
@@ -534,18 +775,27 @@ header nav{gap:4px;min-width:0;margin:0}
   <!-- CHANNELS -->
   <div class="view active" id="view-channels">
     <div class="scroll dashboard-scroll"><section id="dashboardSummary" class="dashboard-summary" aria-labelledby="dashboardTitle">
-  <div class="dashboard-heading"><div><p class="eyebrow">CAPTURE STUDIO</p><h1 id="dashboardTitle">Channels</h1><p class="dashboard-intro">Monitor your creators and manage live captures.</p></div><div class="dashboard-status"><span id="summaryNotice" class="summary-notice" role="status">Awaiting channel status</span><button class="btn btn-ghost" type="button" onclick="$('dashboardOperations').scrollIntoView({block:'start'})">Operations</button></div></div>
-  <div class="summary-grid">
-    <div class="summary-tile"><span>Channels</span><b id="summaryChannels">—</b><small>In your workspace</small></div>
-    <div class="summary-tile"><span>Monitoring enabled</span><b id="summaryMonitoring">—</b><small>Channel preferences</small></div>
-    <div class="summary-tile summary-recording"><span>Active captures</span><b id="summaryCaptures">—</b><small>Starting or recording</small></div>
-    <div class="summary-tile"><span>Reported live</span><b id="summaryLive">—</b><small>Last verified status</small></div>
+  <div class="dashboard-heading">
+    <div><h1 id="dashboardTitle">Channels</h1><div class="dashboard-status"><span id="summaryNotice" class="summary-notice" role="status">Checking status…</span><span id="dashboardListCount">—</span></div></div>
+    <div class="heading-actions"><button class="btn btn-ghost" type="button" aria-label="Operations" title="Operations" onclick="$('dashboardOperations').scrollIntoView({block:'start'})"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg><span>Operations</span></button>
+    <button class="btn btn-acc" onclick="openAdd()">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>Add Channel
+      </button>
+</div>
   </div>
-</section><div class="dashboard-notices"><p id="operationNotice" class="helptext" role="status" hidden></p><p id="healthNotice" class="helptext" role="status" hidden></p><p id="channelNotice" class="error-note" role="status" hidden></p><p id="dashboardDrainNotice" class="helptext" hidden></p></div><div class="section-heading"><h2>Channel collection</h2><span id="dashboardListCount">—</span></div><div class="toolbar channel-toolbar">
+  <div class="summary-grid" role="group" aria-label="Filter channels by status">
+    <button type="button" class="summary-tile" data-scope="all" aria-pressed="true" onclick="filterChannels(this.dataset.scope)"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4zM4 10h16M10 10v9"/></svg><span>All channels</span><b id="summaryChannels">—</b></button>
+    <button type="button" class="summary-tile" data-scope="recording" aria-pressed="false" onclick="filterChannels(this.dataset.scope)"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg><span>Recording</span><b id="summaryCaptures">—</b></button>
+    <button type="button" class="summary-tile" data-scope="live" aria-pressed="false" onclick="filterChannels(this.dataset.scope)"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M8 8a6 6 0 0 0 0 8M16 8a6 6 0 0 1 0 8M13 12a1 1 0 1 1-2 0 1 1 0 1 1 2 0"/></svg><span>Live</span><b id="summaryLive">—</b></button>
+    <button type="button" class="summary-tile" data-scope="monitoring" aria-pressed="false" onclick="filterChannels(this.dataset.scope)"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12Q12-3 22 12Q12 27 2 12M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg><span>Monitoring</span><b id="summaryMonitoring">—</b></button>
+    <button type="button" class="summary-tile" data-scope="paused" aria-pressed="false" onclick="filterChannels(this.dataset.scope)"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5v14m8-14v14"/></svg><span>Paused</span><b id="summaryPaused">—</b></button>
+  </div>
+</section><div class="dashboard-notices"><p id="operationNotice" class="helptext" role="status" hidden></p><p id="healthNotice" class="helptext" role="status" hidden></p><p id="channelNotice" class="error-note" role="status" hidden></p><p id="dashboardDrainNotice" class="helptext" hidden></p></div><div class="toolbar channel-toolbar">
       <div class="search">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
-        <input id="q" aria-label="Search channels" placeholder="Search channels…" oninput="renderChannels()">
+        <input type="search" aria-keyshortcuts="/" id="q" aria-label="Search channels" placeholder="Search channels…" oninput="renderChannels()">
       </div>
+      <select class="sel" id="platformFilter" aria-label="Filter by platform" onchange="renderChannels()"><option value="">All platforms</option></select>
       <select class="sel" id="sortSel" aria-label="Sort channels" onchange="renderChannels()">
         <option value="custom">Custom order</option>
         <option value="name">Name A-Z</option>
@@ -554,54 +804,71 @@ header nav{gap:4px;min-width:0;margin:0}
         <option value="live">Live first</option><option value="viewers">Most viewers</option>
       </select>
       <div class="tb-spacer"></div>
-      <button class="btn btn-acc" onclick="openAdd()">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>Add Channel
-      </button>
-    </div><div class="grid" id="grid"></div><section id="dashboardOperations" class="dashboard-operations" aria-label="Operational controls"><div class="section-heading"><h2>Operations</h2><span>Maintenance & diagnostics</span></div><section id="maintenancePanel" class="sbox" aria-labelledby="maintenanceTitle" hidden><div class="chart-title"><h3 id="maintenanceTitle">Maintenance drain</h3><span id="maintenanceState" class="helptext" role="status"></span></div><p class="helptext">When enabled, new work is blocked, including new captures. Existing admitted work may finish naturally; this control never stops recordings or restarts the service. Streams may be missed while the drain is enabled. Release the drain explicitly when maintenance is complete.</p><p id="maintenancePending" class="helptext" role="status"></p><div class="backup-actions"><button type="button" class="btn btn-ghost" id="maintenanceToggle" onclick="changeMaintenance()" disabled>Enable drain</button><button type="button" class="btn btn-ghost" id="maintenanceRefresh" onclick="fetchMaintenance()">Refresh status</button></div><p id="maintenanceNotice" class="helptext" role="status" hidden></p></section><details id="captureReview" class="sbox" hidden ontoggle="if(this.open)loadCaptureReview()"><summary>Capture recovery review</summary><p class="helptext">Read-only diagnostic evidence from interrupted or unresolved captures. A host operator must review these files; this screen does not adopt, move or remove media.</p><button type="button" class="btn btn-ghost" id="captureReviewRefresh" onclick="loadCaptureReview()">Refresh review</button><p id="captureReviewNotice" class="helptext" role="status"></p><div id="captureReviewRows" class="backup-rows"></div></details><details id="capturePublication" class="sbox" hidden ontoggle="if(this.open)loadCapturePublication()"><summary>Publish historical staged media</summary><p class="helptext">Review finished recordings with verified private staged media. Publication creates a link in the public recordings location without overwriting existing files; only the verified staging link may be removed after the index is durable. Each recording requires explicit approval. This request starts no backup.</p><button type="button" class="btn btn-ghost" id="capturePublicationRefresh" onclick="loadCapturePublication()">Refresh candidates</button><p id="capturePublicationNotice" class="helptext" role="status"></p><div id="capturePublicationRows" class="backup-rows"></div></details><details id="storageReview" class="sbox" hidden ontoggle="if(this.open)loadStorageReview()"><summary>Storage diagnostics</summary><p class="helptext">Read-only, bounded evidence about unresolved capture artifacts and backup staging. Counts and logical file sizes do not establish ownership, physical disk allocation or safely reclaimable space. No media actions are available here.</p><button type="button" class="btn btn-ghost" id="storageReviewRefresh" onclick="loadStorageReview()">Refresh diagnostics</button><p id="storageReviewNotice" class="helptext" role="status"></p><div id="storageReviewRows" class="backup-rows"></div></details></section></div>
+      <div class="layout-switch" role="group" aria-label="Display layout" id="gridLayout">
+        <button type="button" title="Grid view" aria-label="Grid view" aria-pressed="true" onclick="setLayout('grid','grid')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg></button>
+        <button type="button" title="List view" aria-label="List view" aria-pressed="false" onclick="setLayout('grid','list')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12"/></svg></button>
+      </div>
+    </div><div class="grid" id="grid"></div><section id="dashboardOperations" class="dashboard-operations" aria-label="Operational controls"><div class="section-heading"><h2>Operations</h2><button class="btn btn-ghost" onclick="$('dashboardSummary').scrollIntoView()">↑ Channels</button></div><section id="maintenancePanel" class="sbox" aria-labelledby="maintenanceTitle" hidden><div class="chart-title"><h3 id="maintenanceTitle">Maintenance drain</h3><span id="maintenanceState" class="helptext" role="status"></span></div><p class="helptext">When enabled, new work is blocked, including new captures. Existing admitted work may finish naturally; this control never stops recordings or restarts the service. Streams may be missed while the drain is enabled. Release the drain explicitly when maintenance is complete.</p><p id="maintenancePending" class="helptext" role="status"></p><div class="backup-actions"><button type="button" class="btn btn-ghost" id="maintenanceToggle" onclick="changeMaintenance()" disabled>Enable drain</button><button type="button" class="btn btn-ghost" id="maintenanceRefresh" onclick="fetchMaintenance()">Refresh status</button></div><p id="maintenanceNotice" class="helptext" role="status" hidden></p></section><details id="captureReview" class="sbox" hidden ontoggle="if(this.open)loadCaptureReview()"><summary>Capture recovery review</summary><p class="helptext">Read-only diagnostic evidence from interrupted or unresolved captures. A host operator must review these files; this screen does not adopt, move or remove media.</p><button type="button" class="btn btn-ghost" id="captureReviewRefresh" onclick="loadCaptureReview()">Refresh review</button><p id="captureReviewNotice" class="helptext" role="status"></p><div id="captureReviewRows" class="backup-rows"></div></details><details id="capturePublication" class="sbox" hidden ontoggle="if(this.open)loadCapturePublication()"><summary>Publish historical staged media</summary><p class="helptext">Review finished recordings with verified private staged media. Publication creates a link in the public recordings location without overwriting existing files; only the verified staging link may be removed after the index is durable. Each recording requires explicit approval. This request starts no backup.</p><button type="button" class="btn btn-ghost" id="capturePublicationRefresh" onclick="loadCapturePublication()">Refresh candidates</button><p id="capturePublicationNotice" class="helptext" role="status"></p><div id="capturePublicationRows" class="backup-rows"></div></details><details id="storageReview" class="sbox" hidden ontoggle="if(this.open)loadStorageReview()"><summary>Storage diagnostics</summary><p class="helptext">Read-only, bounded evidence about unresolved capture artifacts and backup staging. Counts and logical file sizes do not establish ownership, physical disk allocation or safely reclaimable space. No media actions are available here.</p><button type="button" class="btn btn-ghost" id="storageReviewRefresh" onclick="loadStorageReview()">Refresh diagnostics</button><p id="storageReviewNotice" class="helptext" role="status"></p><div id="storageReviewRows" class="backup-rows"></div></details></section></div>
   </div>
 
   <!-- RECORDINGS -->
   <div class="view" id="view-recordings">
+    <div class="scroll" id="libraryScroll">
+    <div id="libraryHead"></div>
     <div class="toolbar">
       <button class="btn btn-ghost" id="libraryBack" onclick="openLibraryRoot()" hidden>← Accounts</button>
       <button class="btn btn-ghost" id="libraryAll" onclick="openLibraryAll()">All recordings</button><button class="btn btn-ghost" id="creatorCompare" onclick="openCreatorComparison()">Compare creators</button><button class="btn btn-ghost" onclick="openTranscriptSearch()">Search subtitles</button>
-      <input class="sel" id="libraryDay" type="date" aria-label="Recording date (local time)" title="Filter by recording date" onchange="libraryFiltersChanged()" hidden>
+
       <div class="search">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
-        <input id="rq" aria-label="Search accounts" placeholder="Search accounts…" oninput="libraryFiltersChanged(true)">
+        <input type="search" aria-keyshortcuts="/" id="rq" aria-label="Search accounts" placeholder="Search accounts…" oninput="libraryFiltersChanged(true)">
       </div>
       <div class="tb-spacer"></div>
-      <select class="sel" id="recSort" aria-label="Sort library" onchange="libraryFiltersChanged()"><option value="recent">Newest</option><option value="duration">Total duration</option><option value="count">Most recordings</option><option value="name">Account name</option><option value="peak">Peak viewers</option><option value="played">Recently played</option><option value="broadcast">Group by broadcast</option></select><span style="font-size:12px;color:var(--mut)" id="recCount" role="status"></span>
+      <select class="sel" id="recSort" aria-label="Sort library" onchange="libraryFiltersChanged()"><option value="recent">Newest</option><option value="duration">Total duration</option><option value="count">Most recordings</option><option value="name">Account name</option><option value="peak">Peak viewers</option><option value="played">Recently played</option><option value="broadcast">Group by broadcast</option></select><div class="layout-switch" role="group" aria-label="Display layout" id="recGridLayout">
+        <button type="button" title="Grid view" aria-label="Grid view" aria-pressed="true" onclick="setLayout('recGrid','grid')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg></button>
+        <button type="button" title="List view" aria-label="List view" aria-pressed="false" onclick="setLayout('recGrid','list')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12"/></svg></button>
+      </div><span style="font-size:12px;color:var(--mut)" id="recCount" role="status"></span>
     </div>
-    <div class="toolbar" id="libraryTools" hidden><select class="sel" id="libraryCollection" aria-label="Collection" onchange="libraryFiltersChanged()"><option value="">All collections</option></select><select class="sel" id="libraryTag" aria-label="Tag" onchange="libraryFiltersChanged()"><option value="">All tags</option></select><label><input type="checkbox" id="libraryThumbnails" onchange="renderRecordings()"> Thumbnails</label><button class="btn btn-ghost" id="libraryClear" onclick="clearLibraryFilters()" hidden>Clear filters</button></div><div class="scroll" id="libraryScroll"><div id="libraryHead"></div><div id="libraryGroups"></div><div class="rec-grid" id="recGrid" hidden></div></div>
+    <details id="libraryTools" hidden>
+      <summary>Filters and thumbnails <span id="filterCount"></span></summary>
+      <div class="toolbar"><input class="sel" id="libraryDay" type="date" aria-label="Recording date (local time)" title="Filter by recording date" onchange="libraryFiltersChanged()" hidden><select class="sel" id="libraryCollection" aria-label="Collection" onchange="libraryFiltersChanged()"><option value="">All collections</option></select><select class="sel" id="libraryTag" aria-label="Tag" onchange="libraryFiltersChanged()"><option value="">All tags</option></select><label><input type="checkbox" id="libraryThumbnails" onchange="renderRecordings()"> Thumbnails</label><button class="btn btn-ghost" id="libraryClear" onclick="clearLibraryFilters()" hidden>Clear filters</button></div></details><div id="libraryGroups"></div><div class="rec-grid" id="recGrid" hidden></div></div>
     <nav id="libraryPages" class="library-pages" aria-label="Recording pages" hidden><button type="button" class="btn btn-ghost" id="libraryPrev" onclick="changeLibraryPage(-1)" aria-label="Previous recording page">Previous</button><span id="libraryPageInfo" role="status" aria-atomic="true"></span><button type="button" class="btn btn-ghost" id="libraryNext" onclick="changeLibraryPage(1)" aria-label="Next recording page">Next</button></nav>
   </div>
 
   <!-- SETTINGS -->
   <div class="view" id="view-settings">
     <div class="set-wrap">
-      <div class="set-nav">
-        <button class="active" data-pane="general" onclick="setPane('general',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/></svg>General</button>
+      <div class="set-nav"><h2>Settings</h2>
+        <button class="active" data-pane="general" aria-current="page" onclick="setPane('general',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/></svg>General</button>
         <button data-pane="recording" onclick="setPane('recording',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>Recording</button>
         <button data-pane="network" onclick="setPane('network',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>Network</button>
         <button data-pane="notify" onclick="setPane('notify',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 10-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 01-3.4 0"/></svg>Notifications</button>
         <button data-pane="accounts" onclick="setPane('accounts',this);loadPlatformAccounts()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a4 4 0 006 0l3-3a4 4 0 00-6-6l-2 2M14 11a4 4 0 00-6 0l-3 3a4 4 0 006 6l2-2"/></svg>Connected Accounts</button>
         <button data-pane="cookies" onclick="setPane('cookies',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>Cookies</button>
-        <button data-pane="backup" onclick="openBackup()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 16a5 5 0 012-9 7 7 0 0113 2 4 4 0 01-1 8M12 10v11m-4-7 4-4 4 4"/></svg>Recording backup</button>
         <button data-pane="system" onclick="setPane('system',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9-6-18-3 9H2"/></svg>System</button>
       </div>
-      <div class="set-body"><div class="settings-heading"><p class="eyebrow">WORKSPACE</p><h1>Settings</h1><p class="dashboard-intro">Manage capture preferences and storage.</p></div><div class="sbox" id="settingsActions"><div class="backup-actions"><button class="btn btn-acc" type="button" id="settingsSave" onclick="saveSettings()" disabled>Apply settings changes</button><button class="btn btn-ghost" type="button" id="settingsRefresh" onclick="refreshSettings()" >Reload settings</button></div><p class="helptext" id="settingsNotice" role="status">Load settings to edit saved preferences.</p><p class="helptext">Applies only changed preferences in General, Recording, Network and Cookies. Save backup changes separately in Recording backup.</p></div>
+      <div class="set-body"><div class="settings-heading">
+          <h1 id="settingsTitle">General</h1>
+          <select id="settingsMobile" class="sel" aria-label="Settings category" onchange="document.querySelector('[data-pane='+this.value+']').click()"></select>
+        </div><div class="sbox" id="settingsActions"><div class="backup-actions"><button class="btn btn-acc" type="button" id="settingsSave" onclick="saveSettings()" disabled>Save changes</button><button class="btn btn-ghost" type="button" id="settingsRefresh" onclick="refreshSettings()" >Reload</button></div><p class="helptext" id="settingsNotice" role="status">Load settings to edit saved preferences.</p></div>
         <div class="sgroup" id="pane-general">
-          <h3>Performance</h3>
+          <h3>Monitoring</h3>
           <div class="sbox">
+            <div class="srow"><div class="lbl"><b>Check interval</b><span>How often channels are polled for live status</span></div><div style="display:flex;gap:6px;align-items:center"><input class="tin" type="number" id="in-interval" aria-label="Check interval in seconds" disabled min="10" max="3600" style="width:70px">sec</div></div>
+            <div class="srow"><div class="lbl"><b>Auto-record all channels</b><span>Include paused channels when checking for streams to record.</span></div><button type="button" class="sw" id="sw-autoall" role="switch" aria-label="Auto-Record All" aria-checked="false" onclick="tgl(this)" disabled></button></div>
             <div class="srow"><div class="lbl"><b>Low-Power Mode</b><span>Reduces CPU/RAM/IO usage for Raspberry Pi and similar devices</span></div><button type="button" class="sw" id="sw-pi" role="switch" aria-label="Low-Power Mode" aria-checked="false" onclick="tgl(this)" disabled></button></div>
           </div>
-          <h3 style="margin-top:20px">Storage</h3>
+          <h3>Local storage</h3>
           <div class="sbox">
-            <div class="srow"><div class="lbl"><b>Check Interval</b><span>How often channels are polled for live status</span></div><div style="display:flex;gap:6px;align-items:center"><input class="tin" type="number" id="in-interval" aria-label="Check interval in seconds" disabled min="10" max="3600" style="width:70px">sec</div></div>
-            <div class="srow"><div class="lbl"><b>Auto-Record All</b><span>Monitor and auto-record every channel, even paused ones</span></div><button type="button" class="sw" id="sw-autoall" role="switch" aria-label="Auto-Record All" aria-checked="false" onclick="tgl(this)" disabled></button></div>
-            <div class="srow"><div class="lbl"><b>Retention</b><span>Auto-delete recordings older than this (0 = keep forever)</span></div><div style="display:flex;gap:6px;align-items:center"><input class="tin" type="number" id="in-retention" aria-label="Retention in days" disabled min="0" max="3650" style="width:70px">days</div></div>
-            <div class="srow"><div class="lbl"><b>Local TikTok Signer engagement</b><span>Use the isolated local broker for public events. No external signing service or TikTok account. One recording at a time; missing events are not estimated. A local refusal stops new broker connections until reviewed by the host operator.</span><span id="signerSetupState" class="helptext"></span></div><input type="checkbox" id="in-signer" aria-label="Local TikTok Signer engagement" disabled></div><div class="srow"><div class="lbl"><b>Euler Stream public engagement</b><span>Collect public likes, gifts, comments, shares and follows through Euler Stream. Requires a local Euler API key; never sends TikTok cookies or passwords. <a href="https://www.eulerstream.com/docs/api/quickstart" target="_blank" rel="noopener noreferrer">Get an API key</a>.</span><span id="eulerSetupState" class="helptext"></span></div><input type="checkbox" id="in-euler" aria-label="Euler Stream public engagement" disabled></div><div class="srow"><div class="lbl"><b>Local engagement input</b><span>Accept aggregate TikTok event counts from an authenticated, trusted local collector. Does not connect to any external signing service or collect events by itself.</span></div><input type="checkbox" id="in-engagement" aria-label="Local engagement input" disabled></div><div class="srow"><div class="lbl"><b>Minimum free space</b><span>Stop captures gracefully before the disk fills. Automatic backup cleanup is a separate opt-in policy.</span></div><div style="display:flex;align-items:center;gap:6px"><input class="tin" type="number" id="in-reserve" aria-label="Minimum free space in GiB" disabled min="0" max="1024" style="width:70px">GiB</div></div><div class="srow"><div class="lbl"><b>Disk Usage</b><span id="diskDetail">—</span></div><span style="font-family:var(--mono);font-size:12px;color:var(--dim)" id="diskText">—</span></div>
+            <div class="srow"><div class="lbl"><b>Disk Usage</b><span id="diskDetail">—</span></div><span style="font-family:var(--mono);font-size:12px;color:var(--dim)" id="diskText">—</span></div>
+            <div class="srow"><div class="lbl"><b>Minimum free space</b><span>Stop captures gracefully before the disk fills. Automatic backup cleanup is a separate opt-in policy.</span></div><div style="display:flex;align-items:center;gap:6px"><input class="tin" type="number" id="in-reserve" aria-label="Minimum free space in GiB" disabled min="0" max="1024" style="width:70px">GiB</div></div>
+            <div class="srow"><div class="lbl"><b>Age-based deletion</b><span>Delete old recordings by age. Set to 0 to disable. Backup cleanup is configured separately.</span></div><div style="display:flex;gap:6px;align-items:center"><input class="tin" type="number" id="in-retention" aria-label="Retention in days" disabled min="0" max="3650" style="width:70px">days</div></div>
+          </div>
+          <h3>Live engagement</h3>
+          <div class="sbox">
+            <div class="srow"><div class="lbl"><b>TikTok signer</b><span>Use the isolated local broker for public events. No external signing service or TikTok account. One recording at a time; missing events are not estimated. A local refusal stops new broker connections until reviewed by the host operator.</span><span id="signerSetupState" class="helptext"></span></div><input type="checkbox" id="in-signer" aria-label="Local TikTok Signer engagement" disabled></div>
+            <div class="srow"><div class="lbl"><b>Euler Stream</b><span>Collect public likes, gifts, comments, shares and follows through Euler Stream. Requires a local Euler API key; never sends TikTok cookies or passwords. <a href="https://www.eulerstream.com/docs/api/quickstart" target="_blank" rel="noopener noreferrer">Get an API key</a>.</span><span id="eulerSetupState" class="helptext"></span></div><input type="checkbox" id="in-euler" aria-label="Euler Stream public engagement" disabled></div>
+            <div class="srow"><div class="lbl"><b>Local engagement input</b><span>Accept aggregate TikTok event counts from an authenticated, trusted local collector. Does not connect to any external signing service or collect events by itself.</span></div><input type="checkbox" id="in-engagement" aria-label="Local engagement input" disabled></div>
           </div>
         </div>
         <div class="sgroup" id="pane-recording" style="display:none">
@@ -666,7 +933,6 @@ header nav{gap:4px;min-width:0;margin:0}
           </div>
         </div>
         <div class="sgroup" id="pane-backup" style="display:none">
-          <h3>Recording backups</h3>
           <section class="sbox backup-overview" aria-label="Backup summary">
             <div class="backup-head"><div><strong id="backupHeadline">Checking backups…</strong>
               <p id="backupNotice" class="helptext" role="status"></p></div>
@@ -709,7 +975,7 @@ header nav{gap:4px;min-width:0;margin:0}
           <details class="sbox backup-history" id="backupHistory" ontoggle="if(this.open)loadBackupHistory()"><summary>Backup job history</summary><div id="backupHistoryRows" class="backup-rows"></div></details>
           <details class="sbox backup-history" id="backupCatalog" ontoggle="if(this.open)loadBackupCatalog(0)"><summary>Find missing recordings in backup storage</summary><p class="helptext">Find recordings missing from this index. Recovery imports backup-only metadata after the checks required by the saved verification mode; no existing recording is overwritten.</p><div class="backup-actions"><label id="backupCatalogScopeLabel" hidden>Catalog destination <select id="backupCatalogScope" class="sel" onchange="changeBackupCatalogScope()"><option value="root">Saved root</option><option value="legacy">Approved historical nested destination</option></select></label><button class="btn btn-ghost" id="backupCatalogScan" onclick="loadBackupCatalog(0)" disabled>Scan destination</button><button class="btn btn-ghost" id="backupRecover" onclick="recoverBackupCatalog()" disabled>Recover missing on this page</button><button class="btn btn-ghost" id="backupCatalogNext" onclick="loadBackupCatalog(backupCatalogData?.next_offset)" disabled>Next page</button></div><p id="backupCatalogNotice" class="helptext" role="status"></p><div id="backupCatalogRows" class="backup-rows"></div></details>
           <h3>Recordings</h3>
-          <div class="backup-actions backup-filters"><input aria-label="Search backup recordings" id="backupSearch" placeholder="Search account or filename…" oninput="renderBackupRows()"><select aria-label="Filter by backup status" id="backupFilter" onchange="renderBackupRows()"><option value="">All recordings</option><option value="queue">Waiting to sync</option><option value="attention">Needs review or retry</option><option value="current">Up to date</option><option value="removable">Can free space</option><option value="pending">Not backed up</option><option value="verified">Verified</option><option value="backup_only">Backup only</option><option value="quick_checked">Quick checked (not fully verified)</option><option value="unverified">Unverified copies</option><option value="outdated">Changes pending</option><option value="different_destination">Different destination</option></select></div>
+          <div class="backup-actions backup-filters"><input aria-label="Search backup recordings" id="backupSearch" aria-keyshortcuts="/" placeholder="Search account or filename…" oninput="renderBackupRows()"><select aria-label="Filter by backup status" id="backupFilter" onchange="renderBackupRows()"><option value="">All recordings</option><option value="queue">Waiting to sync</option><option value="attention">Needs review or retry</option><option value="current">Up to date</option><option value="removable">Can free space</option><option value="pending">Not backed up</option><option value="verified">Verified</option><option value="backup_only">Backup only</option><option value="quick_checked">Quick checked (not fully verified)</option><option value="unverified">Unverified copies</option><option value="outdated">Changes pending</option><option value="different_destination">Different destination</option></select></div>
           <div class="backup-bulk">
             <div class="backup-actions"><button class="btn btn-ghost" onclick="selectBackupVisible()">Select all matching</button><button class="btn btn-ghost" id="backupSelectRemovable" onclick="selectBackupVerified()">Select matching verified (not favorites)</button><button class="btn btn-ghost" onclick="clearBackupSelection()">Clear</button><span id="backupSelection" class="helptext" role="status">0 selected</span></div>
             <div id="backupSelectedActions" class="backup-actions" hidden><button class="btn btn-ghost" id="backupBulkSync" onclick="runBackupBulk('sync')">Back up selected</button><button class="btn btn-ghost" id="backupBulkCheck" onclick="runBackupBulk('check')">Verify selected</button><button class="btn btn-ghost" id="backupBulkRestore" onclick="runBackupBulk('restore')">Restore selected</button><button class="btn btn-ghost" id="backupBulkEvict" onclick="runBackupBulk('evict')">Remove verified local copies</button></div>
@@ -756,44 +1022,46 @@ header nav{gap:4px;min-width:0;margin:0}
 
 <!-- Log drawer -->
 <div class="log-drawer" id="logDrawer">
-  <div class="log-hd"><span id="logTitle">LOG</span><button class="ibtn" onclick="closeLog()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+  <div class="log-hd"><span id="logTitle">LOG</span><button class="ibtn" aria-label="Close log" onclick="closeLog()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
   <div class="log-bd" id="logBody"></div>
 </div>
 
 <!-- Add channel modal -->
 <div class="ov" id="addOv" onclick="if(event.target===this)closeAdd()">
-  <div class="modal">
-    <h2>Add Channel</h2>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="addTitle">
+    <h2 id="addTitle">Add Channel</h2>
     <div class="fg"><label for="addPlatform">Platform</label><select id="addPlatform" onchange="updateAddFields()"><option value="tiktok">TikTok Live</option><option value="bigo">BIGO Live</option><option value="custom">Other platform / live URL</option></select></div>
     <div class="fg" id="addHandleRow"><label for="addHandle" id="addHandleLabel">Username</label><input id="addHandle" placeholder="@username" oninput="updateAddFields()" autocomplete="off" spellcheck="false"><div id="addUrlPreview" class="url-preview">https://www.tiktok.com/@username/live</div></div>
     <div class="fg" id="addUrlRow" style="display:none"><label for="addUrl">Public live URL</label><input id="addUrl" placeholder="https://www.bigo.tv/…"></div>
     <p class="helptext">Live broadcasts only. <button type="button" class="viewer-peak" style="color:var(--blue);text-decoration:underline" onclick="closeAdd();openConnectedAccounts()">Connect a platform account</button> if a stream requires sign-in.</p>
+    <details class="capture-options"><summary>Recording options</summary>
     <div class="mrow">
-      <div class="fg"><label>Quality</label><select id="addQ"><option value="">Default</option><option value="best">Best</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option></select></div>
-      <div class="fg"><label>Format</label><select id="addF"><option value="">Default</option><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="ts">TS</option></select></div>
+      <div class="fg"><label for="addQ">Quality</label><select id="addQ"><option value="">Default</option><option value="best">Best</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option></select></div>
+      <div class="fg"><label for="addF">Format</label><select id="addF"><option value="">Default</option><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="ts">TS</option></select></div>
     </div>
     <div class="mrow">
-      <div class="fg"><label>Keep last</label><input class="tin" type="number" id="addKeep" value="0" min="0" style="width:100%"><span style="font-size:10px;color:var(--mut)">0 = unlimited</span></div>
-      <div class="fg"><label>Max duration</label><input class="tin" type="number" id="addDur" value="0" min="0" style="width:100%"><span style="font-size:10px;color:var(--mut)">0 = unlimited</span></div>
+      <div class="fg"><label for="addKeep">Keep last (files)</label><input class="tin" type="number" id="addKeep" value="0" min="0" style="width:100%"><span style="font-size:10px;color:var(--mut)">0 = unlimited</span></div>
+      <div class="fg"><label for="addDur">Max duration (min)</label><input class="tin" type="number" id="addDur" value="0" min="0" style="width:100%"><span class="helptext">0 uses the global setting</span></div>
     </div>
+    </details>
     <div class="mact"><button class="btn btn-ghost" onclick="closeAdd()">Cancel</button><button class="btn btn-acc" id="addBtn" onclick="doAdd()">Add</button></div>
   </div>
 </div>
 
 <!-- Channel settings modal -->
 <div class="ov" id="chOv" onclick="if(event.target===this)closeCh()">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="chTitle">
     <h2 id="chTitle">Settings</h2>
     <input type="hidden" id="chId">
     <div class="mrow">
-      <div class="fg"><label>Quality</label><select id="chQ"><option value="">Default</option><option value="best">Best</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option></select></div>
-      <div class="fg"><label>Format</label><select id="chF"><option value="">Default</option><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="ts">TS</option></select></div>
+      <div class="fg"><label for="chQ">Quality</label><select id="chQ"><option value="">Default</option><option value="best">Best</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option></select></div>
+      <div class="fg"><label for="chF">Format</label><select id="chF"><option value="">Default</option><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="ts">TS</option></select></div>
     </div>
     <div class="mrow">
-      <div class="fg"><label>Keep last</label><input class="tin" type="number" id="chKeep" min="0" style="width:100%"></div>
-      <div class="fg"><label>Max duration</label><input class="tin" type="number" id="chDur" min="0" style="width:100%"></div>
+      <div class="fg"><label for="chKeep">Keep last (files)</label><input class="tin" type="number" id="chKeep" min="0" style="width:100%"></div>
+      <div class="fg"><label for="chDur">Max duration (min)</label><input class="tin" type="number" id="chDur" min="0" style="width:100%"></div>
     </div>
-    <div class="fg"><label>Notes</label><input id="chNotes"></div>
+    <div class="fg"><label for="chNotes">Notes</label><input id="chNotes"></div>
     <div class="mact" style="justify-content:space-between">
       <button class="btn btn-ghost" style="color:var(--acc)" onclick="delCh()">Delete</button>
       <div style="display:flex;gap:8px"><button class="btn btn-ghost" onclick="closeCh()">Cancel</button><button class="btn btn-acc" onclick="saveCh()">Save</button></div>
@@ -832,8 +1100,19 @@ header nav{gap:4px;min-width:0;margin:0}
     <div class="player-head"><h2 id="playerTitle">Recording insights</h2><button class="btn btn-ghost" id="playerClose" onclick="closePlayer()">Close</button></div>
     <div id="playerMedia" class="player-media" hidden><video id="playerVideo" controls preload="metadata" playsinline></video></div>
     <p class="error-note" id="playerError" hidden></p><p class="error-note" id="viewerFetchError" hidden></p><p class="chart-note" id="playerPlaybackNotice" role="status" hidden></p><p class="chart-note" id="playerMediaNotice" role="status" hidden></p><button class="btn btn-ghost" id="playerRetryMedia" type="button" onclick="retryMediaManually()" hidden>Retry playback</button><div id="playerBackup" class="backup-row" hidden></div>
+    <div class="player-actions"><button class="btn btn-ghost" id="resumePlayback" onclick="resumePlayback()" hidden>Resume</button><a class="btn btn-ghost" id="playerDownload" href="#" hidden>Download original</a><button class="btn btn-acc" id="jumpPeak" onclick="jumpToPeak()" disabled>Jump to peak</button></div>
+    <div class="player-jumps" id="playerJumps" hidden role="group" aria-label="Jump to recording section">
+      <button class="btn btn-ghost" data-jump="playerMedia" onclick="jumpSection(this)">Video</button>
+      <button class="btn btn-ghost" data-jump="playerMetadata" onclick="jumpSection(this)">Details</button>
+      <button class="btn btn-ghost" data-jump="audienceStats" onclick="jumpSection(this)">Viewers</button>
+      <button class="btn btn-ghost" data-jump="likesPanel" onclick="jumpSection(this)">Likes</button>
+      <button class="btn btn-ghost" data-jump="engagementPanel" onclick="jumpSection(this)">Engagement</button>
+      <button class="btn btn-ghost" data-jump="chatReplayPanel" onclick="jumpSection(this)">Chat</button>
+      <button class="btn btn-ghost" data-jump="transcriptPanel" onclick="jumpSection(this)">Subtitles</button>
+      <button class="btn btn-ghost" data-jump="highlightPanel" onclick="jumpSection(this)">Clips</button>
+    </div>
     <section class="player-section" id="playerMetadata" hidden><h3>Media details</h3><dl class="media-detail-grid" id="mediaDetailRows"></dl><p class="chart-note" id="mediaDetailNotice" role="status"></p></section>
-    <div class="stats-grid"><div class="stat-box"><b id="statPeak">—</b><span>Highest observed viewers</span></div><div class="stat-box"><b id="statAvg">—</b><span>Average of samples</span></div><div class="stat-box"><b id="statSamples">0</b><span>Viewer samples</span></div></div>
+    <div class="stats-grid" id="audienceStats"><div class="stat-box"><b id="statPeak">—</b><span>Highest observed viewers</span></div><div class="stat-box"><b id="statAvg">—</b><span>Average of samples</span></div><div class="stat-box"><b id="statSamples">0</b><span>Viewer samples</span></div></div>
     <div class="chart-wrap"><div class="chart-title">Viewer timeline <span id="chartSample">Loading…</span></div><p id="viewerRefusal" class="chart-note" role="status" hidden></p><div id="viewerChartBox" class="viewer-empty">Loading viewer counts…</div><div id="viewerCoverage" class="chart-note" aria-live="polite"></div><div id="viewerSelected" class="chart-note" aria-live="polite"></div></div>
     <div class="player-section"><h3>Top viewer moments</h3><div class="peak-list" id="peakList"></div><p class="chart-note">Platform-reported concurrent viewers, not unique or total views. Counts may lag the platform. Gaps are unmeasured, not zero; peaks and averages describe only observed samples. Playback offsets are approximate because of buffering or pauses.</p></div>
     <section id="likesPanel" class="player-section" hidden>
@@ -875,24 +1154,24 @@ header nav{gap:4px;min-width:0;margin:0}
       <div class="backup-actions" style="align-items:center;flex-wrap:wrap"><label>Start (seconds) <input class="tin" type="number" id="clipStart" min="0" step=".1" style="width:95px"></label><label>End (seconds) <input class="tin" type="number" id="clipEnd" min="0" step=".1" style="width:95px"></label><button class="btn btn-ghost" onclick="setClipBoundary('clipStart')">Start at playhead</button><button class="btn btn-ghost" onclick="setClipBoundary('clipEnd')">End at playhead</button><button class="btn btn-acc" id="clipCreate" onclick="createSelectedClip()">Create clip</button></div>
       <p class="helptext" id="clipNotice" aria-live="polite"></p>
     </section>
-    <div class="player-actions"><button class="btn btn-ghost" id="resumePlayback" onclick="resumePlayback()" hidden>Resume</button><a class="btn btn-ghost" id="playerDownload" href="#" hidden>Download original</a><button class="btn btn-acc" id="jumpPeak" onclick="jumpToPeak()" disabled>Jump to peak</button></div>
+
   </div>
 </div>
 
 <!-- Account modal -->
 <div class="ov" id="accOv" onclick="if(event.target===this)closeAcc()">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="accTitle">
     <h2 id="accTitle">Account</h2>
     <div id="accCreate" style="display:none;flex-direction:column;gap:14px">
-      <div class="fg"><label>Username</label><input id="acUser"></div>
-      <div class="fg"><label>Password</label><input type="password" id="acPass"></div>
-      <div class="fg"><label>Confirm</label><input type="password" id="acPass2"></div>
+      <div class="fg"><label for="acUser">Username</label><input id="acUser" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+      <div class="fg"><label for="acPass">Password</label><input type="password" id="acPass" autocomplete="new-password"></div>
+      <div class="fg"><label for="acPass2">Confirm</label><input type="password" id="acPass2" autocomplete="new-password"></div>
       <div class="mact"><button id="guestBtn" class="btn btn-ghost" onclick="closeAcc()">Guest Mode</button><button class="btn btn-acc" onclick="createAcc()">Create</button></div>
     </div>
     <div id="accLogin" style="display:none;flex-direction:column;gap:14px">
-      <div class="fg"><label>Username</label><input id="alUser"></div>
-      <div class="fg"><label>Password</label><input type="password" id="alPass"></div>
-      <div class="mact"><button class="btn btn-acc" onclick="loginAcc()">Log In</button></div>
+      <div class="fg"><label for="alUser">Username</label><input id="alUser" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+      <div class="fg"><label for="alPass">Password</label><input type="password" id="alPass" autocomplete="current-password"></div>
+      <div class="mact"><button class="btn btn-acc" onclick="loginAcc()">Sign in</button></div>
     </div>
     <div id="accProfile" style="display:none;flex-direction:column;gap:14px">
       <div style="display:flex;align-items:center;gap:12px">
@@ -939,21 +1218,47 @@ function toggleTheme(){document.documentElement.classList.toggle('light');localS
 if(localStorage.streamrecTheme==='light')document.documentElement.classList.add('light');
 
 /* views */
-function switchView(v){
+function markNavigation(v){
   document.querySelectorAll('.nav-btn').forEach(b=>{b.classList.remove('active');b.removeAttribute('aria-current')});
   document.querySelectorAll('.view').forEach(x=>x.classList.remove('active'));
-  $('tab-'+v)?.classList.add('active');$('tab-'+v)?.setAttribute('aria-current','page');$('view-'+v)?.classList.add('active');
+  $('tab-'+v)?.classList.add('active');$('tab-'+v)?.setAttribute('aria-current','page');$('view-'+(v==='backup'?'settings':v))?.classList.add('active');
+}
+let lastSettingsPane='general';
+function switchView(v){
+  markNavigation(v);
+  if(v==='settings'&&$('view-settings').classList.contains('backup-view')){
+    setPane(lastSettingsPane,document.querySelector('[data-pane="'+lastSettingsPane+'"]'));
+  }
   if(v==='settings')loadSettingsUI();
   if(v==='recordings')openLibraryRoot();
 }
 function setPane(p,btn){
+  if(p!=='backup')lastSettingsPane=p;
+  $('view-settings').classList.toggle('backup-view',p==='backup');
   $('settingsActions').hidden=p==='backup';
-  document.querySelectorAll('.set-nav button').forEach(b=>b.classList.remove('active'));btn?.classList.add('active');document.querySelectorAll('.sgroup').forEach(g=>g.style.display='none');$('pane-'+p).style.display='block'}
+  $('settingsTitle').textContent=p==='backup'?'Backups':btn?.textContent.trim()||'Settings';
+  if(p!=='backup')$('settingsMobile').value=p;
+  $('pane-'+p).closest('.set-body').scrollTop=0;
+  for(const tab of document.querySelectorAll('.set-nav button')){
+    tab.classList.toggle('active',tab===btn);
+    if(tab===btn)tab.setAttribute('aria-current','page');
+    else tab.removeAttribute('aria-current');
+  }
+  for(const pane of document.querySelectorAll('.sgroup'))pane.style.display=pane.id==='pane-'+p?'block':'none';
+}
 function tgl(el){if(el.disabled)return;el.classList.toggle('on');el.setAttribute('aria-checked',String(el.classList.contains('on')));renderSettingsActions()}
 const swOn=id=>$(id)?.classList.toggle('on',true);
 
 /* channels */
-function platEmoji(p){p=(p||'').toLowerCase();return p.includes('twitch')?'🟣':p.includes('youtube')?'🔴':p.includes('tiktok')?'⚫':p.includes('kick')?'🟢':p.includes('bilibili')?'🔵':'📺'}
+function monogram(name){
+  const words=String(name||'?').trim().replace(/^@/,'').split(/\s+/u);
+  return words.slice(0,2).map(word=>Array.from(word)[0]||'?').join('').toUpperCase();
+}
+function identityHue(name){
+  let hue=0;
+  for(const char of String(name))hue=(hue*31+char.codePointAt(0))%360;
+  return hue;
+}
 function viewerAge(ch){return Number.isFinite(ch.viewer_age_seconds)?Math.max(0,ch.viewer_age_seconds+Math.floor((performance.now()-channelReceivedAt)/1000)):null}
 function viewerAccessRefused(data){return data?.viewer_access_refused===true||(Number.isFinite(data?.viewer_miss_reasons?.access_refused)&&data.viewer_miss_reasons.access_refused>0)}
 function viewerRefusalDetail(data){
@@ -970,29 +1275,28 @@ function card(ch){
   const mon=ch.monitoring!==false;
   const confirmedLive=ch.live_check_status==='live'&&ch.is_live===true,confirmedOffline=ch.live_check_status==='offline',unknown=!confirmedLive&&!confirmedOffline;
   const name=ch.display_name||ch.platform||'Streamer';
-  const ini=(name[0]||'?').toUpperCase();
+  const ini=monogram(name);
   return `<div class="card channel-tile ${isRec?'rec':confirmedLive?'live':''}">
   <div class="card-top">
-    <div class="av">
+    <div class="av" style="--hue:${identityHue(name)}">
       ${ch.avatar?`<img src="${esc(ch.avatar)}" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'" alt="">`:''}
       <div class="ini" style="${ch.avatar?'display:none':''}">${esc(ini)}</div>
-      <div class="plat">${platEmoji(ch.platform)}</div>
     </div>
-    <div class="cinfo"><div class="cname">${esc(name)}</div><div class="csub">${esc(ch.platform||'')} · ${ch.last_checked?'Checked '+ago(ch.last_checked)+' ago':'Not checked'}</div></div>
+    <div class="cinfo"><div class="cname" title="${esc(name)}">${esc(name)}</div><div class="csub">${esc(ch.platform||'')} · ${ch.last_checked?'Checked '+ago(ch.last_checked)+' ago':'Not checked'}</div></div>
     <span class="badge ${isRec?'rec':confirmedLive?'live':'off'}" style="${!isRec&&unknown?'color:var(--warn)':''}">${isRec?(ch.rec_stopping?'STOPPING':ch.rec_bytes>0?'REC':'STARTING'):unknown?'UNVERIFIED':confirmedLive?'LIVE':'OFFLINE'}</span>
   </div>
   ${ch.stream_title?`<div class="stitle" title="${esc(ch.stream_title)}">${esc(ch.stream_title)}</div>`:''}
   ${!isRec&&(unknown||ch.monitor_diagnostics?.capture_ready===false||ch.monitor_diagnostics?.storage_blocked)?`<div class="error-note" style="padding:6px 0">${esc(ch.live_check_message||'Live status could not be verified.')}</div>`:''}
   ${!isRec&&unknown&&['live','offline'].includes(ch.monitor_diagnostics?.last_verified_status)&&Number.isFinite(ch.monitor_diagnostics?.last_verified_at)?`<div class="helptext">Last confirmed: ${ch.monitor_diagnostics.last_verified_status==='live'?'LIVE':'OFFLINE'} · ${ago(ch.monitor_diagnostics.last_verified_at)} ago</div>`:''}
   ${!isRec&&unknown&&ch.monitor_diagnostics?.last_refusal?.status?`<div class="helptext">Provider check refused (HTTP ${esc(String(ch.monitor_diagnostics.last_refusal.status))})</div>`:''}
-  ${(confirmedLive||isRec)?`<div class="live-metrics"><span class="viewer-chip">${visibleViewerCount(ch)==null?'—':fmtViews(visibleViewerCount(ch))} <small>${viewerAccessRefused(ch)?'Viewer sampling stopped: access refused':visibleViewerCount(ch)==null?'viewers unavailable':`checked ${viewerAge(ch)}s ago${channelPollFailed?' · refresh failed':''}`}</small></span>${ch.viewer_peak!=null?`<span class="viewer-peak">Observed peak ${fmtViews(ch.viewer_peak)}</span>`:''}</div>`:''}
+  ${(confirmedLive||isRec)?`<div class="live-metrics"><span class="viewer-chip">${visibleViewerCount(ch)==null?'—':fmtViews(visibleViewerCount(ch))+' viewers'} <small>${viewerAccessRefused(ch)?'Viewer sampling stopped: access refused':visibleViewerCount(ch)==null?'viewers unavailable':`checked ${viewerAge(ch)}s ago${channelPollFailed?' · refresh failed':''}`}</small></span>${ch.viewer_peak!=null?`<span class="viewer-peak">Observed peak ${fmtViews(ch.viewer_peak)}</span>`:''}</div>`:''}
   ${isRec?`<div class="metrics"><span class="metric">${esc(({streamlink:'Streamlink fallback',bigo:'BIGO capture','yt-dlp':'yt-dlp'})[ch.rec_engine]||'Capture engine unknown')}</span><span class="metric">Process: ${ch.rec_started?fmtDur(ch.rec_started):'—'}</span><span class="metric">Rate: ${esc(ch.rec_speed||'—')}</span><span class="metric">Written: ${Number.isFinite(ch.rec_bytes)?fmtB(ch.rec_bytes):'—'}</span></div>${captureNotice(ch)}`:''}
   <div class="cact">
-    <div class="cact-l"><button type="button" class="sw ${mon?'on':''}" role="switch" aria-label="Monitor ${esc(name)}" aria-checked="${mon}" onclick="tglMon('${ch.id}')"></button>${mon?'Active':'Paused'}</div>
+    <div class="cact-l"><button type="button" class="sw ${mon?'on':''}" role="switch" title="Monitor ${esc(name)}" aria-label="Monitor ${esc(name)}" aria-checked="${mon}" onclick="tglMon('${ch.id}')"></button><span>${mon?'Monitoring':'Paused'}</span></div>
     <div class="cact-r">
       ${isRec
-        ?`<button class="ibtn rec-on" title="Stop" ${ch.rec_stopping?'disabled':''} onclick="stopCh('${ch.id}')"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>`
-        :`<button class="ibtn" title="Record now" ${maintenanceBlocksNewWork()?'disabled aria-describedby="maintenanceState"':''} style="color:var(--acc)" onclick="recCh('${ch.id}')"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="7"/></svg></button>`}
+        ?`<button class="ibtn rec-on" title="Stop" ${ch.rec_stopping?'disabled':''} onclick="stopCh('${ch.id}')"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>Stop</span></button>`
+        :`<button class="ibtn" title="Record now" ${maintenanceBlocksNewWork()?'disabled aria-describedby="maintenanceState"':''} style="color:var(--acc)" onclick="recCh('${ch.id}')"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="7"/></svg><span>Record</span></button>`}
       ${!isRec?`<button class="ibtn" title="Check live status now" onclick="checkChannel('${ch.id}',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7v5h-5M4 17v-5h5M5.6 8a7 7 0 0 1 11.5-2L20 9M4 15l2.9 3A7 7 0 0 0 18.4 16"/></svg></button>`:''}
       ${ch.rec_id?`<button class="ibtn" title="Viewer analytics" onclick="openPlayer('${ch.rec_id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18M6 15l5-5 4 3 5-7"/></svg></button>`:''}
       <button class="ibtn" title="Logs" onclick="openLog('${ch.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 10h16M4 14h16M4 18h10"/></svg></button>
@@ -1000,21 +1304,109 @@ function card(ch){
     </div>
   </div></div>`;
 }
+const channelScopes={
+  all:()=>true,
+  recording:c=>['recording','starting'].includes(c.rec_status),
+  live:c=>c.is_live===true&&c.live_check_status==='live',
+  monitoring:c=>c.monitoring!==false,
+  paused:c=>c.monitoring===false
+};
+let channelScope='all',lastGridMarkup='';
+function filterChannels(scope){
+  channelScope=scope;
+  renderChannels();
+}
+function resetChannelFilters(){
+  $('q').value='';
+  $('platformFilter').value='';
+  filterChannels('all');
+}
+function setLayout(id,layout){
+  const list=layout==='list';
+  $(id).classList.toggle('list-layout',list);
+  const buttons=$(id+'Layout').querySelectorAll('button');
+  buttons[0].setAttribute('aria-pressed',String(!list));
+  buttons[1].setAttribute('aria-pressed',String(list));
+  try{localStorage.setItem('streamrec.layout.'+id,list?'list':'grid')}catch{}
+}
+for(const id of ['grid','recGrid']){
+  try{if(localStorage.getItem('streamrec.layout.'+id)==='list')setLayout(id,'list')}catch{}
+}
+for(const button of document.querySelectorAll('.set-nav [data-pane]')){
+  $('settingsMobile').add(new Option(button.textContent.trim(),button.dataset.pane));
+}
+
+function jumpSection(button){
+  const section=$(button.dataset.jump);
+  section.tabIndex=-1;
+  section.focus({preventScroll:true});
+  section.scrollIntoView({block:'start'});
+}
+const jumpButtons=document.querySelectorAll('#playerOv [data-jump]');
+const syncJumps=()=>{for(const b of jumpButtons)b.hidden=$(b.dataset.jump).hidden};
+const jumpObserver=new MutationObserver(syncJumps);
+for(const b of jumpButtons)jumpObserver.observe($(b.dataset.jump),{attributes:true,attributeFilter:['hidden']});
+syncJumps();
+
+// Search the current view without capturing keystrokes in forms or dialogs.
+document.addEventListener('keydown',event=>{
+  if(event.defaultPrevented||event.ctrlKey||event.altKey||event.metaKey||document.querySelector('dialog[open]'))return;
+  const overlay=document.querySelector('#accOv.open')||document.querySelector('#playerOv.open')||document.querySelector('.ov.open');
+  if(overlay){
+    if(event.key==='Enter'&&!event.isComposing&&event.target.id==='alPass'){event.preventDefault();loginAcc()}
+    if(overlay.id==='playerOv')return;
+    if(event.key==='Escape'){
+      const dismiss={addOv:closeAdd,chOv:closeCh,compareOv:closeCreatorComparison,
+        labelsOv:closeLabels,transcriptSearchOv:closeTranscriptSearch,accOv:closeAcc};
+      dismiss[overlay.id]?.();
+    }
+    if(event.key==='Tab'){
+      const stops=[...overlay.querySelectorAll('button,input,select,textarea,summary,a[href]')]
+        .filter(el=>!el.disabled&&el.tabIndex>=0&&el.getClientRects().length);
+      if(!stops.length)return;
+      const end=event.shiftKey?stops[0]:stops.at(-1);
+      if(!stops.includes(document.activeElement)||document.activeElement===end){
+        event.preventDefault();
+        (event.shiftKey?stops.at(-1):stops[0]).focus();
+      }
+    }
+    return;
+  }
+  if(event.key==='Escape'&&logCh){closeLog();return}
+  if(event.key!=='/'||event.target.isContentEditable||event.target.closest?.('input,textarea,select'))return;
+  const search=document.querySelector('.view.active .search input,.view.active.backup-view #backupSearch');
+  if(search){event.preventDefault();search.focus();search.select()}
+});
 function renderDashboardSummary(listCount){
   const available=channelLoaded&&!(acc.exists&&!acc.authed),all=available?Object.values(channels):[];
-  const values={summaryChannels:all.length,summaryMonitoring:all.filter(c=>c.monitoring!==false).length,summaryCaptures:all.filter(c=>['recording','starting'].includes(c.rec_status)).length,summaryLive:all.filter(c=>c.is_live===true&&c.live_check_status==='live').length};
-  for(const [id,n] of Object.entries(values)){const value=available?n.toLocaleString():'—';if($(id).textContent!==value)$(id).textContent=value}
-  const note=acc.exists&&!acc.authed?'Sign in to view status':!available?(channelPollFailed?'Channel status unavailable':'Awaiting channel status'):channelPollFailed?'Last received snapshot':'Latest channel snapshot';
+  for(const button of document.querySelectorAll('[data-scope]')){
+    const scope=button.dataset.scope;
+    button.setAttribute('aria-pressed',String(scope===channelScope));
+    const total=all.filter(channelScopes[scope]).length;
+    const value=available?total.toLocaleString():'—',count=button.querySelector('b');
+    if(count.textContent!==value)count.textContent=value;
+  }
+  const note=acc.exists&&!acc.authed?'Sign in to view status':!available?(channelPollFailed?'Channel status unavailable':'Awaiting channel status'):channelPollFailed?'Last received snapshot':'Latest channel status';
   if($('summaryNotice').textContent!==note)$('summaryNotice').textContent=note;
   $('summaryNotice').classList.toggle('stale',channelPollFailed);
+  $('summaryNotice').classList.toggle('ready',available&&!channelPollFailed);
   const count=available?listCount+' of '+all.length+' channels':'—';if($('dashboardListCount').textContent!==count)$('dashboardListCount').textContent=count;
 }
 function renderChannels(){
-  const q=($('q').value||'').toLowerCase();
+  const q=$('q').value.trim().toLowerCase();
+  const platform=$('platformFilter');
+  const options=[...new Set(Object.values(channels).map(c=>c.platform).filter(Boolean))].sort();
+  if(platform.dataset.options!==JSON.stringify(options)){
+    const saved=platform.value;
+    platform.replaceChildren(new Option('All platforms',''),...options.map(value=>new Option(value,value)));
+    platform.value=options.includes(saved)?saved:'';
+    platform.dataset.options=JSON.stringify(options);
+  }
+  const filtering=q||channelScope!=='all'||platform.value;
   const s=$('sortSel').value;
   let list=Object.values(channels).filter(c=>{
-    if(!q)return true;
-    return((c.display_name||'')+(c.platform||'')+(c.stream_title||'')).toLowerCase().includes(q);
+    if(!channelScopes[channelScope](c)||platform.value&&platform.value!==c.platform)return false;
+    return !q||[c.display_name,c.platform,c.stream_title,c.ch_username].some(v=>String(v||'').toLowerCase().includes(q));
   });
   const cmp={name:(a,b)=>(a.display_name||'').localeCompare(b.display_name||''),platform:(a,b)=>(a.platform||'').localeCompare(b.platform||''),recent:(a,b)=>b.created_at-a.created_at,live:(a,b)=>((b.is_live||0)-(a.is_live||0))||b.created_at-a.created_at,viewers:(a,b)=>(visibleViewerCount(b)??-1)-(visibleViewerCount(a)??-1),custom:(a,b)=>(a.sort_order??9999)-(b.sort_order??9999)};
   list.sort(cmp[s]||cmp.custom);renderDashboardSummary(list.length);
@@ -1024,11 +1416,13 @@ function renderChannels(){
   notice.hidden=!noticeText;if(notice.textContent!==noticeText)notice.textContent=noticeText;
   const grid=$('grid'),focused=grid.contains(document.activeElement)?document.activeElement.getAttribute('onclick'):null;
   const markup=list.length?list.map(card).join(''):
-    `<div class="empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/></svg><b>${acc.exists&&!acc.authed?'Sign in to view channels':channelLoaded?(q?'No matching channels':'No channels'):channelPollFailed?'Channels unavailable':'Loading channels…'}</b>${channelLoaded&&!q?'<span>Click "Add Channel" to start monitoring streams.</span>':''}</div>`;
+    `<div class="empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/></svg><b>${acc.exists&&!acc.authed?'Sign in to view channels':channelLoaded?(filtering?'No matching channels':'No channels'):channelPollFailed?'Channels unavailable':'Loading channels…'}</b>${channelLoaded?(filtering?'<button class="btn btn-ghost" onclick="resetChannelFilters()">Clear filters</button>':'<span>Add your first channel to monitor a stream.</span><button class="btn btn-acc" onclick="openAdd()">Add Channel</button>'):''}</div>`;
+  if(markup===lastGridMarkup)return;
+  lastGridMarkup=markup;
   grid.innerHTML=markup;if(focused)[...grid.querySelectorAll('button[onclick]')].find(b=>b.getAttribute('onclick')===focused)?.focus({preventScroll:true})
 }
 async function fetchChannels(){if(channelPollBusy){renderChannels();return}if(acc.exists&&!acc.authed)return;const generation=authGeneration;channelPollBusy=true;try{const l=await api('/api/channels',{signal:AbortSignal.timeout(10000)});if(generation!==authGeneration)return;channels={};l.forEach(c=>channels[c.id]=c);channelReceivedAt=performance.now();channelPollFailed=false;channelLoaded=true;renderChannels()}catch{if(generation===authGeneration){channelPollFailed=true;renderChannels()}}finally{channelPollBusy=false}}
-function captureNotice(ch){const last=ch.rec_last_media_at;if(ch.rec_stopping)return '<p class="helptext">Stop requested; waiting for capture to finish.</p>';if(Number.isFinite(last)&&last>0)return '<p class="helptext">Last observed media growth: '+ago(last)+' ago'+(Date.now()/1000-last>60?' · No recent growth observed.':'')+'</p>';if('rec_last_media_at' in ch)return '<p class="helptext">No media growth observed yet.</p>';return ''}
+function captureNotice(ch){const last=ch.rec_last_media_at;if(ch.rec_stopping)return '<p class="helptext">Stop requested; waiting for capture to finish.</p>';if(Number.isFinite(last)&&last>0)return '<p class="helptext">Last data received '+ago(last)+' ago'+(Date.now()/1000-last>60?' · No recent growth observed.':'')+'</p>';if('rec_last_media_at' in ch)return '<p class="helptext">No media growth observed yet.</p>';return ''}
 function statusNotice(id,message){const el=$(id);el.hidden=!message;if(el.textContent!==message)el.textContent=message}
 let maintenanceData=null,maintenanceFailed=false,maintenanceUnsupported=false,maintenanceRequest=null,maintenanceMutation=null,maintenanceUnconfirmed=false,maintenanceMessage='';
 function maintenanceBlocksNewWork(){return maintenanceData?.enabled===true||!!maintenanceMutation||maintenanceUnconfirmed}
@@ -1146,7 +1540,22 @@ function updateAddFields(){
   $('addHandle').placeholder=p==='bigo'?'BIGO ID':'@username';
   $('addUrlPreview').textContent=p==='bigo'?'https://www.bigo.tv/'+name:'https://www.tiktok.com/@'+name+'/live';
 }
-function openAdd(){updateAddFields();$('addOv').classList.add('open');setTimeout(()=>$( $('addPlatform').value==='custom'?'addUrl':'addHandle').focus(),50)}
+// Keep keyboard focus inside the active dialog and return to its trigger.
+for(const overlay of document.querySelectorAll('.ov:not(#playerOv)')){
+  let opener=null;
+  new MutationObserver(()=>{
+    if(overlay.classList.contains('open')){
+      if(overlay.contains(document.activeElement))return;
+      opener=document.activeElement;
+      const first=[...overlay.querySelectorAll('input,select,button,textarea')]
+        .find(el=>!el.disabled&&el.getClientRects().length);
+      first?.focus({preventScroll:true});
+    }else if(opener?.isConnected&&!document.querySelector('.ov.open')){
+      opener.focus({preventScroll:true});opener=null;
+    }
+  }).observe(overlay,{attributes:true,attributeFilter:['class']});
+}
+function openAdd(){updateAddFields();$('addOv').classList.add('open');setTimeout(()=>{if($('addOv').classList.contains('open'))$($('addPlatform').value==='custom'?'addUrl':'addHandle').focus()},50)}
 function closeAdd(){$('addOv').classList.remove('open');$('addUrl').value='';$('addHandle').value='';updateAddFields()}
 async function doAdd(){
   const platform=$('addPlatform').value,handle=$('addHandle').value.trim(),url=$('addUrl').value.trim();
@@ -1210,7 +1619,7 @@ function renderMediaDetails(data,notice){
 }
 function totalTime(a){return (a.unknown_durations?'≥ ':'')+libraryTime(a.duration_seconds)}
 function libraryTotals(rows){return rows.reduce((t,a)=>({recordings:t.recordings+a.recordings,live_recordings:t.live_recordings+a.live_recordings,clips:t.clips+a.clips,duration_seconds:t.duration_seconds+a.duration_seconds,unknown_durations:t.unknown_durations+a.unknown_durations,bytes:t.bytes+a.bytes,local_bytes:t.local_bytes+(a.local_bytes??a.bytes),backup_only:t.backup_only+(a.backup_only||0)}),{recordings:0,live_recordings:0,clips:0,duration_seconds:0,unknown_durations:0,bytes:0,local_bytes:0,backup_only:0})}
-function resetLibraryFilters(){clearTimeout(libraryFilterTimer);libraryFilterTimer=null;serverLibraryPage=null;$('libraryDay').value='';$('libraryCollection').value='';$('libraryTag').value='';libraryPage=0;libraryFilterKey=''}
+function resetLibraryFilters(){$('libraryTools').open=false;clearTimeout(libraryFilterTimer);libraryFilterTimer=null;serverLibraryPage=null;$('libraryDay').value='';$('libraryCollection').value='';$('libraryTag').value='';libraryPage=0;libraryFilterKey=''}
 function libraryPagePath(id){const params=new URLSearchParams({account_id:id,page:String(libraryPage),page_size:String(LIBRARY_PAGE_SIZE),sort:$('recSort').value});for(const [key,el] of [['q','rq'],['tag','libraryTag'],['collection','libraryCollection']]){const value=$(el).value;if(value)params.set(key,value)}const day=$('libraryDay').value;if(day){const start=new Date(day+'T00:00:00'),end=new Date(start);end.setDate(start.getDate()+1);if(Number.isFinite(start.getTime())&&Number.isFinite(end.getTime())){params.set('day_start',String(start.getTime()/1000));params.set('day_end',String(end.getTime()/1000))}}return '/api/library/page?'+params.toString()}
 function rootPagePath(){const p=new URLSearchParams({page:String(libraryPage),page_size:String(LIBRARY_PAGE_SIZE),q:$('rq').value,sort:$('recSort').value});return '/api/library/accounts/page?'+p.toString()}
 function validAccountTotals(d){return !!d&&['recordings','live_recordings','clips','unknown_durations','backup_only'].every(k=>Number.isSafeInteger(d[k])&&d[k]>=0)&&['bytes','local_bytes','duration_seconds'].every(k=>Number.isFinite(d[k])&&d[k]>=0)}
@@ -1259,7 +1668,7 @@ function renderLibraryAccounts(q){
   $('libraryHead').innerHTML=`<div class="library-header"><div><h1>Recording library</h1><p>Choose an account to see its recorded lives, clips and viewer peaks.</p></div><div class="library-totals"><div class="library-total"><b>${all.live_recordings.toLocaleString()}</b><span>Recorded lives</span></div><div class="library-total"><b>${totalTime(all)}</b><span>Total media time</span></div><div class="library-total"><b>${fmtB(all.local_bytes)}</b><span>Local storage · ${all.backup_only} backup only</span></div></div></div>`;
   const platforms=new Map(),pagePlatforms=new Map();for(const a of rows){if(!platforms.has(a.platform))platforms.set(a.platform,[]);platforms.get(a.platform).push(a)}for(const a of serverRootPage?rows:rows.slice(start,end)){if(!pagePlatforms.has(a.platform))pagePlatforms.set(a.platform,[]);pagePlatforms.get(a.platform).push(a)}
   const groups=$('libraryGroups'),focused=groups.contains(document.activeElement)?document.activeElement.getAttribute('onclick'):null;
-  groups.innerHTML=rows.length?[...pagePlatforms].map(([p,accounts])=>{const matching=platforms.get(p),summary=serverRootPage?.platforms.find(x=>x.platform===p),count=summary?.total??matching.length,t=summary?.totals??libraryTotals(matching);return `<section class="library-platform"><div class="library-platform-head"><h2>${esc(platEmoji(p))} ${esc(p==='Bigo'?'BIGO Live':p)}</h2><span>${count} ${count===1?'account':'accounts'} · ${t.live_recordings} recorded lives · ${totalTime(t)}</span></div><div class="library-list">${accounts.map(a=>`<button type="button" class="library-account" onclick="openLibraryAccount('${a.id}')"><span class="library-account-id"><span class="library-icon">${esc(platEmoji(a.platform))}</span><span class="library-account-name"><b>${esc(a.name)}</b><small>${esc(a.handle&&a.handle!==a.name?a.handle+' · ':'')}${a.monitoring?'Monitoring':'Not monitored'}${a.clips?' · '+a.clips+' clips':''}</small></span></span><span class="library-metric"><b>${a.live_recordings}</b><small>Recorded lives</small></span><span class="library-metric"><b>${totalTime(a)}</b><small>${a.unknown_durations?'Known duration':'Total duration'}</small></span><span class="library-metric library-size"><b>${fmtB(a.local_bytes??a.bytes)}</b><small>Local storage${a.backup_only?' · '+a.backup_only+' backup only':''}</small></span><span class="library-arrow">›</span></button>`).join('')}</div></section>`}).join(''):`<div class="library-empty">${libraryLoaded?(q?'No accounts match your search.':'No accounts yet. Add a channel to start recording.'):'Loading library…'}</div>`;
+  groups.innerHTML=rows.length?[...pagePlatforms].map(([p,accounts])=>{const matching=platforms.get(p),summary=serverRootPage?.platforms.find(x=>x.platform===p),count=summary?.total??matching.length,t=summary?.totals??libraryTotals(matching);return `<section class="library-platform"><div class="library-platform-head"><h2>${esc(p==='Bigo'?'BIGO Live':p)}</h2><span>${count} ${count===1?'account':'accounts'} · ${t.live_recordings} recorded lives · ${totalTime(t)}</span></div><div class="library-list">${accounts.map(a=>`<button type="button" class="library-account" onclick="openLibraryAccount('${a.id}')"><span class="library-account-id"><span class="library-icon" aria-hidden="true" style="--hue:${identityHue(a.name)}">${esc(monogram(a.name))}</span><span class="library-account-name"><b>${esc(a.name)}</b><small>${esc(a.handle&&a.handle!==a.name?a.handle+' · ':'')}${a.monitoring?'Monitoring':'Not monitored'}${a.clips?' · '+a.clips+' clips':''}</small></span></span><span class="library-metric"><b>${a.live_recordings}</b><small>Recorded lives</small></span><span class="library-metric"><b>${totalTime(a)}</b><small>${a.unknown_durations?'Known duration':'Total duration'}</small></span><span class="library-metric library-size"><b>${fmtB(a.local_bytes??a.bytes)}</b><small>Local storage${a.backup_only?' · '+a.backup_only+' backup only':''}</small></span><span class="library-arrow">›</span></button>`).join('')}</div></section>`}).join(''):`<div class="library-empty">${libraryLoaded?(q?'No accounts match your search.':'No accounts yet. Add a channel to start recording.'):'Loading library…'}</div>`;
   if(libraryError)$('libraryGroups').insertAdjacentHTML('afterbegin','<p class="error-note">'+esc(libraryError)+' <button class="btn btn-ghost" onclick="fetchRecordings()">Retry</button></p>');
   if(focused)[...groups.querySelectorAll('button[onclick]')].find(b=>b.getAttribute('onclick')===focused)?.focus({preventScroll:true});
   if(all.unknown_durations)$('libraryGroups').insertAdjacentHTML('beforeend',`<p class="library-sub">${all.unknown_durations} ${all.unknown_durations===1?'file has':'files have'} unknown duration. Totals include only measured media duration and may increase when analysis finishes.</p>`);
@@ -1308,7 +1717,9 @@ function observeThumbnails(){
   $('recGrid').querySelectorAll('img[data-src]').forEach(img=>thumbnailObserver.observe(img.parentElement));
 }
 function renderRecordings(){
-  resetThumbnails();const q=($('rq').value||'').toLowerCase(),detail=!!librarySelected;$('libraryTools').hidden=!detail;
+  const activeFilters=['libraryDay','libraryCollection','libraryTag'].filter(id=>$(id).value).length;
+  $('filterCount').textContent=activeFilters?' · '+activeFilters+' active':'';
+  resetThumbnails();const q=($('rq').value||'').toLowerCase(),detail=!!librarySelected;$('libraryTools').hidden=!detail;$('recGridLayout').hidden=!detail;
   $('creatorCompare').hidden=detail;$('creatorCompare').disabled=!libraryLoaded;$('libraryBack').hidden=!detail;$('libraryAll').hidden=librarySelected==='all';$('libraryDay').hidden=!detail;$('rq').placeholder=detail?'Search recordings…':'Search accounts…';$('rq').setAttribute('aria-label',detail?'Search recordings':'Search accounts');$('libraryGroups').hidden=detail;$('recGrid').hidden=!detail;
   const sort=$('recSort');for(const option of sort.options){option.hidden=detail&&['count','name'].includes(option.value)||!detail&&['played','broadcast'].includes(option.value);if(option.value==='duration')option.textContent=detail?'Longest':'Total duration'}
   $('libraryPages').setAttribute('aria-label',detail?'Recording pages':'Account pages');$('libraryPrev').setAttribute('aria-label',detail?'Previous recording page':'Previous account page');$('libraryNext').setAttribute('aria-label',detail?'Next recording page':'Next account page');
@@ -1337,16 +1748,16 @@ function renderRecordings(){
     const group=r.broadcast_key||'single:'+r.id;
     const heading=grouped&&previousGroup!==group?`<div class="library-date">${esc(r.channel_display_name||r.account_username||'Recording')} · ${r.broadcast_key?'Identified broadcast'+(groupCounts.has(group)?' · '+groupCounts.get(group)+' file(s)':''):r.is_clip?'Clip':'Broadcast not identified'}</div>`:'';
     previousGroup=group;
-    return heading+`<div class="rec-card" data-recording-id="${esc(r.id)}">
+    return heading+`<div class="rec-card" style="--hue:${identityHue(r.channel_display_name||r.account_username||r.platform||r.id)}" data-recording-id="${esc(r.id)}">
     <button type="button" class="rec-thumb" onclick="openPlayer('${r.id}')" aria-label="Open player for ${esc(r.filename||r.id)}" title="Open player and viewer timeline">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2"/><path d="M10 12l4 3-4 3z"/></svg>
+      <span class="play-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
       ${$('libraryThumbnails').checked&&r.local_available!==false?`<img hidden alt="" data-src="/api/recordings/${encodeURIComponent(r.id)}/thumbnail">`:''}
       ${r.is_favorite?`<span class="fav"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></span>`:''}
       <span class="dur">${dur} · ${size}</span>
     </button>
     <div class="rec-body">
-      <div class="rec-name" title="${esc(r.filename||'')}">${esc(r.filename||r.id)}</div>
-      <div class="rec-meta"><span class="rec-status ${r.status}">${r.status}</span><span>${esc(r.channel_display_name||'')}</span><span>${new Date((r.created_at||0)*1e3).toLocaleDateString()}</span></div>${r.backup?`<div class="backup-tag ${esc(r.backup_status)}">${esc(backupLabel(r.backup_status))}${r.local_available===false?(r.backup_playback?' · Play from backup':' · Restore to play'):''}</div>`:''}
+      <div class="rec-name" title="${esc(r.filename||'')}">${esc(r.stream_title||r.filename||r.id)}</div>${r.stream_title?'<small class="file-name">'+esc(r.filename||r.id)+'</small>':''}
+      <div class="rec-meta"><span class="rec-status ${r.status}">${r.status}</span><span>${esc(r.channel_display_name||'')}</span><span>${r.created_at?new Date(r.created_at*1e3).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'Date unknown'}</span></div>${r.backup?`<div class="backup-tag ${esc(r.backup_status)}">${esc(backupLabel(r.backup_status))}${r.local_available===false?(r.backup_playback?' · Play from backup':' · Restore to play'):''}</div>`:''}
       <p class="rec-media-summary">${esc(mediaCardSummary(media))}</p>
       ${r.capture_interruption?'<p class="error-note">'+esc(captureInterruptionLabel(r.capture_interruption))+'</p>':''}
     </div>
@@ -1379,9 +1790,9 @@ async function delRec(id){
 let highlightRequest=0,highlightController=null,clipRequest=null,playerOpener=null,playerInert=[];
 function lockPlayerFocus(){for(const el of document.body.children){if(el===$('playerOv')||el===$('toast')||el.tagName==='SCRIPT'||el.inert)continue;el.inert=true;playerInert.push(el)}$('playerClose').focus({preventScroll:true})}
 function unlockPlayerFocus(restore){for(const el of playerInert)el.inert=false;playerInert=[];const opener=playerOpener;playerOpener=null;if(restore&&opener){if(opener.isConnected&&opener.getClientRects().length&&!opener.disabled)opener.focus({preventScroll:true});else document.querySelector('.nav-btn.active')?.focus({preventScroll:true})}}
-function closePlayer(restoreFocus=true){resetChatReplay();resetPlayerTranscript();highlightRequest++;highlightController?.abort();highlightController=null;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;playerPlaybackBlocked=false;playbackNotice('');$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest?.controller.abort();playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;clearMediaAttempt();mediaRetryCount=0;mediaNotice('');$('playerRetryMedia').hidden=true;$('playerOv').classList.remove('open');unlockPlayerFocus(restoreFocus)}
+function closePlayer(restoreFocus=true){$('playerJumps').hidden=true;resetChatReplay();resetPlayerTranscript();highlightRequest++;highlightController?.abort();highlightController=null;clipRequest=null;$('highlightPanel').hidden=true;$('highlightRows').replaceChildren();$('clipNotice').textContent='';savePlaybackPosition(true);playerPlayed=false;playerLastSeconds=null;playerPlaybackBlocked=false;playbackNotice('');$('resumePlayback').hidden=true;$('viewerRefusal').hidden=true;$('viewerRefusal').textContent='';$('playerMetadata').hidden=true;$('mediaDetailRows').replaceChildren();$('mediaDetailNotice').textContent='';playerGeneration++;playerRequest?.controller.abort();playerRequest=null;playerId=null;playerData=null;pendingSeek=null;playerMediaError=false;playerFetchFailed=false;clearMediaAttempt();mediaRetryCount=0;mediaNotice('');$('playerRetryMedia').hidden=true;$('playerOv').classList.remove('open');unlockPlayerFocus(restoreFocus)}
 async function openPlayer(id){
-  const opener=playerOpener||document.activeElement;closePlayer(false);playerOpener=opener;playerId=id;const generation=playerGeneration;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('engagementPanel').hidden=true;$('engagementMetric').value='likes';$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';renderMediaDetails(null,'Loading media details…');$('playerOv').classList.add('open');lockPlayerFocus();await refreshPlayer();return playerGeneration===generation&&playerId===id;
+  const opener=playerOpener||document.activeElement;closePlayer(false);playerOpener=opener;playerId=id;const generation=playerGeneration;playerAuthGeneration=authGeneration;playerLastSave=0;$('highlightLength').value='60';$('clipStart').value='';$('clipEnd').value='';$('clipCreate').disabled=true;const r=(Array.isArray(recs)?recs:[]).find(x=>x.id===id);$('playerTitle').textContent=r?.channel_display_name||'Recording insights';$('playerBackup').hidden=true;$('playerBackup').textContent='';$('likesPanel').hidden=true;$('engagementPanel').hidden=true;$('engagementMetric').value='likes';$('likesSelected').textContent='';$('likesUnit').value='per_minute';$('playerError').hidden=true;$('viewerFetchError').hidden=true;$('playerMedia').hidden=true;$('playerDownload').hidden=true;$('jumpPeak').disabled=true;$('statPeak').textContent='—';$('statAvg').textContent='—';$('statSamples').textContent='0';$('viewerChartBox').textContent='Loading viewer counts…';$('viewerSelected').textContent='';$('viewerCoverage').textContent='';$('chartSample').textContent='Loading…';$('peakList').textContent='';renderMediaDetails(null,'Loading media details…');$('playerOv').classList.add('open');$('playerOv').querySelector('.modal').scrollTop=0;lockPlayerFocus();await refreshPlayer();return playerGeneration===generation&&playerId===id;
 }
 async function refreshPlayer(force=false){
   const id=playerId,generation=playerGeneration;if(!id||playerRequest&&!force)return;
@@ -1389,7 +1800,7 @@ async function refreshPlayer(force=false){
   const controller=new AbortController(),token={id,generation,controller};playerRequest=token;
   const localWrite=playbackWrites.get(id);
   const current=()=>playerId===id&&playerGeneration===generation&&playerRequest===token;
-  try{const data=await api(`/api/recordings/${id}/viewers`,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(!current())return;mergePlaybackRead(id,data,localWrite);playerData=data;playerFetchFailed=false;$('viewerFetchError').hidden=true;
+  try{const data=await api(`/api/recordings/${id}/viewers`,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(!current())return;mergePlaybackRead(id,data,localWrite);playerData=data;$('playerJumps').hidden=false;playerFetchFailed=false;$('viewerFetchError').hidden=true;
     $('playerTitle').textContent=data.filename||'Live recording insights';
     const download=$('playerDownload');
     if(data.playable){if(!mediaAttempt&&!playerMediaError)startMediaSource(false);$('playerMedia').hidden=playerMediaError;$('playerRetryMedia').hidden=!playerMediaError;}
@@ -2077,7 +2488,7 @@ async function browseBackupFolder(path){
   }catch(e){if(request===backupFolderRequest&&$('backupFolderDialog').open){$('folderList').textContent='Could not open folder: '+e.message;$('folderInfo').textContent='Select Locations to start again.'}}
 }
 function selectBackupFolder(){if(!backupFolderData?.selectable||!backupFolderData.path)return;backupDraft=backupFolderData.path;closeBackupFolder();renderBackupDestination();if(backupData)renderBackupRows()}
-function openBackup(id){const keepDraft=backupData&&(backupSettingsDirty()||backupPolicyDirty());switchView('settings');setPane('backup',document.querySelector('[data-pane="backup"]'));if(id)backupSelected.clear();if(keepDraft)$('backupSettings').open=true;$('backupSearch').value=id||'';$('backupFilter').value='';backupPage=0;renderBackupRows();return loadBackup(!keepDraft)}
+function openBackup(id){const keepDraft=backupData&&(backupSettingsDirty()||backupPolicyDirty());markNavigation('backup');setPane('backup',null);if(id)backupSelected.clear();if(keepDraft)$('backupSettings').open=true;$('backupSearch').value=id||'';$('backupFilter').value='';backupPage=0;renderBackupRows();return loadBackup(!keepDraft)}
 function reloadSavedBackupSettings(){if(backupData&&(backupSettingsDirty()||backupPolicyDirty())&&!confirm('Discard unsaved backup settings and reload the saved destination?'))return;return loadBackup(true)}
 function invalidateBackupLoad(){backupGeneration++;backupController?.abort();backupController=null;backupLoading=false}
 async function loadBackup(initial,poll=false){
@@ -2267,9 +2678,10 @@ function renderSettingsActions(){
   syncSettingsDraft();const blocked=!settingsCasSupported||!!settingsRequest||settingsStale||(acc.exists&&!acc.authed);
   for(const [key,def] of Object.entries(SETTINGS_FIELDS)){$(def[0]).disabled=blocked||!Object.hasOwn(settings,key);$(def[0]).setAttribute('aria-invalid',String(settingsDraft.has(key)&&!settingValid(settingsDraft.get(key),def)))}
   const invalid=[...settingsDraft].filter(([key,v])=>!settingValid(v,SETTINGS_FIELDS[key]));
+  $('settingsActions').classList.toggle('has-draft',settingsDraft.size>0);
   $('settingsSave').disabled=blocked||!settingsDraft.size||!!invalid.length||!!settingsConflicts.size;
   $('settingsRefresh').disabled=!!settingsRequest||(acc.exists&&!acc.authed);
-  $('settingsNotice').textContent=[settingsMessage,!settingsCasSupported?'This server has not confirmed safe settings updates. Upgrade or reload settings to check support.':'',settingsStale?'Settings unavailable or stale; reload before applying changes.':'',settingsConflicts.size?'Saved settings changed elsewhere. Reload to discard the draft and review current values.':'',invalid.length?'Invalid values: '+invalid.map(([key])=>$(SETTINGS_FIELDS[key][0]).getAttribute('aria-label')||key).join(', ')+'.':'',settingsDraft.size?settingsDraft.size+' unsaved change(s).':'',!settingsStale&&Object.keys(settings).length<Object.keys(SETTINGS_FIELDS).length?'Missing or unsupported saved values are disabled.':''].filter(Boolean).join(' ')||'Saved settings loaded. No unsaved changes.';
+  $('settingsNotice').textContent=[settingsMessage,!settingsCasSupported?'This server has not confirmed safe settings updates. Upgrade or reload settings to check support.':'',settingsStale?'Settings unavailable or stale; reload before applying changes.':'',settingsConflicts.size?'Saved settings changed elsewhere. Reload to discard the draft and review current values.':'',invalid.length?'Invalid values: '+invalid.map(([key])=>$(SETTINGS_FIELDS[key][0]).getAttribute('aria-label')||key).join(', ')+'.':'',settingsDraft.size?settingsDraft.size+' unsaved change'+(settingsDraft.size===1?'':'s')+'.':'',!settingsStale&&Object.keys(settings).length<Object.keys(SETTINGS_FIELDS).length?'Missing or unsupported saved values are disabled.':''].filter(Boolean).join(' ')||'All changes saved.';
 }
 for(const def of Object.values(SETTINGS_FIELDS)){const el=$(def[0]);el.addEventListener('input',renderSettingsActions);el.addEventListener('change',renderSettingsActions)}
 function resetSettings(){settingsRequest?.controller.abort();settingsRequest=null;settingsCasSupported=false;settings={};settingsDraft.clear();settingsConflicts.clear();settingsStale=true;settingsMessage='';for(const def of Object.values(SETTINGS_FIELDS))writeSetting(def,null);for(const id of ['in-proxy','in-extra','in-webhook'])$(id).value='';$('in-cookies').replaceChildren(new Option('None',''));$('cookieList').textContent='';$('signerSetupState').textContent='';$('eulerSetupState').textContent='';renderSettingsActions()}
@@ -2334,14 +2746,14 @@ function openAcc(){
   $('accCreate').style.display=(!acc.exists)?'flex':'none';
   $('accLogin').style.display=(acc.exists&&!acc.authed)?'flex':'none';
   $('accProfile').style.display=(acc.exists&&acc.authed)?'flex':'none';
-  $('accTitle').textContent=acc.exists&&acc.authed?'Account':acc.exists?'Log In':'Create Account';
+  $('accTitle').textContent=acc.exists&&acc.authed?'Account':acc.exists?'Sign in to StreamRec':'Create your account';
   if(acc.exists&&acc.authed){$('profName').textContent=acc.username||'';$('profAv').textContent=(acc.username||'U')[0].toUpperCase();$('profSince').textContent=acc.created_at?'since '+new Date(acc.created_at*1e3).toLocaleDateString():''}
   $('pcHelp').textContent=`Use at least ${hardened?12:4} characters. You will need to sign in again after changing your password.`;
   $('accOv').classList.add('open');
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;resetBackupAttention();closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;$('backupSaved').textContent='';$('backupHeadline').textContent='Sign in to view backups';$('backupReview').hidden=true;$('backupCleanupPlan').textContent='';backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
+function clearAccountViews(){channelScope='all';$('q').value='';authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;resetBackupAttention();closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;$('backupSaved').textContent='';$('backupHeadline').textContent='Sign in to view backups';$('backupReview').hidden=true;$('backupCleanupPlan').textContent='';backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}

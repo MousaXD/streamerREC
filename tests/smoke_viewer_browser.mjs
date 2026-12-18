@@ -112,6 +112,9 @@ try {
       checks.supersededAbort=first.signal.aborted&&!second.signal.aborted;
       second.resolve('New player');checks.currentOpen=await secondOpen;
       first.resolve('Stale player');checks.staleOpen=!(await firstOpen)&&$('playerTitle').textContent==='New player'&&playerData.filename==='New player';
+      const viewersJump=document.querySelector('[data-jump="audienceStats"]');
+      viewersJump.click();
+      checks.playerSectionNavigation=!$('playerJumps').hidden&&document.activeElement===$('audienceStats');
       const closing=refreshPlayer(),last=heldViewerRequests.at(-1);
       document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
       checks.closeAbort=last.signal.aborted&&!playerId&&!$('playerOv').classList.contains('open');
