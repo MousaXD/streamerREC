@@ -100,6 +100,9 @@ class BackupBackoffTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((job["state"], job["outcome"]), ("cancelled", "blocked"))
             self.assertNotIn("backup_retry", records["r1"])
             self.assertTrue(main._sync_destination_deferred())
+            with patch.object(main.time, "time", return_value=progress["deferred"]["until"] + 1):
+                self.assertFalse(main._sync_destination_deferred())
+                self.assertTrue(main._backup_interval_elapsed())
             settings["backup_destination"] = "archive:different"
             self.assertFalse(main._sync_destination_deferred())
 
@@ -123,6 +126,9 @@ class BackupBackoffTests(unittest.IsolatedAsyncioTestCase):
                 completed.append(rec["id"])
                 if rec["id"] == "r1":
                     records["new"] = {"id": "new", "status": "completed", "bytes": 12}
+                    held = records["held"] = {"id":"held", "status":"completed", "bytes":12}
+                    held["backup_retry"] = {"key":main._sync_retry_key(held,main._sync_retry_scope()),
+                                            "attempts":5, "retry_at":None}
 
             stack.enter_context(patch.object(main, "_backup_one", side_effect=finish))
             await main._run_backup(job)

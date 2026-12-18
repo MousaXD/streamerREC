@@ -104,6 +104,13 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StopAsyncIteration):
             await anext(gen)
 
+    async def test_lease_renews_before_shutdown_budget(self):
+        pool = DashboardEvents()
+        self.assertLess(pool.lifetime + 1 + 25 + 5, 40)
+        pool.lifetime = .01
+        events = [event async for event in pool.events(lambda: True, lambda: 1)]
+        self.assertEqual(events[-1], b"event: renew\ndata: {}\n\n")
+
     async def test_response_reclaims_slots_on_completion_cancel_and_slow_reader(self):
         # http.disconnect is handled by ASGI 2.4 servers as a failed send.
         scope={"type":"http","asgi":{"spec_version":"2.4"}}

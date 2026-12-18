@@ -51,6 +51,7 @@ from network_policy import approved_url
 from tiktok_capture import validate_stream as _validate_tiktok_http_stream
 from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED, query_library, LIBRARY_PAGE_SIZE, MAX_LIBRARY_PAGE_SIZE, valid_mounted_identity, same_persistent_mount
 from media_metadata import (MAX_DURATION, ThumbnailBusy, ThumbnailCache, media_identity,
+                            flv_avc_chunks, needs_flv_avc_compatibility,
                             probe_media, validate_media_metadata)
 from storage_insights import VolumeTelemetry, cleanup_protected, retention_timestamp
 from backup_bridge import (call_backup, SOCKET as BACKUP_SOCKET,
@@ -1958,6 +1959,7 @@ async def _viewer_monitor():
     pending = {}
     try:
         while True:
+            _operations.pulse("viewer_monitor")
             for cid, task in list(pending.items()):
                 if task.done():
                     pending.pop(cid)
@@ -2556,6 +2558,28 @@ def _unlink_owned_capture(path, identity):
         path.unlink()
 
 
+async def _remux_flv_stream(proc, source, stamp):
+    # Keep acquisition and generator close serialized even on repeated cancellation.
+    chunks = flv_avc_chunks(source, stamp)
+    try:
+        async with asyncio.timeout(REMUX_TIMEOUT):
+            while True:
+                read = asyncio.create_task(asyncio.to_thread(next, chunks, None))
+                block = await _finish_owned_task(read, propagate_cancel=True)
+                if block is None:
+                    break
+                proc.stdin.write(block)
+                await proc.stdin.drain()
+            proc.stdin.close()
+            await proc.stdin.wait_closed()
+            await proc.wait()
+    except BaseException:
+        await _kill_media_process(proc)
+        raise
+    finally:
+        chunks.close()
+
+
 async def _remux_owned_capture(source, identity, workspace, suffix, threads, *,
                                faststart=False, preserve_avc_config=False):
     """Use a fresh private output directory; never overwrite media paths."""
@@ -2571,30 +2595,38 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *,
             info = _capture_file_info(source)
             if info is None or info[0] != identity or not _space_available(info[1]):
                 raise OSError("Remux source changed or free space is insufficient")
-            cmd = ["ffmpeg", "-nostdin", "-n", "-protocol_whitelist", "file"]
+            codec = None
+            pipe_avc = False
             if preserve_avc_config:
-                # A disconnected live FLV can end with an incomplete packet.
-                cmd += ["-fflags", "+genpts+discardcorrupt"]
-            cmd += ["-i", str(source), "-c", "copy"]
-            if preserve_avc_config:
-                # TikTok FLV can change parameter sets within one capture. Keep
-                # them in-band instead of relying on one static MP4 header.
                 codec = (await probe_media(source) or {}).get("video_codec")
-                # Probe can await a child while disk headroom or source
-                # ownership changes. Revalidate before spawning the remux.
-                if _capture_file_info(source) != info or not _space_available(info[1]):
-                    raise OSError("Remux source changed or free space is insufficient after probe")
                 if codec is None:
                     raise OSError("Could not identify Streamlink video codec")
-                if codec == "h264":
-                    cmd += ["-bsf:v:0", "h264_mp4toannexb"]
-                    if suffix.lower() == ".mp4":
-                        cmd += ["-tag:v:0", "avc3"]
+                pipe_avc = (codec == "h264" and source.suffix.lower() == ".flv"
+                            and await needs_flv_avc_compatibility())
+                if pipe_avc:
+                    stamp = media_identity(source)
+                # Probes await children. Check ownership and headroom again.
+                if _capture_file_info(source) != info or not _space_available(info[1]):
+                    raise OSError("Remux source changed or free space is insufficient after probe")
+            cmd = ["ffmpeg", "-nostdin", "-n", "-protocol_whitelist", "pipe" if pipe_avc else "file"]
+            if preserve_avc_config:
+                cmd += ["-fflags", "+genpts+discardcorrupt"]
+            cmd += ["-f", "flv", "-i", "pipe:0"] if pipe_avc else ["-i", str(source)]
+            cmd += ["-c", "copy"]
+            if codec == "h264":
+                # Keep mid-stream parameter changes in-band.
+                cmd += ["-bsf:v:0", "h264_mp4toannexb"]
+                if suffix.lower() == ".mp4":
+                    cmd += ["-tag:v:0", "avc3"]
             if faststart:
                 cmd += ["-movflags", "+faststart"]
             cmd += ["-threads", threads, str(output)]
-            proc = await _spawn_media_process(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            await _wait_media_process(proc, REMUX_TIMEOUT)
+            proc = await _spawn_media_process(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                                              **({"stdin": asyncio.subprocess.PIPE} if pipe_avc else {}))
+            if pipe_avc:
+                await _remux_flv_stream(proc, source, stamp)
+            else:
+                await _wait_media_process(proc, REMUX_TIMEOUT)
             info = _capture_file_info(output)
             if proc.returncode == 0 and info:
                 if preserve_avc_config:
@@ -2606,7 +2638,7 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *,
                         raise OSError("Remux output did not contain measurable video")
                 if _capture_file_matches(output, info[0]) and _capture_file_matches(source, identity):
                     return output, info[0]
-    except (OSError, asyncio.TimeoutError):
+    except (OSError, ValueError, asyncio.TimeoutError):
         pass
     # A failed FFmpeg command cannot prove it created the output. Preserve
     # any leftover rather than deleting a file that may have caused -n to fail.
@@ -5231,9 +5263,10 @@ def _sync_retry_ready(rec, scope, now):
     return type(retry_at) in (int, float) and retry_at <= now
 
 
-def _sync_retry_public(rec):
+def _sync_retry_public(rec, scope):
     retry = rec.get("backup_retry")
-    if not isinstance(retry, dict):
+    if (not isinstance(retry, dict) or not retry.get("attempts")
+            or retry.get("key") != _sync_retry_key(rec, scope)):
         return None
     return {key: retry.get(key) for key in ("attempts", "retry_at", "history")}
 
@@ -6303,14 +6336,12 @@ def _check_eviction_policy(rec, job):
             job.get("destination_identity") != settings.get("backup_destination_identity") or
             job.get("mirrors", []) != _mirror_targets()):
         raise EvictionPolicyChanged("Eviction policy changed; local media retained")
-    if job.get("verified_only") and cleanup_protected(rec):
+    if cleanup_protected(rec):
         raise EvictionPolicyChanged("Favorite protected; local media retained", stop=False)
     if job.get("quick_remove"):
         if (not _fast_mounted_backup_enabled() or job.get("automatic_cleanup")
                 or job.get("legacy_nested_destination") != settings.get("backup_legacy_nested_destination")):
             raise EvictionPolicyChanged("Mounted removal policy changed; local media retained")
-        if cleanup_protected(rec):
-            raise EvictionPolicyChanged("Favorite protected; local media retained", stop=False)
     if job.get("automatic_cleanup"):
         reserve = _reserve_bytes()
         cutoff = time.time() - max(0, int(settings.get("backup_keep_local_days", 7))) * 86400
@@ -6819,7 +6850,9 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             rec.pop("backup_error",None)
             if primary.get("verification_method","checksum")=="checksum":
                 rec.pop("backup_checksum_required",None)
-        _commit_receipt_state(rec,finish,backup_policy=sync_policy,exclusive_path=recovering)
+            _settle_sync_retry(rec)
+        _commit_receipt_state(rec, finish, fields=("backup_error", "backup_checksum_required", "backup_retry"),
+                              backup_policy=sync_policy, exclusive_path=recovering)
         if not _metadata_owner_current():
             raise RuntimeError("Verification commit requires reconciliation")
 
@@ -7582,10 +7615,11 @@ async def _run_backup(job):
                     and job.get("mirrors", []) == _mirror_targets()):
                 from itertools import islice
                 fresh = []
+                scope, now = _sync_retry_scope(), time.time()
                 for new_id in islice(reversed(recordings), 256):
                     candidate = recordings[new_id]
                     if (new_id not in known and not candidate.get("backup") and not candidate.get("backup_error")
-                            and _backup_eligible(candidate)
+                            and _sync_retry_ready(candidate, scope, now) and _backup_eligible(candidate)
                             and _sync_category(candidate, _backup_record_status(candidate), False) == "new"):
                         fresh.append(new_id)
                         if len(fresh) == 4:
@@ -7617,7 +7651,7 @@ async def _run_backup(job):
                     continue
                 if rec is None:
                     raise RuntimeError("Recording no longer exists")
-                if job.get("verified_only") and (rec.get("is_favorite") or not rec.get("backup") or not _library_media_path(rec)):
+                if job.get("verified_only") and (cleanup_protected(rec) or not rec.get("backup") or not _library_media_path(rec)):
                     raise EvictionPolicyChanged("Protected favorite, missing receipt, or missing local file; skipped", stop=False)
                 if job["action"] == "evict":
                     await _backup_one(rec, job["destination"], job["action"], eviction_job=job)
@@ -7706,7 +7740,11 @@ async def _run_backup(job):
         job["outcome"] = ("partial" if job.get("succeeded") else "blocked") if job.get("deferred") else (
             "completed_with_failures" if job["state"] == "completed" and job.get("failed") else job["state"])
         finished = time.time()
-        if not job.get("fresh_only"):
+        # A transport outage must not consume the normal periodic interval.
+        # Once the worker cooldown expires, replan every unfinished row.
+        if job.get("deferred"):
+            _backup_progress["last_periodic_finished"] = None
+        elif not job.get("fresh_only"):
             _backup_progress["last_periodic_finished"] = finished
         _backup_progress.update(running=False, current=None, last_finished=finished, error=job.get("error"))
         try:
@@ -8149,6 +8187,7 @@ async def backup_status():
     rows = []
     counts = dict.fromkeys(("pending", "verified", "backup_only", "quick_checked", "unverified", "working", "different_destination", "outdated"), 0)
     fast_checks = _fast_mounted_backup_enabled()
+    retry_scope = _sync_retry_scope()
     for rec in recordings.values():
         if rec.get("status") not in FINISHED or _recording_finalizing(rec.get("id"), rec):
             continue
@@ -8157,19 +8196,23 @@ async def backup_status():
             continue
         meta = _backup_metadata(rec)
         status = _backup_record_status(rec, local_path=local, metadata=meta)
-        ready = (fast_checks and not rec.get("is_favorite")
+        ready = (fast_checks and not cleanup_protected(rec)
                  and _quick_removal_evidence(rec, local, status))
         rows.append({"sync_category": _sync_category(rec, status, fast_checks),
                      "id": rec.get("id"), "filename": rec.get("filename"), "platform": meta.get("platform"),
                      "account": meta.get("account_display_name"), "username": meta.get("account_username"),
                      "bytes": rec.get("bytes", 0), "status": status, "local_available": bool(local),
                      "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite")),
+                     "cleanup_protected": cleanup_protected(rec),
                      "publication_required": _private_capture_indexed(rec), "quick_removal_ready": ready,
                      "removal_review": _removal_status(rec,local),
-                     "retry": _sync_retry_public(rec)})
+                     "retry": _sync_retry_public(rec, retry_scope)})
         if status in counts:
             counts[status] += 1
     blocker = _backup_blocker()
+    progress = {**_backup_progress, "transfer": transfer}
+    if not _sync_destination_deferred():
+        progress.pop("deferred", None)
     return {"blocker": blocker or (None if worker_available else "worker"),
             "destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
             "persistent_destination": _has_persistent_mount(settings.get("backup_destination_identity")),
@@ -8180,7 +8223,7 @@ async def backup_status():
             "auto_cleanup":bool(settings.get("backup_auto_cleanup")),"keep_local_days":settings.get("backup_keep_local_days",7),
             "reserve_bytes":_reserve_bytes(),
             "interval_minutes": settings.get("backup_interval_minutes", 30), "worker_available": worker_available,
-            "progress": {**_backup_progress,"transfer":transfer}, "counts": counts, "recordings": rows, "excluded": len(recordings)-len(rows)}
+            "progress": progress, "counts": counts, "recordings": rows, "excluded": len(recordings)-len(rows)}
 
 
 @app.get("/api/backup/destinations")
@@ -8341,6 +8384,8 @@ async def backup_evict(rec_id: str, confirm_mounted_remove: bool = False):
     rec = recordings.get(rec_id)
     if not rec or not _backup_eligible(rec) or not _library_media_path(rec):
         raise HTTPException(409, "No finished local recording to remove")
+    if cleanup_protected(rec):
+        raise HTTPException(409, "Unpin or unfavorite the recording before removing its local copy")
     if confirm_mounted_remove and not _fast_mounted_backup_enabled():
         raise HTTPException(409, "Mounted removal mode changed; refresh and select recordings again")
     if _fast_mounted_backup_enabled():
@@ -8564,6 +8609,7 @@ async def _euler_monitor():
     seen={}
     try:
         while True:
+            _operations.pulse("euler_monitor")
             key=euler_events.read_key() if settings.get("euler_enabled") else None
             for rid,task in list(tasks.items()):
                 if task.done():
@@ -8604,6 +8650,7 @@ async def _signer_health_monitor():
     global _signer_health
     try:
         while True:
+            _operations.pulse("signer_health")
             if HARDENED and local_signer_events.read_key():
                 state = await local_signer_events.probe_readiness()
                 _signer_health = (state, time.time(), time.monotonic())
@@ -8730,6 +8777,7 @@ async def _local_signer_monitor():
     seen={}
     try:
         while True:
+            _operations.pulse("signer_monitor")
             key=local_signer_events.read_key() if HARDENED and settings.get("signer_enabled") is True and _signer_block is None else None
             for rid,task in list(tasks.items()):
                 if task.done():

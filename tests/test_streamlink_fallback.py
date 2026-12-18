@@ -176,3 +176,13 @@ raise SystemExit(subprocess.call(['ffmpeg','-hide_banner','-loglevel','error','-
                     source, identity, workspace, '.mp4', '1',
                     faststart=True, preserve_avc_config=True)
             self.assertEqual(frames(output), expected)
+            # Exercise the compatibility path even on modern container builds.
+            with patch.object(main, '_space_available', return_value=True), \
+                    patch.object(main, 'needs_flv_avc_compatibility', AsyncMock(return_value=True)):
+                converted, _ = await main._remux_owned_capture(
+                    source, identity, workspace, '.mp4', '1', faststart=True, preserve_avc_config=True)
+                self.assertEqual(frames(converted), expected)
+                source.write_bytes(source.read_bytes()[:-1])
+                self.assertIsNone(await main._remux_owned_capture(
+                    source, identity, workspace, '.mp4', '1', preserve_avc_config=True))
+                self.assertTrue(source.is_file())

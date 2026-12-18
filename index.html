@@ -2369,6 +2369,13 @@ function renderBackupOverview(d,unsaved){
     !d.auto_sync?'Automatic backup is off. Sync changes manually or turn it on in settings.':
     queued?'New recordings go first. Retries and updates run every '+(d.interval_minutes??30)+' minutes.':'Checking for new recordings every 30 seconds.'
   ];
+  const held=rows.filter(r=>r.retry?.attempts&&r.retry.retry_at===null&&backupMatches(r,'queue')).length;
+  const deferred=p.deferred?.until;
+  if(!blocker&&d.auto_sync&&Number.isFinite(deferred)&&deferred>Date.now()/1000){
+    title='Automatic sync waiting for the worker';
+    note='Next automatic check after '+backupTime(deferred)+'.';
+  }
+  if(!blocker&&held)note+=' '+held+' need manual retry after review.';
   if(backupStale){title='Status unavailable';note='Showing the last received status. Refresh to enable actions.'}
   else if(unsaved)note+=' Save or discard destination changes before syncing.';
   if(!backupStale&&!blocker&&attention)note+=' Choose Needs attention to see why.';
@@ -2513,7 +2520,7 @@ function changeBackupPage(delta){backupPage=Math.max(0,backupPage+delta);renderB
 function backupPageRows(rows){const key=JSON.stringify([$('backupSearch').value,$('backupFilter').value]);if(key!==backupFilterKey){backupFilterKey=key;backupPage=0}const pages=Math.max(1,Math.ceil(rows.length/LIBRARY_PAGE_SIZE));backupPage=Math.min(backupPage,pages-1);const start=backupPage*LIBRARY_PAGE_SIZE,end=Math.min(start+LIBRARY_PAGE_SIZE,rows.length);$('backupPages').hidden=pages===1;$('backupPrev').disabled=backupPage===0;$('backupNext').disabled=backupPage===pages-1;const info=rows.length?`${start+1}–${end} of ${rows.length} matching · Page ${backupPage+1}/${pages}`:'';if($('backupPageInfo').textContent!==info)$('backupPageInfo').textContent=info;return rows.slice(start,end)}
 function backupMutationAllowed(){if(backupStale||!backupData||backupCatalogSettingsSaving){toast('Refresh backup status or wait for the settings save before starting an action.',true);return false}return true}
 function selectBackupVisible(){for(const r of backupVisibleRows())backupSelected.add(r.id);renderBackupRows()}
-function backupCanRemove(r){return !!(!r.publication_required&&r.local_available&&r.backup&&!r.favorite&&(backupData?.fast_mounted_checks?r.quick_removal_ready:r.status==='verified'))}
+function backupCanRemove(r){return !!(!r.publication_required&&r.local_available&&r.backup&&!r.favorite&&!r.cleanup_protected&&(backupData?.fast_mounted_checks?r.quick_removal_ready:r.status==='verified'))}
 function backupCanRestore(r){return !!(!r.publication_required&&!r.local_available&&r.backup)}
 function backupBulkRows(action,rows){return rows.filter(r=>!r.publication_required&&(action==='evict'?backupCanRemove(r):action==='restore'?backupCanRestore(r):action==='check'?!!r.backup:action==='sync'&&backupGroup(r)!=='review'))}
 function backupBulkAllowed(action,rows){return !!(backupData&&!backupStale&&backupData.worker_available&&!backupData.progress.running&&rows.length&&rows.length<=1000&&(!['sync','evict'].includes(action)||backupData.destination)&&(action!=='sync'||!backupSettingsDirty()))}
@@ -2617,6 +2624,14 @@ function renderBackupRows(){
   }
   for(const r of rows){const row=document.createElement('div');row.className='backup-row';row.dataset.recordingId=r.id;
     row.innerHTML=`<div class="backup-row-top"><div><b>${esc(r.account||r.username||'Unknown account')} · ${esc(r.platform||'Unknown')}</b><small>${esc(r.filename||r.id)} · ${fmtB(r.bytes)} · ${r.publication_required?'Private staged media':r.local_available?'Local file available':'No local file'}${r.favorite?' · Favorite':''}</small></div><span class="backup-tag ${esc(r.status)}">${r.publication_required?'Publication required':esc(backupLabel(r.status))}</span></div>${r.backup?`<small class="backup-status-text">${esc(r.backup.destination)} · ${esc(r.backup.media)}<br>Last full verification: ${esc(backupTime(r.backup.verified_at))}${r.backup.quick_checked_at?' - Quick checked: '+esc(backupTime(r.backup.quick_checked_at)):''}</small>`:''}${r.publication_required?'<small class="helptext">Publish staged capture in Operations first.</small>':''}${r.error?`<small class="error-note">${esc(r.error)}</small>`:''}<div class="backup-actions"></div>`;
+    const failure=r.retry?.history?.at(-1);
+    if(failure&&r.retry.attempts&&backupMatches(r,'queue')){
+      const detail=document.createElement('small');detail.className='error-note';
+      const when=r.retry.retry_at===null?'Review and retry manually.':
+        Number.isFinite(r.retry.retry_at)?'Eligible for retry after '+backupTime(r.retry.retry_at)+'.':'';
+      detail.textContent=[failure.reason,failure.next_action,when].filter(Boolean).join(' ');
+      row.append(detail);
+    }
     if(backupGroup(r)==='review'&&!r.publication_required){
       const note=document.createElement('small');note.className='error-note';
       note.textContent='Automatic sync is on hold for this file. Review the previous storage action in Operations.';
@@ -2805,6 +2820,7 @@ function syncDashboardEvents(){
   eventFeed=feed;
   const valid=()=>eventFeed===feed&&generation===authGeneration&&acc.authed&&!document.hidden;
   feed.addEventListener('invalidate',()=>{if(valid()){eventHealthy=true;eventPollAt=Date.now();fetchChannels()}});
+  feed.addEventListener('renew',()=>{if(valid()){stopDashboardEvents();setTimeout(syncDashboardEvents,250)}});
   feed.addEventListener('session-end',()=>{if(valid())sessionExpired()});
   feed.onerror=()=>{if(eventFeed!==feed)return;stopDashboardEvents();eventRetryAt=Date.now()+30000};
 }

@@ -9,13 +9,14 @@ older servers, in guest mode, or if EventSource fails.
 ## Advisory invalidations
 
 An authenticated same-origin dashboard can use `GET /api/operations/events`
-(`text/event-stream`). Named `invalidate` and `session-end` events have an
+(`text/event-stream`). Named `invalidate`, `renew` and `session-end` events have an
 empty JSON object only: no tokens, revisions, channels, media or paths on the
 wire. A new or reconnected stream always invalidates its old view. Fetch the
 normal endpoints for current data. No event replay or state mutation.
 In-flight subscribers share no queues. At most eight connections; excess
 return 429 with Retry-After. Changes coalesce over two seconds; heartbeats are
-sent after 15 seconds of quiet, and leases expire in three minutes. The
+sent after four seconds of quiet. Six-second leases end with a renewal hint
+so an open dashboard cannot use up the recorder shutdown grace period. The
 browser closes hidden feeds, rechecks generation before applying callbacks,
 falls back to ordinary polls on errors, and retries after 30 seconds. Active
 capture cards still poll at five seconds, idle dashboards at least every 15.

@@ -60,6 +60,21 @@ class StorageMediaApiTests(unittest.IsolatedAsyncioTestCase):
                                           'retention_age_unknown': 1})
         self.assertTrue(all(path.is_file() for path in (known, favorite, pinned, shared, duplicate, sole, fresh, unknown_age)))
 
+    async def test_single_removal_rechecks_favorites_and_pins(self):
+        path = self.make('single')
+        job = {'state': 'running', 'destination': 'fixture:backup', 'verified_only': False}
+        self.settings['backup_destination'] = job['destination']
+        for flag in ('pinned', 'is_favorite', 'is_pinned'):
+            with self.subTest(flag=flag), patch.dict(self.rows['single'], {flag: True}), \
+                    patch.object(main, '_start_backup') as start:
+                with self.assertRaises(main.HTTPException) as refused:
+                    await main.backup_evict('single')
+                self.assertEqual(refused.exception.status_code, 409)
+                start.assert_not_called()
+                with self.assertRaises(main.EvictionPolicyChanged):
+                    main._check_eviction_policy(self.rows['single'], job)
+                self.assertTrue(path.is_file())
+
     async def test_changed_pin_and_destination_block_queued_automatic_eviction(self):
         self.make('eviction')
         rec = self.rows['eviction']

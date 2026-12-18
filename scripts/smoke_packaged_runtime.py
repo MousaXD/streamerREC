@@ -84,6 +84,13 @@ def smoke(tree: Path):
                 assert body['batch']['backup_worker'] == 'socket_absent'
                 assert body['loops']['channel_monitor']['state'] == 'running'
                 print('Standalone runtime files, hardened health, readiness auth and login: PASS')
+                # Uvicorn drains streams before invoking shutdown. A connected
+                # dashboard must leave time to finalize active recordings.
+                with opener.open(host+'/api/operations/events', timeout=10) as feed:
+                    assert feed.readline().strip() == b'event: invalidate'
+                    server.terminate()
+                    server.wait(timeout=10)
+                print('Graceful shutdown with an open dashboard: PASS')
             finally:
                 if server.poll() is None:
                     server.terminate()

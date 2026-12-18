@@ -345,3 +345,89 @@ async def validate_media_sample(path: Path, *, at: int = 0) -> dict:
         return {'state': 'sample_unverified', 'metadata': metadata, 'scope': 'sample_only'}
     except (OSError, RuntimeError, ValueError, asyncio.TimeoutError):
         return {'state': 'sample_unverified', 'metadata': None, 'scope': 'sample_only'}
+
+
+async def needs_flv_avc_compatibility() -> bool:
+    """Older h264_mp4toannexb filters ignore new FLV packet extradata."""
+    version = await _bounded_command(['ffmpeg', '-version'], {}, limit=16384, timeout=5)
+    match = re.match(rb'ffmpeg version n?(\d+)\.', version or b'')
+    # Unknown versions take the conservative path.
+    return not match or int(match[1]) < 7
+
+
+def _avc_parameters(config: bytes) -> tuple[int, bytes]:
+    """Convert the SPS/PPS arrays in an AVCDecoderConfigurationRecord to NALs."""
+    if len(config) < 7 or config[0] != 1:
+        raise ValueError('Missing AVC configuration')
+    width = 1 + (config[4] & 3)
+    if width == 3:
+        raise ValueError('Reserved AVC length width')
+    pos = 5
+    result = bytearray()
+    for kind, mask in ((7, 31), (8, 255)):
+        if pos >= len(config) or not config[pos] & mask:
+            raise ValueError('Missing parameter sets')
+        count = config[pos] & mask
+        pos += 1
+        for _ in range(count):
+            size = int.from_bytes(config[pos:pos+2], 'big')
+            pos += 2
+            if (not size or pos + size > len(config) or size >= 1 << (8 * width)
+                    or config[pos] & 31 != kind):
+                raise ValueError('Invalid parameter set')
+            result.extend(size.to_bytes(width, 'big'))
+            result.extend(config[pos:pos+size])
+            pos += size
+    return width, bytes(result)
+
+
+def flv_avc_chunks(path: Path, expected: MediaIdentity):
+    """Stream FLV with changes to the AVC configuration also sent in-band.
+
+    No decoding, seeking or scratch copy. Keep timestamps, audio and all
+    original packets. Each FLV tag has a 24-bit size. Batch small packets to
+    limit executor round trips. Reject ambiguous framing and keep the source.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or _stamp(opened) != expected:
+            raise ValueError('FLV identity changed')
+        header = stream.read(13)
+        if len(header) != 13 or header[:4] != b'FLV\x01' or header[5:] != b'\0\0\0\x09\0\0\0\0':
+            raise ValueError('Invalid FLV header')
+        batch = bytearray(header)
+        width = None
+        pending = b''
+        while tag := stream.read(11):
+            size = int.from_bytes(tag[1:4], 'big')
+            body = stream.read(size)
+            trailer = stream.read(4)
+            if len(tag) != 11 or len(body) != size or trailer != (size+11).to_bytes(4, 'big'):
+                raise ValueError('Truncated FLV packet')
+            if tag[0] == 9 and len(body) >= 5 and body[0] & 15 == 7:
+                if body[1] == 0:
+                    new_width, params = _avc_parameters(body[5:])
+                    if width is not None:
+                        if new_width != width:
+                            raise ValueError('AVC framing changed')
+                        pending = params
+                    width = new_width
+                elif body[1] == 1 and pending:
+                    size += len(pending)
+                    if size >= 1 << 24:
+                        raise ValueError('FLV packet too large')
+                    tag = tag[:1] + size.to_bytes(3, 'big') + tag[4:]
+                    body = body[:5] + pending + body[5:]
+                    trailer = (size+11).to_bytes(4, 'big')
+                    pending = b''
+            batch.extend(tag)
+            batch.extend(body)
+            batch.extend(trailer)
+            if len(batch) >= 256 * 1024:
+                yield batch
+                batch = bytearray()
+        if _stamp(os.fstat(stream.fileno())) != expected or media_identity(path) != expected:
+            raise ValueError('FLV changed during remux')
+        if batch:
+            yield batch
