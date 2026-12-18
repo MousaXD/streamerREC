@@ -199,9 +199,29 @@ class LocalBackupRepairTests(unittest.IsolatedAsyncioTestCase):
                 destination_identity=identity, metadata=main._backup_metadata(rec), source=media.name)
             rec["backup"] = deepcopy(result["ref"])
             remote_media = destination / rec["backup"]["media"]
+            # A surviving local copy can repair absent media via the usual
+            # immutable path. A backup-only row retains its receipt for review.
+            operation = {"action": "sync", "state": "running"}
+            main.settings["backup_fast_mounted_checks"] = True
+            remote_media.unlink()
+            await main._backup_one(rec, str(destination), "sync", operation_job=operation)
+            self.assertEqual(remote_media.read_bytes(), media.read_bytes())
+            self.assertEqual(rec["backup"]["verification_method"], "size_and_metadata")
+            self.assertNotIn("backup_error", rec)
+            held = media.with_suffix(".held")
+            saved = remote_media.with_suffix(".held")
+            media.rename(held)
+            remote_media.rename(saved)
+            receipt = deepcopy(rec["backup"])
+            with self.assertRaises(BackupOperationError) as missing:
+                await main._backup_one(rec, str(destination), "sync", operation_job=operation)
+            self.assertEqual(missing.exception.code, "media_missing")
+            self.assertEqual(rec["backup"], receipt)
+            self.assertFalse(remote_media.exists())
+            saved.rename(remote_media)
+            main.settings["backup_fast_mounted_checks"] = False
             prior_media = (remote_media.stat().st_ino, remote_media.read_bytes())
             (destination / rec["backup"]["metadata"]).unlink()
-            media.unlink()
             old = deepcopy(rec["backup"])
 
             async def lose_once(op, **kwargs):

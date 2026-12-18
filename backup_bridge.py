@@ -21,6 +21,7 @@ _FAILURES = {
     'destination_io': ('Storage did not complete a backup operation.', True, 'Check storage availability and worker service logs.'),
     'no_space': ('Storage quota or free space prevented the operation.', True, 'Check available space and provider quota without removing the sole copy.'),
     'permission': ('The worker could not access storage for this operation.', False, 'Check authorized mount access and storage permissions.'),
+    'media_missing': ('Video not found at the saved backup path.', True, 'Check the original vault and cloud trash. Keep the receipt and any local copy.'),
     'object_missing': ('A required object was not observed.', True, 'Check both approved media and sidecar paths without assuming deletion.'),
     'metadata_invalid': ('The stored metadata could not be verified.', False, 'Inspect the sidecar and retry explicitly after reconciliation.'),
     'media_unverified': ('The media failed its required evidence check.', False, 'Verify the exact object and receipt; retain existing copies.'),

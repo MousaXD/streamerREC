@@ -1542,7 +1542,12 @@ class BackupWorker:
                 # remote object. A changed mount still invalidates the check.
                 if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
                 return {'verified':md5==ref['metadata_md5'] and len(payload)==ref['metadata_bytes']}
-            media_identity=self.mounted_object_identity(target,ref['media'],ref['bytes'])
+            try:
+                media_identity=self.mounted_object_identity(target,ref['media'],ref['bytes'])
+            except FileNotFoundError:
+                if self.identity(target) != identity:
+                    raise RuntimeError('Destination filesystem changed during backup') from None
+                raise BackupEvidenceError('media_missing', 'Video not found at the saved backup path') from None
             if op=='sync_metadata_fast':
                 stamp=self.mounted_media_stat(target,ref['media'],ref['bytes'],ref.get('remote_mtime_ns'))
                 if media_identity[3]!=stamp: raise RuntimeError('Mounted backup changed during backup')

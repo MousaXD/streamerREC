@@ -2601,6 +2601,8 @@ async def _remux_owned_capture(source, identity, workspace, suffix, threads, *,
                 codec = (await probe_media(source) or {}).get("video_codec")
                 if codec is None:
                     raise OSError("Could not identify Streamlink video codec")
+                if _capture_file_info(source) != info or not _space_available(info[1]):
+                    raise OSError("Remux source changed or free space is insufficient after probe")
                 pipe_avc = (codec == "h264" and source.suffix.lower() == ".flv"
                             and await needs_flv_avc_compatibility())
                 if pipe_avc:
@@ -7119,20 +7121,34 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             # On the same authorized destination (including approved remount),
             # the worker verifies media independently and may reconstruct a
             # missing sidecar. It will not replace a different existing object.
-            proof = await call_backup("sync_metadata_fast" if fast else "sync_metadata", timeout=300,
-                                      ref=candidate,metadata=metadata,proof_identity=True)
-            updated=proof.get("ref")
-            check_owner()
-            if (not _receipt_proof_mode(updated,fast) or not _receipt_metadata_matches(updated,metadata)
-                    or any(updated.get(k)!=candidate.get(k) for k in ("destination","destination_identity","media","md5","bytes","signature"))
-                    or (fast and candidate.get("remote_mtime_ns") is not None and updated["remote_mtime_ns"]!=candidate["remote_mtime_ns"])):
-                raise RuntimeError("Backup receipt changed during metadata synchronization")
-            sync_identity = _worker_proof_identity(proof)
-            await _require_worker_proof(sync_identity)
-            check_owner()
-            publish(updated)
-            await finish_mirrors(updated,sync_identity)
-            return
+            try:
+                proof = await call_backup("sync_metadata_fast" if fast else "sync_metadata", timeout=300,
+                                          ref=candidate, metadata=metadata, proof_identity=True)
+            except BackupOperationError as exc:
+                # Only a locally verified source can re-enter normal immutable
+                # sync. A missing object is never authority to overwrite, move
+                # or delete anything. The worker must recheck both roots, the
+                # current mount, source digest and any existing object's mtime.
+                if exc.code != "media_missing" or not local:
+                    raise
+                check_owner()
+                if pending_sync:
+                    check_sync_admission()
+                    if operation_job.get("state") != "running":
+                        raise RuntimeError("Sync stopped before media repair") from None
+            else:
+                updated=proof.get("ref")
+                check_owner()
+                if (not _receipt_proof_mode(updated,fast) or not _receipt_metadata_matches(updated,metadata)
+                        or any(updated.get(k)!=candidate.get(k) for k in ("destination","destination_identity","media","md5","bytes","signature"))
+                        or (fast and candidate.get("remote_mtime_ns") is not None and updated["remote_mtime_ns"]!=candidate["remote_mtime_ns"])):
+                    raise RuntimeError("Backup receipt changed during metadata synchronization")
+                sync_identity = _worker_proof_identity(proof)
+                await _require_worker_proof(sync_identity)
+                check_owner()
+                publish(updated)
+                await finish_mirrors(updated,sync_identity)
+                return
     if action in ("sync", "evict") and local:
         # An existing receipt must not survive a crashed or failed
         # revalidation as an apparently settled authorization.
