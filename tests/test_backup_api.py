@@ -184,6 +184,42 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
                 main._recover_backup_jobs()
                 self.assertEqual(main._automatic_backup_ready(), state == 'running')
 
+    async def test_sync_now_and_dashboard_share_incremental_queue(self):
+        socket = self.root / 'worker.sock'
+        socket.touch()
+        current = dict(self.rec, backup=self.ref)
+        failed = dict(self.rec, id='failed', backup_error='Offline')
+        fresh = dict(self.rec, id='fresh')
+        review = dict(self.rec, id='review', backup=self.ref, backup_error=main._UNMANAGED_DELETE_PENDING)
+        changed = dict(self.rec, id='changed', backup=self.ref)
+        records = {r['id']: r for r in (current, changed, failed, review, fresh)}
+        with patch.multiple(main, BACKUP_SOCKET=socket, _backup_task=None, _backup_job=None,
+                            recordings=records, _backup_progress={'running':False}), \
+             patch.object(main, 'call_backup', AsyncMock(return_value={})), \
+             patch.object(main, '_start_backup') as start:
+            status = await main.backup_status()
+            self.assertEqual([r['sync_category'] for r in status['recordings']],
+                             ['current', 'update', 'retry', 'review', 'new'])
+            self.assertEqual(main._sync_queue(fresh_only=True), ['fresh'])
+            self.assertEqual((await main.backup_sync())['queued'], 3)
+            start.assert_called_once_with('sync', ['fresh', 'failed', 'changed'])
+            start.reset_mock()
+            with patch.object(main, 'recordings', {'r1': current}):
+                self.assertEqual((await main.backup_sync())['queued'], 0)
+                start.assert_not_called()
+            state_store.write_job(main.STATE_FILE, {'id':'older', 'state':'paused'})
+            main._backup_job = {'id':'newer', 'state':'completed'}
+            self.assertEqual((await main.backup_status())['blocker'], 'review')
+            with self.assertRaises(main.HTTPException):
+                await main.backup_sync()
+            start.assert_not_called()
+
+    async def test_quick_copies_only_skip_sync_in_quick_mode(self):
+        self.assertEqual(main._sync_category(self.rec, 'quick_checked', True), 'current')
+        self.assertEqual(main._sync_category(self.rec, 'quick_checked', False), 'update')
+        self.assertEqual(main._sync_category(self.rec, 'working', True), 'working')
+        self.assertEqual(main._sync_category(dict(self.rec, backup_removal={}), 'unverified', True), 'review')
+
     async def test_restart_replans_automatic_sync_from_live_receipts(self):
         job = self.mounted_sync_job()
         old = {**job['destination_identity'], 'mount_id':11, 'marker':'a'*64}

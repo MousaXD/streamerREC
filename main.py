@@ -7704,23 +7704,61 @@ def _backup_interval_elapsed():
     return time.time() - (last or 0) >= max(5, int(settings.get("backup_interval_minutes", 30))) * 60
 
 
-def _automatic_backup_ready(*, ignore_interval=False):
-    if not _metadata_owner_current() or _maintenance_enabled():
-        return False
-    # The displayed job is only one of potentially several unfinished jobs.
-    # Do not bypass a pending review by completing/cancelling a newer job.
-    pending_states = ("running", "pausing", "cancelling", "paused", "interrupted")
-    if (_backup_job and _backup_job.get("state") in pending_states) or not settings.get("backup_auto") or not settings.get("backup_destination") or not BACKUP_SOCKET.exists() or (_backup_task and not _backup_task.done()):
-        return False
-    if not ignore_interval and not _backup_interval_elapsed():
-        return False
+def _backup_blocker():
+    """Shared scheduler and dashboard gate, including jobs hidden by newer history."""
+    if not _metadata_owner_current():
+        return "metadata"
+    if _maintenance_enabled():
+        return "maintenance"
+    if _backup_task and not _backup_task.done():
+        return "running"
+    if not settings.get("backup_destination"):
+        return "destination"
+    if not BACKUP_SOCKET.exists():
+        return "worker"
+    if _backup_job and _backup_job.get("state") not in ("completed", "cancelled"):
+        return "review"
     try:
-        # A zero terminal-history limit returns only unfinished entries;
-        # unknown journal states also require review rather than automation.
-        return not state_store.jobs(STATE_FILE, limit=0)
+        if state_store.jobs(STATE_FILE, limit=0):
+            return "review"
     except (OSError, ValueError, sqlite3.Error):
-        logger.warning("Backup journal unavailable; automatic backup deferred")
-        return False
+        return "journal"
+    return None
+
+
+def _automatic_backup_ready(*, ignore_interval=False):
+    return bool(settings.get("backup_auto") and (ignore_interval or _backup_interval_elapsed())
+                and not _backup_blocker())
+
+
+def _sync_category(rec, status, fast):
+    """Classify eligible recordings without granting permission to remove anything."""
+    if status == "working":
+        return "working"
+    if _private_capture_indexed(rec) or _removal_unresolved(rec) or _local_path_requires_review(rec):
+        return "review"
+    if status == "pending":
+        return "new"
+    if status in ("verified", "backup_only") or (fast and status == "quick_checked"):
+        return "current"
+    if status in ("outdated", "different_destination", "quick_checked"):
+        return "update"
+    return "retry" if status == "unverified" else "review"
+
+
+def _sync_queue(*, fresh_only=False):
+    """Prioritize first copies over retries and potentially large remount sweeps."""
+    fast = _fast_mounted_backup_enabled()
+    groups = {"new": [], "retry": [], "update": []}
+    for rid, rec in recordings.items():
+        if fresh_only and (rec.get("backup") or rec.get("backup_error")):
+            continue
+        if not _backup_eligible(rec):
+            continue
+        category = _sync_category(rec, _backup_record_status(rec), fast)
+        if category in groups and (not fresh_only or category == "new"):
+            groups[category].append(rid)
+    return [rid for group in groups.values() for rid in group]
 
 
 async def _backup_monitor():
@@ -7748,21 +7786,7 @@ async def _backup_monitor():
                     if candidates:
                         _start_backup("evict",[r["id"] for r in candidates],verified_only=True,automatic_cleanup=True)
                         continue
-            # New media must not wait for a previous job's retry interval.
-            # Failed transfers and existing receipts still use the periodic
-            # sweep, so an unavailable remote cannot cause a tight retry loop.
-            pending = []
-            for rid, rec in recordings.items():
-                # Between periodic sweeps, only newly finished, unbacked media
-                # can qualify. Avoid hashing receipt metadata and stat'ing
-                # every historical file on the frequent discovery tick.
-                if not periodic and (rec.get("backup") or rec.get("backup_error")):
-                    continue
-                if not _backup_eligible(rec) or _private_capture_indexed(rec) or _removal_unresolved(rec):
-                    continue
-                status = _backup_record_status(rec)
-                if status == "pending" or (periodic and status not in ("verified", "backup_only", "working") and (status != "quick_checked" or not _fast_mounted_backup_enabled())):
-                    pending.append(rid)
+            pending = _sync_queue(fresh_only=not periodic)
             if pending:
                 snapshot = _mounted_backup_snapshot()
                 if snapshot[0].startswith("/"):
@@ -7774,7 +7798,7 @@ async def _backup_monitor():
                         continue
                 _start_backup("sync", pending, automatic_sync=True, fresh_only=not periodic)
         except (HTTPException,RuntimeError,OSError):
-            pass
+            logger.warning("Automatic backup deferred", exc_info=True)
 
 
 @app.get("/api/backup/attention")
@@ -7828,7 +7852,8 @@ async def backup_status():
         status = _backup_record_status(rec, local_path=local, metadata=meta)
         ready = (fast_checks and not rec.get("is_favorite")
                  and _quick_removal_evidence(rec, local, status))
-        rows.append({"id": rec.get("id"), "filename": rec.get("filename"), "platform": meta.get("platform"),
+        rows.append({"sync_category": _sync_category(rec, status, fast_checks),
+                     "id": rec.get("id"), "filename": rec.get("filename"), "platform": meta.get("platform"),
                      "account": meta.get("account_display_name"), "username": meta.get("account_username"),
                      "bytes": rec.get("bytes", 0), "status": status, "local_available": bool(local),
                      "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite")),
@@ -7836,7 +7861,9 @@ async def backup_status():
                      "removal_review": _removal_status(rec,local)})
         if status in counts:
             counts[status] += 1
-    return {"destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
+    blocker = _backup_blocker()
+    return {"blocker": blocker or (None if worker_available else "worker"),
+            "destination": settings.get("backup_destination", ""), "auto_sync": bool(settings.get("backup_auto")),
             "persistent_destination": _has_persistent_mount(settings.get("backup_destination_identity")),
             "legacy_nested_destination": settings.get("backup_legacy_nested_destination"),
             "fast_mounted_checks": fast_checks, "catalog_fast_available": catalog_fast_available,
@@ -7976,8 +8003,12 @@ async def backup_settings(req: BackupSettingsRequest):
 @app.post("/api/backup/sync")
 async def backup_sync():
     await _require_persistent_mount_ready()
-    _start_backup("sync")
-    return {"ok": True}
+    if _backup_blocker():
+        raise HTTPException(409, "Refresh backup status and resolve the blocked task before syncing.")
+    pending = _sync_queue()
+    if pending:
+        _start_backup("sync", pending)
+    return {"ok": True, "queued": len(pending)}
 
 
 @app.post("/api/backup/check")

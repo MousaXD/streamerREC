@@ -481,6 +481,28 @@ header nav{gap:4px;min-width:0;margin:0}
 @media(max-width:360px){header nav .nav-btn svg{display:none}.dashboard-status .btn{min-height:36px}.summary-tile{padding:10px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 
+#settingsActions[hidden],#pane-backup [hidden]{display:none!important}
+#pane-backup .backup-overview{padding:20px;display:grid;gap:14px;margin-bottom:12px}
+.backup-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+#backupHeadline{font-size:20px;letter-spacing:-.025em}
+#backupNotice{margin-top:5px;overflow-wrap:anywhere}
+#backupSaved{overflow-wrap:anywhere}
+#backupCounts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+#backupCounts button{font:inherit;color:var(--dim);text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px;cursor:pointer;font-size:12px}
+#backupCounts b{display:block;font-size:21px;color:var(--text);font-variant-numeric:tabular-nums;margin-bottom:4px}
+#backupCounts button[aria-pressed=true],#backupCounts button:hover{border-color:var(--acc);background:var(--acc-dim)}
+#backupSettings .backup-settings{padding:10px 0 0}
+#backupSettings summary,#pane-backup .backup-history summary{cursor:pointer;line-height:1.5}
+.backup-options{border-top:1px solid var(--line);padding-top:12px}
+.backup-options summary{font-weight:600;font-size:14px}
+.backup-options[open]>*+*,#backupCleanupOptions>*+*{margin-top:12px}
+#pane-backup .backup-bulk{padding:0}
+#pane-backup .backup-row-top label>div{min-width:0;overflow-wrap:anywhere}
+#pane-backup .backup-row details{overflow-wrap:anywhere;color:var(--dim);font-size:12px}
+#pane-backup .backup-row summary{cursor:pointer}
+#pane-backup .backup-row details[open] summary{margin-bottom:8px}
+#backupScheduleDraft,#backupHeadline[data-warning=true]{color:var(--warn)}
+@media(max-width:600px){#backupCounts{grid-template-columns:repeat(2,minmax(0,1fr))}#pane-backup .backup-overview{padding:12px}#pane-backup .backup-row-top{flex-wrap:wrap}#pane-backup .backup-filters>*{width:100%;flex:1 1 100%}}
 </style>
 </head>
 <body>
@@ -568,7 +590,7 @@ header nav{gap:4px;min-width:0;margin:0}
         <button data-pane="backup" onclick="openBackup()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 16a5 5 0 012-9 7 7 0 0113 2 4 4 0 01-1 8M12 10v11m-4-7 4-4 4 4"/></svg>Recording backup</button>
         <button data-pane="system" onclick="setPane('system',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9-6-18-3 9H2"/></svg>System</button>
       </div>
-      <div class="set-body"><div class="settings-heading"><p class="eyebrow">WORKSPACE</p><h1>Settings</h1><p class="dashboard-intro">Manage capture preferences and storage.</p></div><div class="sbox" id="settingsActions"><div class="backup-actions"><button class="btn btn-acc" type="button" id="settingsSave" onclick="saveSettings()" disabled>Apply settings changes</button><button class="btn btn-ghost" type="button" id="settingsRefresh" onclick="refreshSettings()" >Reload settings</button></div><p class="helptext" id="settingsNotice" role="status">Load settings to edit saved preferences.</p><p class="helptext">Applies only changed preferences in General, Recording, Network and Cookies. Backup has its own Save destination control.</p></div>
+      <div class="set-body"><div class="settings-heading"><p class="eyebrow">WORKSPACE</p><h1>Settings</h1><p class="dashboard-intro">Manage capture preferences and storage.</p></div><div class="sbox" id="settingsActions"><div class="backup-actions"><button class="btn btn-acc" type="button" id="settingsSave" onclick="saveSettings()" disabled>Apply settings changes</button><button class="btn btn-ghost" type="button" id="settingsRefresh" onclick="refreshSettings()" >Reload settings</button></div><p class="helptext" id="settingsNotice" role="status">Load settings to edit saved preferences.</p><p class="helptext">Applies only changed preferences in General, Recording, Network and Cookies. Save backup changes separately in Recording backup.</p></div>
         <div class="sgroup" id="pane-general">
           <h3>Performance</h3>
           <div class="sbox">
@@ -644,35 +666,57 @@ header nav{gap:4px;min-width:0;margin:0}
           </div>
         </div>
         <div class="sgroup" id="pane-backup" style="display:none">
-          <h3>Recording backup &amp; sync</h3>
-          <p class="helptext">Copy finished recordings and their account identity, dates, viewer history and TikTok like rates. Backups are one-way; deleting a local file never deletes its backup. Nothing uploads until you save a destination and start sync or enable automatic sync.</p>
-          <div class="sbox backup-settings">
+          <h3>Recording backups</h3>
+          <section class="sbox backup-overview" aria-label="Backup summary">
+            <div class="backup-head"><div><strong id="backupHeadline">Checking backups…</strong>
+              <p id="backupNotice" class="helptext" role="status"></p></div>
+              <button class="btn btn-ghost" onclick="loadBackup(false)">Refresh</button></div>
+            <p class="helptext" id="backupSaved"></p>
+            <div id="backupCounts" aria-label="Filter recordings"></div>
+            <div class="backup-actions">
+              <button class="btn btn-acc" id="backupSync" onclick="runBackup('sync')" disabled>Sync changes</button>
+              <button class="btn btn-ghost" id="backupReview" onclick="showBackupHistory()" hidden>Review jobs</button>
+              <button class="btn btn-ghost" id="backupCheck" onclick="runBackup('check')" disabled>Check all backups</button>
+            </div>
+          </section>
+          <div id="backupJob" class="sbox backup-job-panel" hidden></div>
+          <details class="sbox backup-history" id="backupSettings"><summary>Backup settings</summary>
+          <div class="backup-settings">
             <div class="fg"><label for="backupRemote">Backup destination</label><select id="backupRemote" onchange="chooseBackupDestination(this.value)"><option value="">Choose a destination</option><option value="custom">Custom folder…</option></select></div>
             <div id="backupLocation" class="backup-location"><div class="backup-location-info"><b id="backupLocationName">No destination selected</b><span id="backupLocationPath" class="helptext">Choose Google Drive or browse a folder on the host.</span></div><button class="btn btn-ghost" id="backupBrowse" onclick="openBackupFolder()" hidden>Browse folders</button></div>
             <p class="helptext" id="backupLocationHint">An isolated StreamRec subfolder is created in the selected destination.</p>
-            <div class="backup-actions"><button class="btn btn-ghost" id="backupAddMirror" onclick="addBackupMirror()" disabled>Use selected destination as a secondary copy</button></div>
+            <label class="srow"><span class="lbl"><b>Back up automatically</b><span>Check for new recordings every 30 seconds. Backup cleanup is a separate setting.</span></span><input type="checkbox" id="backupAuto" onchange="renderBackupRows()"></label>
+            <label class="srow" id="backupQuickOption"><span class="lbl"><b>Save bandwidth with quick checks</b><span>Check size, date and metadata instead of downloading the video again. This cannot detect every corruption or confirm a cloud upload.</span></span><input type="checkbox" id="backupFastChecks" onchange="renderBackupRows()"></label>
+            <details class="backup-options"><summary>Retry interval and additional copies</summary>
+              <div class="fg"><label for="backupInterval">Retry failed copies and check for changes every (minutes)</label><input type="number" id="backupInterval" min="5" max="1440" step="1" value="30" oninput="renderBackupSchedule()"></div>
+              <p id="backupScheduleState" class="helptext" role="status"></p>
+              <p class="helptext">To add another copy, choose a different destination above, then add it here.</p>
+              <div class="backup-actions"><button class="btn btn-ghost" id="backupAddMirror" onclick="addBackupMirror()" disabled>Use selected destination as a secondary copy</button></div>
             <div id="backupMirrors" class="backup-rows"></div>
-            <div class="srow"><div class="lbl"><b>Automatic sync</b><span>New recordings are picked up within 30 seconds of finalization when the worker is ready. Local cleanup is a separate opt-in policy.</span></div><input type="checkbox" id="backupAuto" onchange="renderBackupSchedule()"></div>
-            <div class="fg"><label for="backupInterval">Retry and reconciliation interval (minutes)</label><input type="number" id="backupInterval" min="5" max="1440" step="1" value="30" oninput="renderBackupSchedule()"></div><div class="backup-row" id="backupSchedule"><b>Saved automatic sync policy</b><p id="backupScheduleState" class="helptext" role="status">Load backup status to view the saved policy.</p><p id="backupScheduleDraft" class="helptext" role="status"></p><p class="helptext">New recordings do not wait for the saved interval. Failed transfers, changes to existing backups and cleanup are checked periodically. Work may be deferred by maintenance, unfinished jobs or worker availability. There is no guaranteed next upload time.</p></div>
-            <div class="srow"><div class="lbl"><b>Bandwidth-saving mounted backups</b><span>Check file size, timestamps and small metadata receipts without reading remote video contents. Remote backup checks use this method while enabled. Local recordings are still checksummed before reuse or removal. Manual local removal is available for current quick-checked copies after you confirm cloud sync. Automatic cleanup and full-check catalog recovery remain disabled. Compatible workers support metadata-only catalog recovery.</span></div><input type="checkbox" id="backupFastChecks" onchange="renderBackupRows()"></div>
-            <div class="srow"><div class="lbl"><b>Automatic verified local cleanup</b><span>Opt-in: only direct cloud storage, low disk space, fresh verification and non-favorite older recordings. Mounted folders are excluded.</span></div><input type="checkbox" id="backupCleanup"></div>
-            <div class="fg"><label for="backupKeepDays">Keep recordings locally for at least (days)</label><input type="number" id="backupKeepDays" min="0" max="3650" value="7"></div>
+              <label class="helptext"><input type="checkbox" id="backupAlerts" onchange="setBackupAlerts(this.checked)"> Show backup completion and error notifications while the dashboard is open</label>
+            </details>
+            <details class="backup-options"><summary>Local storage and automatic cleanup</summary>
+              <p id="backupCleanupReason" class="helptext"></p>
+              <div id="backupCleanupOptions">
+                <label class="srow"><span class="lbl"><b>Free space automatically</b><span>Remove the oldest eligible local copies first. StreamRec checks each backup again and keeps favorites.</span></span><input type="checkbox" id="backupCleanup" onchange="renderBackupRows()"></label>
+                <div class="fg"><label for="backupKeepDays">Keep recordings locally for at least (days)</label><input type="number" id="backupKeepDays" oninput="renderBackupSchedule()" min="0" max="3650" value="7"></div>
             <div class="backup-actions"><button class="btn btn-ghost" onclick="previewBackupCleanup()">Preview cleanup plan</button><span id="backupCleanupPlan" class="helptext"></span></div>
-            <div class="backup-actions"><button class="btn btn-acc" id="backupSave" onclick="saveBackup()">Save destination</button><button class="btn btn-ghost" id="backupSync" onclick="runBackup('sync')">Sync now</button><button class="btn btn-ghost" id="backupCheck" onclick="runBackup('check')">Check all backups</button><button class="btn btn-ghost" onclick="reloadSavedBackupSettings()">Refresh</button></div>
-          </div>
-          <p id="backupNotice" class="helptext" role="status" aria-live="polite">Loading backup status…</p>
-          <div id="backupJob" class="sbox backup-job-panel" hidden></div>
-          <div id="backupCounts" class="stats-grid"></div>
-          <div class="sbox backup-bulk">
+              </div>
+            </details>
+            <p id="backupScheduleDraft" class="helptext" role="status"></p>
+            <div class="backup-actions"><button class="btn btn-acc" id="backupSave" onclick="saveBackup()">Save settings</button><button class="btn btn-ghost" onclick="reloadSavedBackupSettings()">Discard changes</button></div>
+          </div></details>
+          <details class="sbox backup-history" id="backupHistory" ontoggle="if(this.open)loadBackupHistory()"><summary>Backup job history</summary><div id="backupHistoryRows" class="backup-rows"></div></details>
+          <details class="sbox backup-history" id="backupCatalog" ontoggle="if(this.open)loadBackupCatalog(0)"><summary>Find missing recordings in backup storage</summary><p class="helptext">Find recordings missing from this index. Recovery imports backup-only metadata after the checks required by the saved verification mode; no existing recording is overwritten.</p><div class="backup-actions"><label id="backupCatalogScopeLabel" hidden>Catalog destination <select id="backupCatalogScope" class="sel" onchange="changeBackupCatalogScope()"><option value="root">Saved root</option><option value="legacy">Approved historical nested destination</option></select></label><button class="btn btn-ghost" id="backupCatalogScan" onclick="loadBackupCatalog(0)" disabled>Scan destination</button><button class="btn btn-ghost" id="backupRecover" onclick="recoverBackupCatalog()" disabled>Recover missing on this page</button><button class="btn btn-ghost" id="backupCatalogNext" onclick="loadBackupCatalog(backupCatalogData?.next_offset)" disabled>Next page</button></div><p id="backupCatalogNotice" class="helptext" role="status"></p><div id="backupCatalogRows" class="backup-rows"></div></details>
+          <h3>Recordings</h3>
+          <div class="backup-actions backup-filters"><input aria-label="Search backup recordings" id="backupSearch" placeholder="Search account or filename…" oninput="renderBackupRows()"><select aria-label="Filter by backup status" id="backupFilter" onchange="renderBackupRows()"><option value="">All recordings</option><option value="queue">Waiting to sync</option><option value="attention">Needs review or retry</option><option value="current">Up to date</option><option value="removable">Can free space</option><option value="pending">Not backed up</option><option value="verified">Verified</option><option value="backup_only">Backup only</option><option value="quick_checked">Quick checked (not fully verified)</option><option value="unverified">Unverified copies</option><option value="outdated">Changes pending</option><option value="different_destination">Different destination</option></select></div>
+          <div class="backup-bulk">
             <div class="backup-actions"><button class="btn btn-ghost" onclick="selectBackupVisible()">Select all matching</button><button class="btn btn-ghost" id="backupSelectRemovable" onclick="selectBackupVerified()">Select matching verified (not favorites)</button><button class="btn btn-ghost" onclick="clearBackupSelection()">Clear</button><span id="backupSelection" class="helptext" role="status">0 selected</span></div>
-            <div class="backup-actions"><button class="btn btn-ghost" id="backupBulkSync" onclick="runBackupBulk('sync')">Back up selected</button><button class="btn btn-ghost" id="backupBulkCheck" onclick="runBackupBulk('check')">Verify selected</button><button class="btn btn-ghost" id="backupBulkRestore" onclick="runBackupBulk('restore')">Restore selected</button><button class="btn btn-ghost" id="backupBulkEvict" onclick="runBackupBulk('evict')">Remove verified local copies</button></div>
-            <p class="helptext">Bulk removal rechecks each copy and protects favorites. Restore, verification and removal skip ineligible selected recordings. In bandwidth-saving mode, only current quick-checked non-favorite local copies can be removed. Confirm Google Drive has finished uploading before removal; file size and timestamps cannot prove cloud durability.</p>
+            <div id="backupSelectedActions" class="backup-actions" hidden><button class="btn btn-ghost" id="backupBulkSync" onclick="runBackupBulk('sync')">Back up selected</button><button class="btn btn-ghost" id="backupBulkCheck" onclick="runBackupBulk('check')">Verify selected</button><button class="btn btn-ghost" id="backupBulkRestore" onclick="runBackupBulk('restore')">Restore selected</button><button class="btn btn-ghost" id="backupBulkEvict" onclick="runBackupBulk('evict')">Remove verified local copies</button></div>
+            <p id="backupRemovalHint" class="helptext" hidden></p>
           </div>
-          <details class="sbox backup-history" id="backupCatalog" ontoggle="if(this.open)loadBackupCatalog(0)"><summary>Recover library from backup storage</summary><p class="helptext">Find recordings missing from this index. Recovery imports backup-only metadata after the checks required by the saved verification mode; no existing recording is overwritten.</p><div class="backup-actions"><label id="backupCatalogScopeLabel" hidden>Catalog destination <select id="backupCatalogScope" class="sel" onchange="changeBackupCatalogScope()"><option value="root">Saved root</option><option value="legacy">Approved historical nested destination</option></select></label><button class="btn btn-ghost" id="backupCatalogScan" onclick="loadBackupCatalog(0)" disabled>Scan destination</button><button class="btn btn-ghost" id="backupRecover" onclick="recoverBackupCatalog()" disabled>Recover missing on this page</button><button class="btn btn-ghost" id="backupCatalogNext" onclick="loadBackupCatalog(backupCatalogData?.next_offset)" disabled>Next page</button></div><p id="backupCatalogNotice" class="helptext" role="status"></p><div id="backupCatalogRows" class="backup-rows"></div></details>
-          <label class="helptext"><input type="checkbox" id="backupAlerts" onchange="setBackupAlerts(this.checked)"> Show backup completion and error notifications while the dashboard is open</label><details class="sbox backup-history" id="backupHistory" ontoggle="if(this.open)loadBackupHistory()"><summary>Backup job history</summary><div id="backupHistoryRows" class="backup-rows"></div></details>
-          <div class="backup-actions backup-filters"><input aria-label="Search backup recordings" id="backupSearch" placeholder="Search account or filename…" oninput="renderBackupRows()"><select aria-label="Filter by backup status" id="backupFilter" onchange="renderBackupRows()"><option value="">All statuses</option><option value="pending">Not backed up</option><option value="verified">Verified</option><option value="backup_only">Backup only</option><option value="quick_checked">Quick checked (not fully verified)</option><option value="unverified">Needs attention</option><option value="outdated">Changes pending</option><option value="different_destination">Different destination</option></select></div>
           <div id="backupRows" class="backup-rows"></div>
-          <nav id="backupPages" class="library-pages" aria-label="Backup recording pages" hidden><button class="btn btn-ghost" id="backupPrev" onclick="changeBackupPage(-1)">Previous</button><span id="backupPageInfo" role="status"></span><button class="btn btn-ghost" id="backupNext" onclick="changeBackupPage(1)">Next</button></nav>
+            <nav id="backupPages" class="library-pages" aria-label="Backup recording pages" hidden><button class="btn btn-ghost" id="backupPrev" onclick="changeBackupPage(-1)">Previous</button><span id="backupPageInfo" role="status"></span><button class="btn btn-ghost" id="backupNext" onclick="changeBackupPage(1)">Next</button></nav>
           <dialog id="backupFolderDialog" class="backup-folder-dialog" aria-labelledby="backupFolderTitle">
             <div class="folder-head"><div><h2 id="backupFolderTitle">Choose a backup folder</h2><p class="helptext">Browse folders and mounted drives on the StreamRec host.</p></div><button class="btn btn-ghost" onclick="closeBackupFolder()" aria-label="Close folder picker">✕</button></div>
             <div class="folder-toolbar"><button class="btn btn-ghost" id="folderUp" onclick="browseBackupFolder(backupFolderData?.parent??null)" disabled>↑ Up</button><button class="btn btn-ghost" onclick="browseBackupFolder(null)">Locations</button><label class="folder-hidden-toggle"><input type="checkbox" id="folderShowHidden" onchange="toggleBackupHidden()"> Show hidden folders</label><span id="folderPath" aria-live="polite">Locations</span></div>
@@ -902,7 +946,9 @@ function switchView(v){
   if(v==='settings')loadSettingsUI();
   if(v==='recordings')openLibraryRoot();
 }
-function setPane(p,btn){document.querySelectorAll('.set-nav button').forEach(b=>b.classList.remove('active'));btn?.classList.add('active');document.querySelectorAll('.sgroup').forEach(g=>g.style.display='none');$('pane-'+p).style.display='block'}
+function setPane(p,btn){
+  $('settingsActions').hidden=p==='backup';
+  document.querySelectorAll('.set-nav button').forEach(b=>b.classList.remove('active'));btn?.classList.add('active');document.querySelectorAll('.sgroup').forEach(g=>g.style.display='none');$('pane-'+p).style.display='block'}
 function tgl(el){if(el.disabled)return;el.classList.toggle('on');el.setAttribute('aria-checked',String(el.classList.contains('on')));renderSettingsActions()}
 const swOn=id=>$(id)?.classList.toggle('on',true);
 
@@ -1837,47 +1883,123 @@ async function uploadPlatform(platform,inp){const f=inp.files[0];if(!f)return;co
 async function disconnectAccount(platform){if(!confirm('Remove this stored platform session? Existing recording sessions may need to be stopped first.'))return;try{await api(`/api/platform-accounts/${platform}`,{method:'DELETE'});closePair();loadPlatformAccounts();toast('Session removed')}catch(e){toast(e.message,true)}}
 
 /* Recording backup */
-function backupLabel(s){return ({pending:'Not backed up',verified:'Verified copy',backup_only:'Backup only',quick_checked:'Quick checked (size / metadata)',unverified:'Verification failed',outdated:'Changes pending',different_destination:'Different destination',working:'Working…',missing_media:'No local media'})[s]||'Not checked'}
+function backupLabel(s){return ({pending:'Not backed up',verified:'Verified copy',backup_only:'Backup only',quick_checked:'Quick checked (size / metadata)',unverified:'Needs attention',outdated:'Changes pending',different_destination:'Different destination',working:'Working…',missing_media:'No local media'})[s]||'Not checked'}
 function backupTime(t){return t?new Date(t*1000).toLocaleString():'Never'}
 function backupRemoteName(remote){return remote.toLowerCase()==='gdrive:'?'Google Drive':remote.replace(/:$/,'')}
 function backupDestinationKind(value){return !value?'':value.startsWith('/')?'custom':value.split(':')[0]+':'}
-function renderBackupSchedule(){
-  const d=backupData,minutes=d?.interval_minutes,valid=Number.isSafeInteger(minutes)&&minutes>=5&&minutes<=1440;
-  let state='Saved automatic sync policy unavailable.';
-  if(d){
-    const parts=[d.auto_sync===true?'Automatic sync enabled':d.auto_sync===false?'Automatic sync disabled':'Automatic sync setting unknown'];
-    if(valid)parts.push('Saved interval: '+minutes+' min');
-    if(backupStale)parts.unshift('Last received status');
-    else if(d.auto_sync===true){
-      if(!d.destination)parts.push('No saved destination');
-      if(d.fast_mounted_checks)parts.push('Bandwidth-saving checks enabled for automatic and manual checks');
-      if(d.persistent_destination)parts.push('Persistent Cryptomator vault identity saved; reconnects automatically after restart');
-      if(d.legacy_nested_destination?.destination)parts.push('Existing nested backups retained in place; new recordings use the parent folder');
-      if(d.worker_available===false)parts.push('Backup worker unavailable');
-      if(maintenanceData?.enabled===true)parts.push(maintenanceFailed?'Last reported drain enabled':'Deferred by maintenance drain');
-      if(d.progress?.running||['running','pausing','cancelling','paused','interrupted'].includes(d.job?.state))parts.push('Waiting for unfinished backup work');
-      const finished=d.progress?.last_finished;
-      if(Number.isFinite(finished)&&finished>0)parts.push('Last job finished: '+backupTime(finished));
-      else parts.push('No last completion time reported');
-      const periodic=d.progress&&'last_periodic_finished' in d.progress?d.progress.last_periodic_finished:finished;
-      if(Number.isFinite(periodic)&&periodic>0&&valid&&d.destination&&d.worker_available===true&&!d.progress?.running)parts.push('Retry/reconciliation threshold: '+backupTime(periodic+minutes*60)+' (not a scheduled start)');
-    }
-    state=parts.join(' · ');
-  }
-  statusNotice('backupScheduleState',state);
-  const draftMinutes=Number($('backupInterval').value),draftValid=$('backupInterval').value!==''&&Number.isSafeInteger(draftMinutes)&&draftMinutes>=5&&draftMinutes<=1440;
-  const draftChanged=!!d&&($('backupAuto').checked!==d.auto_sync||!valid||draftMinutes!==minutes);
-  statusNotice('backupScheduleDraft',!d?'':!draftValid?'Enter a whole number from 5 to 1440 minutes.':draftChanged?'Unsaved schedule: '+($('backupAuto').checked?'automatic sync enabled, retry/reconciliation every '+draftMinutes+' min':'automatic sync disabled')+'. Save destination to apply.':'');
+function backupPolicyDirty(){
+  const d=backupData;
+  return !!d&&($('backupAuto').checked!==!!d.auto_sync || Number($('backupInterval').value)!==(d.interval_minutes??30)
+    || $('backupCleanup').checked!==!!d.auto_cleanup || Number($('backupKeepDays').value)!==(d.keep_local_days??7));
 }
-function backupSettingsDirty(){return $('backupFastChecks').checked!==!!backupData?.fast_mounted_checks||backupDraft!==(backupData?.destination||'')||JSON.stringify(backupMirrorDraft)!==JSON.stringify((backupData?.mirrors||[]).map(m=>m.destination))}
+function backupSettingsDirty(){
+  return $('backupFastChecks').checked!==!!backupData?.fast_mounted_checks||backupDraft!==(backupData?.destination||'')||
+    JSON.stringify(backupMirrorDraft)!==JSON.stringify((backupData?.mirrors||[]).map(m=>m.destination));
+}
+function renderBackupSchedule(){
+  const d=backupData,minutes=d?.interval_minutes??30;
+  const parts=[d?.auto_sync?'Automatic sync enabled':'Automatic sync disabled','Saved interval: '+minutes+' min'];
+  if(backupStale)parts.unshift('Last received status');
+  else if(maintenanceData?.enabled)parts.push('Deferred by maintenance');
+  const finished=d?.progress&&'last_periodic_finished' in d.progress?d.progress.last_periodic_finished:d?.progress?.last_finished;
+  if(d?.auto_sync&&finished)parts.push('Retry window opens '+backupTime(finished+minutes*60)+' (not a scheduled start)');
+  statusNotice('backupScheduleState',d?parts.join(' · '):'');
+  const value=Number($('backupInterval').value);
+  statusNotice('backupScheduleDraft',!d?'':!Number.isInteger(value)||value<5||value>1440?'Enter a whole number from 5 to 1440 minutes.':
+    backupPolicyDirty()?'Unsaved schedule or cleanup changes. Save settings to apply.':backupSettingsDirty()?'Unsaved destination or check method.':'');
+}
+function backupGroup(r){
+  if(r.sync_category)return r.sync_category;
+  if(r.publication_required||r.removal_review)return 'review';
+  return ({pending:'new',outdated:'update',different_destination:'update',unverified:'retry',working:'working'})[r.status]||'current';
+}
+function backupMatches(r,filter){
+  const group=backupGroup(r);
+  switch(filter){
+    case '':return true;
+    case 'queue':return ['new','update','retry'].includes(group);
+    case 'attention':return group==='review'||group==='retry';
+    case 'current':return group==='current';
+    case 'removable':return backupCanRemove(r);
+    case 'backup_only':return backupCanRestore(r);
+    default:return r.status===filter;
+  }
+}
+function showBackupHistory(){
+  const history=$('backupHistory');
+  if(history.open)loadBackupHistory();else history.open=true;
+  history.scrollIntoView({block:'nearest'});
+}
+function renderBackupOverview(d,unsaved){
+  const rows=d.recordings||[],p=d.progress;
+  const count=filter=>rows.reduce((n,r)=>n+Number(backupMatches(r,filter)),0);
+  const queued=count('queue'),attention=count('attention');
+  const mount=$('backupDestinationAlert').hidden?'':$('backupDestinationAlertText').textContent;
+  const blocker=d.blocker||(p.running?'running':!d.destination?'destination':!d.worker_available?'worker':mount?'mount':'');
+  const messages={
+    destination:['Choose a backup destination','Open Backup settings and choose where to keep your recordings.'],
+    metadata:['Backup paused','StreamRec cannot safely save recording changes. Check the storage errors in Operations.'],
+    maintenance:['Maintenance in progress','Automatic backups will wait until maintenance ends.'],
+    worker:['Backup service offline','Start the backup worker on the recorder and refresh.'],
+    mount:['Waiting for backup storage',mount],
+    review:['A job needs your decision','Review paused or interrupted jobs. Resume or cancel the remaining work to unblock automatic sync.'],
+    journal:['Cannot read backup history','Check the recorder disk and job history before retrying.'],
+    running:[backupAction(d.job?.action||p.action)+' in progress','Processing '+(p.done||0)+' of '+(p.total||0)+' recordings.']
+  };
+  let [title,note]=messages[blocker]||[
+    queued?queued+' recording'+(queued===1?'':'s')+' waiting to sync':attention?'Recordings need review':rows.length?'Backups up to date':'Waiting for finished recordings',
+    !d.auto_sync?'Automatic backup is off. Sync changes manually or turn it on in settings.':
+    queued?'New recordings go first. Retries and updates run every '+(d.interval_minutes??30)+' minutes.':'Checking for new recordings every 30 seconds.'
+  ];
+  if(backupStale){title='Status unavailable';note='Showing the last received status. Refresh to enable actions.'}
+  else if(unsaved)note+=' Save or discard destination changes before syncing.';
+  if(!backupStale&&!blocker&&attention)note+=' Choose Needs attention to see why.';
+  if(!backupStale&&!blocker&&d.fast_mounted_checks)note+=' Quick checks do not confirm cloud uploads.';
+  $('backupHeadline').textContent=title;
+  $('backupHeadline').dataset.warning=String(backupStale||!!blocker&&blocker!=='running'||!!attention);
+  statusNotice('backupNotice',note);
+  $('backupSaved').textContent=d.destination?[d.destination,d.auto_sync?'Automatic':'Manual',d.fast_mounted_checks?'Quick checks':'Full checks',d.auto_cleanup?'Cleanup on':'Backup cleanup off'].join(' · '):'';
+  $('backupReview').hidden=backupStale||blocker!=='review';
+  $('backupSync').disabled=!!blocker||backupStale||unsaved||!queued;
+  $('backupSync').textContent=queued?'Sync changes ('+queued+')':'Sync changes';
+  $('backupCheck').disabled=!!blocker||backupStale||unsaved||!rows.some(r=>!r.publication_required&&r.backup);
+  const counts=$('backupCounts');
+  for(const [filter,label] of [['current','Up to date'],['queue','Waiting to sync'],['attention','Needs attention'],['backup_only','Backup only']]){
+    let button=counts.querySelector('[data-filter="'+filter+'"]');
+    if(!button){
+      button=document.createElement('button');button.dataset.filter=filter;
+      button.append(document.createElement('b'),label);
+      button.onclick=()=>{
+        $('backupFilter').value=$('backupFilter').value===filter?'':filter;
+        $('backupSearch').value='';renderBackupRows();
+        $('backupFilter').scrollIntoView({block:'nearest'});
+      };
+      counts.append(button);
+    }
+    button.firstChild.textContent=count(filter);
+    button.setAttribute('aria-pressed',String($('backupFilter').value===filter));
+  }
+}
+function backupAction(action){
+  return ({sync:'Backup',check:'Verification',restore:'Restore',recover:'Library recovery',evict:'Local removal'})[action]||'Backup';
+}
 function renderBackupMirrors(){
   const box=$('backupMirrors');box.replaceChildren();
   const label=document.createElement('p');label.className='helptext';label.textContent=backupMirrorDraft.length?'Secondary copies (verified before local removal)':'No secondary destinations selected.';box.append(label);
   for(const destination of backupMirrorDraft){const row=document.createElement('div');row.className='backup-location';const text=document.createElement('span');text.className='helptext';text.textContent=destination;const b=document.createElement('button');b.className='btn btn-ghost';b.textContent='Remove from sync';b.disabled=!!backupData?.progress.running;b.onclick=()=>{backupMirrorDraft=backupMirrorDraft.filter(v=>v!==destination);renderBackupRows()};row.append(text,b);box.append(row)}
   $('backupAddMirror').disabled=!backupData?.destination||!backupDraft||backupDraft===backupData.destination||backupMirrorDraft.includes(backupDraft)||backupMirrorDraft.length>=4||!!backupData?.progress.running;
-  const allowed=backupData?.destination_kind==='direct_cloud'&&backupDraft===backupData.destination&&Number(backupData?.reserve_bytes||0)>0;
+  $('backupQuickOption').hidden=!backupDraft?.startsWith('/');
+  const allowed=$('backupAuto').checked&&backupData?.destination_kind==='direct_cloud'&&backupDraft===backupData.destination&&Number(backupData?.reserve_bytes||0)>0;
   $('backupFastChecks').disabled=!backupDraft?.startsWith('/')||!!backupMirrorDraft.length||!!backupData?.progress.running;
   if(!backupDraft?.startsWith('/')||backupMirrorDraft.length)$('backupFastChecks').checked=false;
+  $('backupCleanupOptions').hidden=!allowed;
+  $('backupCleanupReason').textContent=backupDraft?.startsWith('/')?
+    'Automatic cleanup is unavailable for folders. StreamRec cannot confirm cloud uploads. To free space manually, filter by Can free space and review the local copies.':
+    !backupDraft?'Choose a destination first.':backupDraft!==backupData?.destination?'Save the destination to check whether cleanup is available.':
+    backupData.destination_kind!=='direct_cloud'?'Automatic cleanup requires a direct cloud destination.':
+    !$('backupAuto').checked?'Turn on automatic backup to use cleanup.':
+    !backupData.reserve_bytes?'Set a minimum free space reserve in Settings first.':
+    'Cleanup only runs below '+fmtB(backupData.reserve_bytes)+' free. The preview uses your saved settings.';
   $('backupCleanup').disabled=!allowed||!!backupData?.progress.running;
   if(!allowed)$('backupCleanup').checked=false;
 }
@@ -1955,33 +2077,35 @@ async function browseBackupFolder(path){
   }catch(e){if(request===backupFolderRequest&&$('backupFolderDialog').open){$('folderList').textContent='Could not open folder: '+e.message;$('folderInfo').textContent='Select Locations to start again.'}}
 }
 function selectBackupFolder(){if(!backupFolderData?.selectable||!backupFolderData.path)return;backupDraft=backupFolderData.path;closeBackupFolder();renderBackupDestination();if(backupData)renderBackupRows()}
-function openBackup(id){switchView('settings');setPane('backup',document.querySelector('[data-pane="backup"]'));if(id)backupSelected.clear();$('backupSearch').value=id||'';$('backupFilter').value='';backupPage=0;renderBackupRows();return loadBackup(true)}
-function reloadSavedBackupSettings(){if(backupData&&backupSettingsDirty()&&!confirm('Discard unsaved backup settings and reload the saved destination?'))return;return loadBackup(true)}
+function openBackup(id){const keepDraft=backupData&&(backupSettingsDirty()||backupPolicyDirty());switchView('settings');setPane('backup',document.querySelector('[data-pane="backup"]'));if(id)backupSelected.clear();if(keepDraft)$('backupSettings').open=true;$('backupSearch').value=id||'';$('backupFilter').value='';backupPage=0;renderBackupRows();return loadBackup(!keepDraft)}
+function reloadSavedBackupSettings(){if(backupData&&(backupSettingsDirty()||backupPolicyDirty())&&!confirm('Discard unsaved backup settings and reload the saved destination?'))return;return loadBackup(true)}
 function invalidateBackupLoad(){backupGeneration++;backupController?.abort();backupController=null;backupLoading=false}
 async function loadBackup(initial,poll=false){
   if(acc.exists&&!acc.authed||backupCatalogSettingsSaving||poll&&backupLoading)return;
   initial=!!initial||!backupData;
   invalidateBackupLoad();const generation=backupGeneration,controller=new AbortController();backupController=controller;backupLoading=true;
   try{const d=await api('/api/backup',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});if(generation!==backupGeneration)return;backupData=d;backupStale=false;
-    if(initial){backupDraft=d.destination||'';backupMirrorDraft=(d.mirrors||[]).map(m=>m.destination);$('backupAuto').checked=d.auto_sync;$('backupInterval').value=d.interval_minutes||30;$('backupCleanup').checked=!!d.auto_cleanup;$('backupFastChecks').checked=!!d.fast_mounted_checks;$('backupKeepDays').value=d.keep_local_days??7;}
-    renderBackupDestination();
+    if(initial){$('backupSettings').open=!d.destination;$('backupCleanupPlan').textContent='';backupDraft=d.destination||'';backupMirrorDraft=(d.mirrors||[]).map(m=>m.destination);$('backupAuto').checked=d.auto_sync;$('backupInterval').value=d.interval_minutes||30;$('backupCleanup').checked=!!d.auto_cleanup;$('backupFastChecks').checked=!!d.fast_mounted_checks;$('backupKeepDays').value=d.keep_local_days??7;}
     renderBackupRows();
     if(initial){try{const x=await api('/api/backup/destinations',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(20000)])});if(generation!==backupGeneration)return;backupRemotes=x.remotes||[];renderBackupDestination();}catch(e){if(generation===backupGeneration)$('backupNotice').textContent+=' · '+e.message}}
   }catch(e){if(generation===backupGeneration){backupStale=true;renderBackupRows()}}finally{if(generation===backupGeneration){backupController=null;backupLoading=false}}
 }
-function backupVisibleRows(){const query=$('backupSearch').value.toLowerCase(),filter=$('backupFilter').value;return (backupData?.recordings||[]).filter(r=>(!filter||(filter==='backup_only'?backupCanRestore(r):r.status===filter))&&(!query||[r.id,r.account,r.username,r.platform,r.filename].join(' ').toLowerCase().includes(query)))}
+function backupVisibleRows(){const query=$('backupSearch').value.toLowerCase(),filter=$('backupFilter').value;return (backupData?.recordings||[]).filter(r=>backupMatches(r,filter)&&(!query||[r.id,r.account,r.username,r.platform,r.filename].join(' ').toLowerCase().includes(query)))}
 function changeBackupPage(delta){backupPage=Math.max(0,backupPage+delta);renderBackupRows();$('backupRows').scrollIntoView({block:'start'});if($(delta>0?'backupNext':'backupPrev').disabled)$(delta>0?'backupPrev':'backupNext').focus({preventScroll:true})}
 function backupPageRows(rows){const key=JSON.stringify([$('backupSearch').value,$('backupFilter').value]);if(key!==backupFilterKey){backupFilterKey=key;backupPage=0}const pages=Math.max(1,Math.ceil(rows.length/LIBRARY_PAGE_SIZE));backupPage=Math.min(backupPage,pages-1);const start=backupPage*LIBRARY_PAGE_SIZE,end=Math.min(start+LIBRARY_PAGE_SIZE,rows.length);$('backupPages').hidden=pages===1;$('backupPrev').disabled=backupPage===0;$('backupNext').disabled=backupPage===pages-1;const info=rows.length?`${start+1}–${end} of ${rows.length} matching · Page ${backupPage+1}/${pages}`:'';if($('backupPageInfo').textContent!==info)$('backupPageInfo').textContent=info;return rows.slice(start,end)}
 function backupMutationAllowed(){if(backupStale||!backupData||backupCatalogSettingsSaving){toast('Refresh backup status or wait for the settings save before starting an action.',true);return false}return true}
 function selectBackupVisible(){for(const r of backupVisibleRows())backupSelected.add(r.id);renderBackupRows()}
 function backupCanRemove(r){return !!(!r.publication_required&&r.local_available&&r.backup&&!r.favorite&&(backupData?.fast_mounted_checks?r.quick_removal_ready:r.status==='verified'))}
 function backupCanRestore(r){return !!(!r.publication_required&&!r.local_available&&r.backup)}
-function backupBulkRows(action,rows){return rows.filter(r=>!r.publication_required&&(action==='evict'?backupCanRemove(r):action==='restore'?backupCanRestore(r):action==='check'?!!r.backup:action==='sync'))}
+function backupBulkRows(action,rows){return rows.filter(r=>!r.publication_required&&(action==='evict'?backupCanRemove(r):action==='restore'?backupCanRestore(r):action==='check'?!!r.backup:action==='sync'&&backupGroup(r)!=='review'))}
 function backupBulkAllowed(action,rows){return !!(backupData&&!backupStale&&backupData.worker_available&&!backupData.progress.running&&rows.length&&rows.length<=1000&&(!['sync','evict'].includes(action)||backupData.destination)&&(action!=='sync'||!backupSettingsDirty()))}
 function selectBackupVerified(){backupSelected=new Set(backupVisibleRows().filter(backupCanRemove).map(r=>r.id));renderBackupRows()}
 function clearBackupSelection(){backupSelected.clear();renderBackupRows()}
 function updateBackupSelection(){
   const rows=(backupData?.recordings||[]).filter(r=>backupSelected.has(r.id)),removable=backupBulkRows('evict',rows),restorable=backupBulkRows('restore',rows),checkable=backupBulkRows('check',rows),skipped=rows.length-removable.length,hidden=rows.length-backupVisibleRows().filter(r=>backupSelected.has(r.id)).length;
+  $('backupSelectedActions').hidden=!rows.length;
+  statusNotice('backupRemovalHint',!removable.length?'':backupData?.fast_mounted_checks?
+    'Confirm cloud upload completion before removing local files. Quick checks cannot prove upload completion.':'Removing local files checks each copy again and keeps favorites.');
   const privateCount=rows.filter(r=>r.publication_required).length;
   const summary=rows.length+' selected across pages'+(hidden?' ('+hidden+' outside current filter)':'')+' · '+fmtB(rows.reduce((n,r)=>n+(r.local_available?r.bytes||0:0),0))+' local'+(rows.length?' · '+restorable.length+' restorable · '+checkable.length+' checkable · '+removable.length+' removable ('+fmtB(removable.reduce((n,r)=>n+(r.bytes||0),0))+')'+(skipped?' · '+skipped+' skipped for removal':''):'')+(privateCount?' · '+privateCount+' require publication in Operations first':'')+(rows.length>1000?' · Each job supports at most 1000 eligible recordings.':'');
   if($('backupSelection').textContent!==summary)$('backupSelection').textContent=summary;
@@ -1998,7 +2122,7 @@ async function runBackupBulk(action){
 }
 function renderBackupJob(job,p){
   const box=$('backupJob');box.hidden=!job;box.replaceChildren();if(!job)return;
-  const heading=document.createElement('b');heading.textContent=job.action+' · '+job.state;box.append(heading);
+  const heading=document.createElement('b');heading.textContent=backupAction(job.action)+' · '+job.state;box.append(heading);
   const total=job.total??p.total,done=job.done;const progress=document.createElement('progress');progress.className='backup-progress';progress.setAttribute('aria-label','Files processed');if(Number.isFinite(total)&&total>0){progress.max=total;if(Number.isFinite(done)&&done>=0)progress.value=Math.min(done,total)}box.append(progress);
   const info=document.createElement('p');info.className='helptext';info.textContent=(done??'—')+' / '+(total??'—')+' processed · '+(job.succeeded??'—')+' successful · '+Object.keys(job.failed||{}).length+' failed · '+(Number.isFinite(job.processed_bytes)?fmtB(job.processed_bytes):'—')+' / '+(Number.isFinite(job.total_bytes)?fmtB(job.total_bytes):'—')+' media';box.append(info);
   const transfer=p.transfer;
@@ -2013,41 +2137,109 @@ function renderBackupJob(job,p){
   if(job.current_file){const file=document.createElement('p');file.className='helptext';file.textContent='Current: '+job.current_file;box.append(file)}
   if(job.error){const err=document.createElement('p');err.className='error-note';err.textContent=job.error;box.append(err)}
   const actions=document.createElement('div');actions.className='backup-actions';box.append(actions);
-  for(const action of job.state==='running'?['pause','cancel']:['paused','interrupted'].includes(job.state)?['resume','cancel']:[]){const b=document.createElement('button');b.className='btn btn-ghost';b.textContent=action==='pause'?'Pause after current file':action==='cancel'?'Cancel remaining':'Resume remaining';b.disabled=backupStale;b.onclick=()=>controlBackupJob(job.id,action);actions.append(b)}
+  for(const action of job.state==='running'?['pause','cancel']:['paused','interrupted'].includes(job.state)?['resume','cancel']:[]){const b=document.createElement('button');b.className='btn btn-ghost';b.textContent=action==='pause'?'Pause after current file':action==='cancel'?'Cancel remaining':'Resume remaining';b.disabled=backupStale;b.onclick=()=>controlBackupJob(job,action);actions.append(b)}
   if(['pausing','cancelling'].includes(job.state)){const text=document.createElement('p');text.className='helptext';text.textContent='Finishing the current file safely…';box.append(text)}
 }
-async function controlBackupJob(id,action){if(!backupMutationAllowed())return;if(action==='cancel'&&!confirm('Cancel remaining files? Completed copies will be kept.'))return;if(action==='resume'&&!confirm('Resume remaining files of this job, including any previously approved local removal?'))return;try{await api('/api/backup/jobs/'+id+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});await loadBackup(false);if($('backupHistory').open)loadBackupHistory()}catch(e){toast(e.message,true)}}
-async function loadBackupHistory(){const box=$('backupHistoryRows');try{const d=await api('/api/backup/jobs');box.replaceChildren();for(const j of d.jobs||[]){const row=document.createElement('div');row.className='backup-row';const title=document.createElement('b');title.textContent=j.action+' · '+j.state+' · '+backupTime(j.started_at);const detail=document.createElement('small');detail.textContent=(j.succeeded||0)+' succeeded · '+Object.keys(j.failed||{}).length+' failed · '+(j.done||0)+' / '+(j.total||0)+' processed';row.append(title,detail);if(['paused','interrupted'].includes(j.state)){const b=document.createElement('button');b.className='btn btn-ghost';b.textContent='Resume';b.disabled=!!backupData?.progress.running;b.onclick=()=>controlBackupJob(j.id,'resume');row.append(b)}box.append(row)}if(!box.children.length)box.textContent='No recorded backup jobs yet.'}catch(e){box.textContent='Could not load job history: '+e.message}}
+async function controlBackupJob(job,action){
+  if(!backupMutationAllowed())return;
+  if(action==='cancel'&&!confirm('Cancel remaining work? Completed copies will stay in place.'))return;
+  if(action==='resume'){
+    const question=job.action==='evict'?'Resume removing the previously approved local files?':
+      'Resume '+backupAction(job.action).toLowerCase()+' for the remaining recordings?';
+    if(!confirm(question))return;
+  }
+  try{
+    await api('/api/backup/jobs/'+encodeURIComponent(job.id)+'/control',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})
+    });
+    await loadBackup(false);
+    if($('backupHistory').open)loadBackupHistory();
+  }catch(e){toast(e.message,true)}
+}
+async function loadBackupHistory(){
+  const box=$('backupHistoryRows'),generation=authGeneration;
+  try{
+    const d=await api('/api/backup/jobs');
+    if(generation!==authGeneration)return;
+    box.replaceChildren();
+    const needsReview=j=>['paused','interrupted'].includes(j.state);
+    for(const j of (d.jobs||[]).sort((a,b)=>Number(needsReview(b))-Number(needsReview(a)))){
+      const row=document.createElement('div');row.className='backup-row';
+      const title=document.createElement('b');
+      title.textContent=backupAction(j.action)+' · '+j.state+' · '+backupTime(j.started_at);
+      const detail=document.createElement('small');
+      detail.textContent=(j.succeeded||0)+' succeeded · '+Object.keys(j.failed||{}).length+' failed · '+(j.done||0)+' / '+(j.total||0)+' processed';
+      row.append(title,detail);
+      if(j.error){const reason=document.createElement('small');reason.textContent=j.error;row.append(reason)}
+      if(needsReview(j)){
+        const controls=document.createElement('div');controls.className='backup-actions';
+        for(const action of ['resume','cancel']){
+          const b=document.createElement('button');b.className='btn btn-ghost';
+          b.textContent=action==='resume'?'Resume':'Cancel remaining';
+          b.disabled=!!backupData?.progress.running||backupStale;
+          b.onclick=()=>controlBackupJob(j,action);controls.append(b);
+        }
+        row.append(controls);
+      }
+      box.append(row);
+    }
+    if(!box.children.length)box.textContent='No recorded backup jobs yet.';
+  }catch(e){if(generation===authGeneration)box.textContent='Could not load job history: '+e.message}
+}
 function renderBackupRows(){
-  renderBackupSchedule();if(!backupData){$('backupNotice').textContent=acc.exists&&!acc.authed?'Sign in to view backup status.':'Backup status unavailable. Refresh to load it.';for(const id of ['backupSave','backupSync','backupCheck','backupBulkSync','backupBulkCheck','backupBulkRestore','backupBulkEvict','backupRecover'])$(id).disabled=true;updateBackupSelection();renderBackupCatalog();return}const d=backupData,p=d.progress,c=d.counts;
-  renderBackupDestination();$('backupCheck').textContent=d.fast_mounted_checks?'Quick check all backups':'Check all backups';$('backupBulkCheck').textContent=d.fast_mounted_checks?'Quick check selected':'Verify selected';$('backupSelectRemovable').textContent=d.fast_mounted_checks?'Select matching removable (not favorites)':'Select matching verified (not favorites)';$('backupBulkEvict').textContent=d.fast_mounted_checks?'Remove quick-checked local copies':'Remove verified local copies';const unsaved=backupSettingsDirty();$('backupSave').disabled=$('backupSave').disabled||backupStale;$('backupSync').disabled=backupStale||p.running||!d.worker_available||!d.destination||unsaved||!(d.recordings||[]).some(r=>!r.publication_required);$('backupCheck').disabled=backupStale||p.running||!d.worker_available||!(d.recordings||[]).some(r=>!r.publication_required&&r.backup);
-  const notice=(backupStale?'Refresh failed — last received backup status (actions disabled). ':'')+(d.worker_available?'Host backup worker connected.':'Host backup worker unavailable.')+' '+(d.destination?'Destination: '+d.destination:'No destination saved.')+' '+(p.running?`${p.action}: ${p.done}/${p.total} processed…`:`Last job: ${backupTime(p.last_finished)}`)+(unsaved?' · Unsaved settings are not applied. Refresh to reload saved settings; removal uses the saved destination.':'')+(p.error?' · '+p.error:'')+(d.excluded?' · '+d.excluded+' index entries have no eligible media (including failed/active recordings).':'');if($('backupNotice').textContent!==notice)$('backupNotice').textContent=notice;
-  $('backupCounts').innerHTML=[[c.verified+c.backup_only,'Verified / backup only'],[c.quick_checked??0,'Quick checked'],[c.pending+c.different_destination+(c.outdated||0),'Need sync'],[c.unverified,'Need attention'],[c.working??0,'Working']].map(([n,l])=>`<div class="stat-box"><b>${Number.isFinite(n)?n:'—'}</b><span>${l}</span></div>`).join('');
+  renderBackupSchedule();if(!backupData){$('backupNotice').textContent=acc.exists&&!acc.authed?'Sign in to view backup status.':'Backup status unavailable. Refresh to load it.';for(const id of ['backupSave','backupSync','backupCheck','backupBulkSync','backupBulkCheck','backupBulkRestore','backupBulkEvict','backupRecover'])$(id).disabled=true;updateBackupSelection();renderBackupCatalog();return}const d=backupData,p=d.progress;
+  renderBackupDestination();$('backupCheck').textContent=d.fast_mounted_checks?'Quick check all backups':'Check all backups';$('backupBulkCheck').textContent=d.fast_mounted_checks?'Quick check selected':'Verify selected';$('backupSelectRemovable').textContent=d.fast_mounted_checks?'Select matching removable (not favorites)':'Select matching verified (not favorites)';$('backupBulkEvict').textContent=d.fast_mounted_checks?'Remove quick-checked local copies':'Remove verified local copies';renderBackupOverview(d,backupSettingsDirty());
   const matching=backupVisibleRows(),ids=new Set((d.recordings||[]).map(r=>r.id));backupSelected=new Set([...backupSelected].filter(id=>ids.has(id)));const rows=backupPageRows(matching);updateBackupSelection();renderBackupJob(d.job,p);
   const box=$('backupRows'),active=document.activeElement,focusedRow=box.contains(active)?active.closest('.backup-row'):null,focusedId=focusedRow?.dataset.recordingId,focusedAction=focusedRow?active.dataset.action:null;
+  const expanded=new Set([...box.querySelectorAll('details[open]')].map(el=>el.closest('.backup-row').dataset.recordingId));
   box.replaceChildren();
-  if(!rows.length){$('backupRows').textContent='No eligible recordings match.';return}
+  if(!rows.length){
+    $('backupRows').textContent=d.recordings?.length?'No recordings match these filters.':'Finished recordings will appear here.';
+    return;
+  }
   for(const r of rows){const row=document.createElement('div');row.className='backup-row';row.dataset.recordingId=r.id;
     row.innerHTML=`<div class="backup-row-top"><div><b>${esc(r.account||r.username||'Unknown account')} · ${esc(r.platform||'Unknown')}</b><small>${esc(r.filename||r.id)} · ${fmtB(r.bytes)} · ${r.publication_required?'Private staged media':r.local_available?'Local file available':'No local file'}${r.favorite?' · Favorite':''}</small></div><span class="backup-tag ${esc(r.status)}">${r.publication_required?'Publication required':esc(backupLabel(r.status))}</span></div>${r.backup?`<small class="backup-status-text">${esc(r.backup.destination)} · ${esc(r.backup.media)}<br>Last full verification: ${esc(backupTime(r.backup.verified_at))}${r.backup.quick_checked_at?' - Quick checked: '+esc(backupTime(r.backup.quick_checked_at)):''}</small>`:''}${r.publication_required?'<small class="helptext">Publish staged capture in Operations first.</small>':''}${r.error?`<small class="error-note">${esc(r.error)}</small>`:''}<div class="backup-actions"></div>`;
+    if(backupGroup(r)==='review'&&!r.publication_required){
+      const note=document.createElement('small');note.className='error-note';
+      note.textContent='Automatic sync is on hold for this file. Review the previous storage action in Operations.';
+      row.append(note);
+    }
+    const proof=row.querySelector('.backup-status-text');
+    if(proof){
+      const details=document.createElement('details'),summary=document.createElement('summary');
+      summary.textContent='Copy details';summary.dataset.action='details';details.open=expanded.has(String(r.id));
+      proof.replaceWith(details);details.append(summary,proof);
+    }
     const header=row.querySelector('.backup-row-top'),name=header.firstElementChild,selectLabel=document.createElement('label'),check=document.createElement('input');check.type='checkbox';check.dataset.action='select';check.checked=backupSelected.has(r.id);check.setAttribute('aria-label','Select '+(r.filename||r.id));check.onchange=()=>{if(check.checked)backupSelected.add(r.id);else backupSelected.delete(r.id);updateBackupSelection()};selectLabel.append(check,name);header.prepend(selectLabel);
     const actions=row.querySelector('.backup-actions');
     function button(label,op){const b=document.createElement('button');b.className='btn btn-ghost';b.textContent=label;b.dataset.action=op;b.setAttribute('aria-label',label+' — '+(r.filename||r.id));b.disabled=!backupRecordAllowed(r,op);b.onclick=()=>backupRecord(r.id,op);actions.append(b)}
-    if(r.local_available){button('Back up', 'sync');button(d.fast_mounted_checks?'Remove quick-checked local copy':'Back up & remove local', 'evict')}else if(r.backup){button('Sync metadata / migrate','sync');button('Restore local file','restore')}
+    if(r.local_available){button(backupGroup(r)==='retry'?'Retry backup':r.backup?'Update backup':'Back up', 'sync');button(d.fast_mounted_checks?'Remove quick-checked local copy':'Back up & remove local', 'evict')}else if(r.backup){button('Update backup','sync');button('Restore local file','restore')}
     if(r.copies?.length){const detail=document.createElement('small');detail.textContent=r.copies.length+' additional saved receipt(s): '+r.copies.map(c=>c.destination).join(' · ');row.append(detail)}
     box.append(row);
     if(r.id===focusedId&&focusedAction){const target=[...row.querySelectorAll('[data-action]')].find(el=>el.dataset.action===focusedAction);(target&&!target.disabled?target:check).focus({preventScroll:true})}
   }
 }
 async function saveBackup(){
-  if(!backupMutationAllowed())return;
+  if(!backupMutationAllowed()||$('backupSave').disabled)return;
   const destination=backupDraft,auto=$('backupAuto').checked,cleanup=$('backupCleanup').checked,interval=Number($('backupInterval').value);
   if($('backupInterval').value===''||!Number.isSafeInteger(interval)||interval<5||interval>1440){renderBackupSchedule();return toast('Enter a whole sync interval from 5 to 1440 minutes.',true)}
-  if(auto&&!confirm('Enable automatic uploads to the selected primary and secondary destinations?'))return;
+  if(!$('backupKeepDays').value||!$('backupKeepDays').checkValidity())return toast('Enter 0 to 3650 days to keep local copies.',true);
+  if(auto&&!destination)return toast('Choose where to back up your recordings first.',true);
+  if(auto&&(!backupData.auto_sync||backupSettingsDirty())&&!confirm('Automatically back up recordings to '+[destination,...backupMirrorDraft].join(', ')+'?'))return;
   if(cleanup&&!confirm('Enable automatic local removal of verified non-favorite recordings older than the selected age, only when free space drops below the reserve?'))return;
-  const generation=authGeneration;invalidateBackupLoad();backupAttentionEpoch++;backupCatalogSettingsSaving=true;resetBackupCatalog();renderBackupCatalog();try{const saved=await api('/api/backup/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({destination,mirrors:backupMirrorDraft,auto_sync:auto,interval_minutes:interval,auto_cleanup:cleanup,keep_local_days:Number($('backupKeepDays').value),confirm_cleanup:cleanup,fast_mounted_checks:$('backupFastChecks').checked})});if(generation!==authGeneration)return;backupData=saved;backupStale=false;backupDraft=backupData.destination||'';backupMirrorDraft=(backupData.mirrors||[]).map(m=>m.destination);$('backupCleanup').checked=!!backupData.auto_cleanup;$('backupFastChecks').checked=!!backupData.fast_mounted_checks;$('backupAuto').checked=backupData.auto_sync===true;$('backupInterval').value=backupData.interval_minutes??interval;renderBackupRows();toast('Backup settings saved')}catch(e){if(generation===authGeneration){backupStale=true;renderBackupRows();toast(e.message,true)}}finally{if(generation===authGeneration){backupCatalogSettingsSaving=false;renderBackupCatalog();backupAttentionAt=0;pollBackupAttention()}}
+  const generation=authGeneration;
+  invalidateBackupLoad();backupAttentionEpoch++;backupCatalogSettingsSaving=true;
+  resetBackupCatalog();renderBackupCatalog();
+  try{
+    const saved=await api('/api/backup/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({destination,mirrors:backupMirrorDraft,auto_sync:auto,interval_minutes:interval,auto_cleanup:cleanup,keep_local_days:Number($('backupKeepDays').value),confirm_cleanup:cleanup,fast_mounted_checks:$('backupFastChecks').checked})});
+    if(generation!==authGeneration)return;
+    backupData=saved;backupStale=false;backupDraft=backupData.destination||'';
+    backupMirrorDraft=(backupData.mirrors||[]).map(m=>m.destination);$('backupCleanup').checked=!!backupData.auto_cleanup;$('backupFastChecks').checked=!!backupData.fast_mounted_checks;$('backupAuto').checked=backupData.auto_sync===true;$('backupInterval').value=backupData.interval_minutes??interval;$('backupKeepDays').value=saved.keep_local_days??7;$('backupCleanupPlan').textContent='';$('backupSettings').open=false;renderBackupRows();$('backupHeadline').scrollIntoView({block:'start'});toast('Backup settings saved')}catch(e){if(generation===authGeneration){backupStale=true;renderBackupRows();toast(e.message,true)}}finally{if(generation===authGeneration){backupCatalogSettingsSaving=false;renderBackupCatalog();backupAttentionAt=0;pollBackupAttention()}}
 }
-async function runBackup(action){if(!backupMutationAllowed())return;if(action==='sync'&&!confirm('Copy finished recordings and metadata to the saved destination?'))return;try{await api('/api/backup/'+action,{method:'POST'});toast(action==='sync'?'Sync started':'Verification started');await loadBackup(false)}catch(e){toast(e.message,true)}}
-function backupRecordAllowed(r,action){return !!(r&&!r.publication_required&&backupData&&!backupStale&&backupData.worker_available&&!backupData.progress.running&&(action==='sync'?backupData.destination&&!backupSettingsDirty():action==='evict'?backupData.destination&&r.local_available&&(!backupData.fast_mounted_checks||backupCanRemove(r)):action==='restore'&&backupCanRestore(r)))}
+async function runBackup(action){if(!backupMutationAllowed())return;if($(action==='sync'?'backupSync':'backupCheck').disabled)return;
+  if(action==='sync'&&!confirm('Back up new recordings, retry failed copies and update changed files at '+backupData.destination+'? Local files will stay in place.'))return;
+  try{const result=await api('/api/backup/'+action,{method:'POST'});toast(action==='sync'?(result.queued===0?'Already up to date':'Sync started'):'Verification started');await loadBackup(false)}catch(e){toast(e.message,true)}}
+function backupRecordAllowed(r,action){return !!(r&&!r.publication_required&&backupData&&!backupStale&&backupData.worker_available&&!backupData.progress.running&&(action==='sync'?backupGroup(r)!=='review'&&backupData.destination&&!backupSettingsDirty():action==='evict'?backupData.destination&&r.local_available&&(!backupData.fast_mounted_checks||backupCanRemove(r)):action==='restore'&&backupCanRestore(r)))}
 async function backupRecord(id,action){if(!backupMutationAllowed())return;const r=(backupData.recordings||[]).find(r=>r.id===id);if(!backupRecordAllowed(r,action))return;const quick=action==='evict'&&!!backupData.fast_mounted_checks;if(action==='evict'&&!confirm((quick?'Remove ONLY the local file after verifying its local checksum and remote size, timestamp and metadata? No remote video download. Confirm Google Drive has finished uploading it. This check cannot prove cloud durability or detect all corruption. The library entry remains.':'Back up and verify both the media and metadata, then remove ONLY the local file? Mounted storage does not prove cloud sync. The account and analytics will remain in your library.')+(r.favorite?' This recording is a favorite; this explicit removal will still remove its local file.':'')+' Saved destination: '+backupData.destination+'. Unsaved settings are not applied.'))return;if(action==='sync'&&!confirm('Copy this recording and metadata to the saved destination: '+backupData.destination+'?'))return;try{await api(`/api/backup/${encodeURIComponent(id)}/${action}${quick?'?confirm_mounted_remove=true':''}`,{method:'POST'});toast('Backup job started');await loadBackup(false);if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 function renderPlayerBackup(d,id){
   const panel=$('playerBackup');panel.hidden=!d.backup||d.local_available!==false;panel.textContent='';if(panel.hidden)return;
@@ -2149,7 +2341,7 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;resetBackupAttention();closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
+function clearAccountViews(){authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;resetBackupAttention();closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;$('backupSaved').textContent='';$('backupHeadline').textContent='Sign in to view backups';$('backupReview').hidden=true;$('backupCleanupPlan').textContent='';backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}
@@ -2168,6 +2360,7 @@ async function pollBackupAttention(){
     const message=typeof d.error==='string'?d.error:'';
     const el=$('backupDestinationAlertText');if(el.textContent!==message){el.textContent=message;if(message)toast(message,true)}
     $('backupDestinationAlert').hidden=!message;
+    if(backupData&&$('pane-backup').style.display!=='none')renderBackupOverview(backupData,backupSettingsDirty());
   }catch{}finally{backupAttentionPolling=false}
 }
 function setBackupAlerts(enabled){backupAlertSeen=null;backupAlertAt=0;if(enabled)pollBackupAlerts()}
