@@ -38,3 +38,7 @@
 **/.agent-worktrees
 .deployment-snapshots
 **/.deployment-snapshots
+!operations_runtime.py
+!capture_policy.py
+!dashboard_updates.py
+!storage_insights.py

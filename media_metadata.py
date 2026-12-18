@@ -7,12 +7,19 @@ import os
 import re
 import stat
 import sys
+from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 
 
 MAX_PROBE_BYTES = 128 * 1024
 PROBE_TIMEOUT = 20
 MAX_DURATION = 100 * 365 * 86400
+MAX_THUMBNAIL_BYTES = 256 * 1024
+THUMBNAIL_TIMEOUT = 12
+MEDIA_FORMATS = 'mov,matroska,webm,mpegts,flv,mp3,aac,ogg,wav'
+VIDEO_FORMATS = 'mov,matroska,webm,mpegts,flv'
+MediaIdentity = tuple[int, int, int, int, int]
 _FIELDS = frozenset({'duration_seconds', 'width', 'height', 'video_codec',
                      'audio_codec', 'fps', 'bitrate_bps', 'container'})
 _SLUG = re.compile(r'[a-z0-9][a-z0-9_]{0,47}', re.ASCII)
@@ -105,77 +112,236 @@ def _parse_probe(payload):
     return result or None
 
 
-async def probe_media(path: Path) -> dict | None:
-    """Probe a stable, regular local file; limit protocols, demuxers, time and output."""
-    proc = None
+def _stamp(info: os.stat_result) -> MediaIdentity:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def media_identity(path: Path) -> MediaIdentity:
+    """Observe a positive, regular pathname (not a checksum)."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        raise ValueError('Local media unavailable')
+    return _stamp(info)
+
+
+@contextmanager
+def _local_media_input(path: Path, expected: MediaIdentity):
+    """Expose a path compatible with FFmpeg, bound to a descriptor on Linux."""
+    local = path.resolve(strict=True)
+    if media_identity(local) != expected or media_identity(path) != expected:
+        raise ValueError('Local media changed')
     fd = None
-    def signature(info):
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     try:
-        path = Path(path)
-        before = path.lstat()
-        if not stat.S_ISREG(before.st_mode) or not before.st_size:
-            return None
-        local = path.resolve(strict=True)
-        if signature(local.lstat()) != signature(before):
-            return None
-        # On Linux, give FFprobe only the already-opened regular file. This
-        # prevents it from reopening a replaced path or following a new link.
-        # Other hosts still use a resolved path and pre/post identity checks.
-        input_path = str(local)
-        subprocess_options = {}
         if sys.platform.startswith('linux') and Path('/proc/self/fd').is_dir():
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             opened = os.fstat(fd)
-            if not stat.S_ISREG(opened.st_mode) or signature(opened) != signature(before):
-                return None
-            input_path = f'/proc/self/fd/{fd}'
-            subprocess_options['pass_fds'] = (fd,)
-        proc = await asyncio.create_subprocess_exec(
-            'ffprobe', '-hide_banner', '-v', 'error',
-            '-protocol_whitelist', 'file',
-            '-format_whitelist', 'mov,matroska,webm,mpegts,flv,mp3,aac,ogg,wav',
-            '-show_entries', 'format=format_name,duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate:stream_disposition=attached_pic',
-            '-of', 'json', '-i', input_path,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, **subprocess_options,
-        )
+            if not stat.S_ISREG(opened.st_mode) or _stamp(opened) != expected:
+                raise ValueError('Local media changed')
+            yield f'/proc/self/fd/{fd}', {'pass_fds': (fd,)}
+        else:
+            # Other hosts retain the resolved path and check identity before
+            # and after the subprocess; no descriptor-passing guarantee.
+            yield str(local), {}
+        if media_identity(path) != expected or (fd is not None and _stamp(os.fstat(fd)) != expected):
+            raise ValueError('Local media changed')
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+async def _drain_after_kill(proc) -> None:
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        # The remaining pipe buffer is finite after kill. Always drain it so
+        # the child can be reaped even after an output-limit failure.
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=3)
+        except (OSError, ProcessLookupError, asyncio.TimeoutError):
+            pass
+
+
+async def _await_owned(task):
+    """Drain an acquisition/reaping task even under repeated cancellation."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    return task, cancelled
+
+
+async def _bounded_command(argv: list[str], options: dict, *, limit: int, timeout: float) -> bytes | None:
+    proc = None
+    launch = asyncio.create_task(asyncio.create_subprocess_exec(
+        *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, **options,
+    ))
+    try:
+        launch, cancelled = await _await_owned(launch)
+        if cancelled:
+            if not launch.cancelled() and launch.exception() is None:
+                proc = launch.result()
+            raise asyncio.CancelledError
+        proc = launch.result()
 
         async def read_output():
             data = bytearray()
             while True:
-                chunk = await proc.stdout.read(min(8192, MAX_PROBE_BYTES + 1 - len(data)))
+                chunk = await proc.stdout.read(min(8192, limit + 1 - len(data)))
                 if not chunk:
                     break
                 data.extend(chunk)
-                if len(data) > MAX_PROBE_BYTES:
-                    raise ValueError('Media probe output exceeds limit')
+                if len(data) > limit:
+                    raise ValueError('Media tool output exceeds limit')
             await proc.wait()
-            return data
+            return bytes(data)
 
-        data = await asyncio.wait_for(read_output(), timeout=PROBE_TIMEOUT)
-        if proc.returncode != 0:
-            return None
-        after = path.lstat()
-        # atime can change during a probe. File identity/content indicators may not.
-        if signature(before) != signature(after) or not stat.S_ISREG(after.st_mode):
-            return None
-        if fd is not None and signature(os.fstat(fd)) != signature(before):
-            return None
-        return _parse_probe(json.loads(data))
-    except (OSError, RuntimeError, ValueError, TypeError, OverflowError, asyncio.TimeoutError):
-        return None
+        data = await asyncio.wait_for(read_output(), timeout=timeout)
+        return data if proc.returncode == 0 else None
     finally:
         if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            # After kill the remaining pipe buffer is finite. Drain it so the
-            # child can be reaped even after an output-limit failure.
-            try:
-                await asyncio.wait_for(proc.communicate(), timeout=3)
-            except (OSError, ProcessLookupError, asyncio.TimeoutError):
-                pass
-        if fd is not None:
-            os.close(fd)
+            reap, cancelled = await _await_owned(asyncio.create_task(_drain_after_kill(proc)))
+            reap.result()
+            if cancelled:
+                raise asyncio.CancelledError
+
+
+async def probe_media(path: Path) -> dict | None:
+    """Probe a stable, regular local file; bound protocols, time and output."""
+    try:
+        path = Path(path)
+        with _local_media_input(path, media_identity(path)) as (input_path, options):
+            data = await _bounded_command([
+                'ffprobe', '-hide_banner', '-v', 'error',
+                '-protocol_whitelist', 'file', '-format_whitelist', MEDIA_FORMATS,
+                '-show_entries', 'format=format_name,duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate:stream_disposition=attached_pic',
+                '-of', 'json', '-i', input_path,
+            ], options, limit=MAX_PROBE_BYTES, timeout=PROBE_TIMEOUT)
+        return _parse_probe(json.loads(data)) if data is not None else None
+    except (OSError, RuntimeError, ValueError, TypeError, OverflowError, asyncio.TimeoutError):
+        return None
+
+
+async def _thumbnail(path: Path, identity: MediaIdentity, offset: int) -> bytes | None:
+    try:
+        with _local_media_input(path, identity) as (input_path, options):
+            data = await _bounded_command([
+                'ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file',
+                '-format_whitelist', VIDEO_FORMATS, '-threads', '1', '-ss', str(offset),
+                '-i', input_path, '-map', '0:V:0', '-frames:v', '1', '-filter_threads', '1',
+                '-vf', 'scale=320:320:force_original_aspect_ratio=decrease',
+                '-threads', '1', '-c:v', 'mjpeg', '-q:v', '5', '-f', 'image2pipe', 'pipe:1',
+            ], options, limit=MAX_THUMBNAIL_BYTES, timeout=THUMBNAIL_TIMEOUT)
+        if data and data.startswith(b'\xff\xd8') and data.endswith(b'\xff\xd9'):
+            return data
+    except (OSError, RuntimeError, ValueError, asyncio.TimeoutError):
+        pass
+    return None
+
+
+class ThumbnailBusy(RuntimeError):
+    pass
+
+
+class ThumbnailCache:
+    """Bound the decoder, queue, response memory and duplicate in-flight work."""
+
+    def __init__(self, max_entries: int = 64, max_bytes: int = 4 * 1024**2, max_pending: int = 8):
+        if min(max_entries, max_bytes, max_pending) <= 0:
+            raise ValueError('Positive cache limits required')
+        self._max_entries, self._max_bytes, self._max_pending = max_entries, max_bytes, max_pending
+        self._cache = OrderedDict()
+        self._size = 0
+        self._pending = {}
+        self._lock = asyncio.Lock()
+        self._loop = None
+
+    def _finished(self, key, task):
+        if self._pending.get(key) is task:
+            del self._pending[key]
+        if not task.cancelled():
+            task.exception()  # consume detached failures after a client timeout
+
+    async def _fill(self, key):
+        path, identity, offset = key
+        try:
+            await asyncio.wait_for(self._lock.acquire(), timeout=2)
+        except asyncio.TimeoutError:
+            raise ThumbnailBusy('Thumbnail generator busy') from None
+        try:
+            data = await _thumbnail(path, identity, offset)
+            if data and len(data) <= self._max_bytes:
+                self._cache[key] = data
+                self._size += len(data)
+                while len(self._cache) > self._max_entries or self._size > self._max_bytes:
+                    _, value = self._cache.popitem(last=False)
+                    self._size -= len(value)
+            return data
+        finally:
+            self._lock.release()
+
+    async def get(self, path: Path, identity: MediaIdentity, offset: int = 0) -> bytes | None:
+        if type(offset) is not int or not 0 <= offset < MAX_DURATION:
+            raise ValueError('Invalid thumbnail offset')
+        path = Path(path)
+        if media_identity(path) != identity:
+            return None
+        key = path, identity, offset
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            if self._pending:
+                raise ThumbnailBusy('Thumbnail generator busy')
+            self._lock = asyncio.Lock()
+            self._loop = loop
+        task = self._pending.get(key)
+        if task is None:
+            if len(self._pending) >= self._max_pending:
+                raise ThumbnailBusy('Thumbnail generator busy')
+            task = asyncio.create_task(self._fill(key))
+            self._pending[key] = task
+            task.add_done_callback(lambda done: self._finished(key, done))
+        # Client disconnects never cancel another request's shared frame.
+        # Pending jobs still finish within the finite queue/time/output bounds.
+        data = await asyncio.shield(task)
+        return data if media_identity(path) == identity else None
+
+
+async def validate_media_sample(path: Path, *, at: int = 0) -> dict:
+    """Read-only A/V decode of at most three seconds; not a whole-file check."""
+    if type(at) is not int or not 0 <= at < MAX_DURATION:
+        raise ValueError("Invalid media sample timestamp")
+    path = Path(path)
+    try:
+        identity = media_identity(path)
+        metadata = await probe_media(path)
+        if (not metadata or media_identity(path) != identity
+                or not (metadata.get('video_codec') or metadata.get('audio_codec'))):
+            return {'state': 'probe_unavailable', 'metadata': None}
+        if at and metadata.get('duration_seconds') is not None and at >= metadata['duration_seconds']:
+            return {'state': 'sample_outside_duration', 'metadata': metadata}
+        # FFmpeg's progress formatter is stable and tiny for a bounded sample.
+        # A zero-packet exit is not success (e.g. seek past an unknown duration).
+        with _local_media_input(path, identity) as (input_path, options):
+            progress = await _bounded_command([
+                'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist', 'file',
+                '-format_whitelist', MEDIA_FORMATS, '-threads', '1', '-ss', str(at),
+                '-i', input_path, '-map', '0:V:0?', '-map', '0:a:0?', '-t', '3',
+                '-filter_threads', '1', '-threads', '1', '-progress', 'pipe:1', '-nostats',
+                '-f', 'null', '-',
+            ], options, limit=32 * 1024, timeout=15)
+        if progress is not None:
+            timestamps = re.findall(rb'^out_time_us=([0-9]{1,18})\r?$', progress, re.MULTILINE)
+            if any(int(value) > 0 for value in timestamps):
+                return {'state': 'sample_decoded', 'metadata': metadata, 'scope': 'sample_only'}
+        return {'state': 'sample_unverified', 'metadata': metadata, 'scope': 'sample_only'}
+    except (OSError, RuntimeError, ValueError, asyncio.TimeoutError):
+        return {'state': 'sample_unverified', 'metadata': None, 'scope': 'sample_only'}

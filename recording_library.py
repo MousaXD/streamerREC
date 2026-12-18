@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
 from itertools import chain
 import json
 import math
 import re
+import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -128,6 +130,44 @@ def _fallback_name(url: str, default: str) -> str:
         return default
 
 
+def new_capture_outcomes():
+    """Counts, not guessed lost broadcasts. Computed from existing rows only."""
+    return {"terminal_started": 0, "completed_with_media": 0, "error_with_media": 0,
+            "terminal_without_media": 0, "unclassified_pre_start": 0,
+            "recent_peak": None, "previous_peak": None,
+            "recent_sampled_files": 0, "previous_sampled_files": 0}
+
+
+def note_capture_outcome(history, record, has_media, peak, as_of_day):
+    """One update per non-clip terminal row; no I/O or retained row history.
+
+    The comparison uses two complete UTC 7-day periods, excluding today.
+    A segment is one recording file, not a unique/potential live broadcast.
+    """
+    if record.get("is_clip") or record.get("clip_duration_seconds") is not None:
+        return
+    status = record.get("status")
+    if status not in ("error", "completed", "archived"):
+        return
+    started = record.get("started_at") or record.get("media_started_at")
+    if not has_media and not (type(started) in (int, float) and 0 < started < 1e12):
+        history["unclassified_pre_start"] += 1
+        return
+    history["terminal_started"] += 1
+    key = ("terminal_without_media" if not has_media else
+           "error_with_media" if status == "error" else "completed_with_media")
+    history[key] += 1
+    created = record.get("created_at")
+    if (has_media and peak is not None and type(created) in (int, float)
+            and 0 <= created < 1e12):
+        days_ago = as_of_day - int(created // 86400)
+        period = "recent" if 1 <= days_ago <= 7 else "previous" if 8 <= days_ago <= 14 else None
+        if period:
+            history[period+"_sampled_files"] += 1
+            prior = history[period+"_peak"]
+            history[period+"_peak"] = peak if prior is None else max(prior, peak)
+
+
 def build_library(channels: dict, recordings: dict, media_exists=None, *, local_exists=None) -> tuple[list, dict]:
     """Return compact groups and account->recordings index (no large logs).
 
@@ -152,6 +192,8 @@ def build_library(channels: dict, recordings: dict, media_exists=None, *, local_
             g['monitoring'] = True
         return g
 
+    outcomes = {}
+    as_of_day = int(time.time() // 86400)
     broadcast_ids = {}
     channel_groups = {}
     for cid, c in channels.items():
@@ -160,19 +202,22 @@ def build_library(channels: dict, recordings: dict, media_exists=None, *, local_
     for rid, r in recordings.items():
         if r.get('status') not in FINISHED:
             continue
+        cid = r.get('channel_id')
+        gid = channel_groups.get(cid)
+        if gid is None or (r.get('url') and r.get('platform')):
+            gid = _identity(str(r.get('platform') or 'Unknown'),r.get('url') or '',str(cid or rid))
+        g = groups.get(gid)
         if media_exists is None:
             local = bool(local_exists(r))
-            if not local and not r.get('backup'):
-                continue
+            admitted = local or bool(r.get('backup'))
         else:
-            if not media_exists(r):
-                continue
-            local = bool(local_exists(r)) if local_exists else True
-        cid = r.get('channel_id')
-        g = groups.get(channel_groups.get(cid))
-        # A reused channel ID must not reassign historical media to a new account.
-        if g is not None and r.get('url') and r.get('platform') and _identity(r['platform'],r['url'],str(cid or rid)) != g['id']:
-            g = None
+            admitted = bool(media_exists(r))
+            local = bool(local_exists(r)) if admitted and local_exists else admitted
+        if not admitted:
+            if gid not in outcomes:
+                outcomes[gid] = new_capture_outcomes()
+            note_capture_outcome(outcomes[gid], r, False, None, as_of_day)
+            continue
         if g is None:
             g = group(r.get('platform'), r.get('url'), cid or rid, r.get('account_display_name'), r.get('account_username'))
         members[g['id']].append(r)
@@ -191,6 +236,9 @@ def build_library(channels: dict, recordings: dict, media_exists=None, *, local_
                 peak = n if peak is None else max(peak, n)
         if peak is not None:
             g['peak_viewers'] = max(g['peak_viewers'] or 0, peak)
+        if gid not in outcomes:
+            outcomes[gid] = new_capture_outcomes()
+        note_capture_outcome(outcomes[gid], r, True, peak, as_of_day)
         duration = media_duration(r.get('duration_seconds'))
         if not is_clip:
             key=broadcast_key(r)
@@ -218,6 +266,8 @@ def build_library(channels: dict, recordings: dict, media_exists=None, *, local_
         g['latest_at'] = max(g['latest_at'] or 0, created)
     rows = sorted(groups.values(), key=lambda g: (g['platform'].casefold(), -(g['latest_at'] or 0), g['name'].casefold()))
     for g in rows:
+        g['capture_outcomes'] = outcomes.get(g['id']) or new_capture_outcomes()
+        g['capture_outcomes']['as_of_utc_day'] = as_of_day
         g['duration_seconds'] = round(g['duration_seconds'], 3)
         g['known_live_seconds'] = round(g['known_live_seconds'],3)
         g['identified_broadcasts'] = len(broadcast_ids.get(g['id'],set()))
@@ -291,39 +341,51 @@ def query_library(rows, *, q='', tag='', collection='', day_start=None, day_end=
     # than changing its semantics with accent stripping or case folding.
     needle = q.lower()
     tags, collections = set(), set()
-    matching = []
-    for record in rows:
-        row_tags = _query_labels(record, 'tags')
-        row_collections = _query_labels(record, 'collections')
-        tags.update(row_tags)
-        collections.update(row_collections)
-        created = _query_number(record.get('created_at'))
-        if day_start is not None and not day_start <= created < day_end:
-            continue
-        if tag and tag not in row_tags or collection and collection not in row_collections:
-            continue
-        if needle:
-            name = display_name(record) if display_name is not None else (
-                record.get('channel_display_name') or record.get('account_display_name'))
-            searchable = (record.get('filename'), name, record.get('account_username'),
-                          record.get('platform'), record.get('stream_title'), *row_tags, *row_collections)
-            if needle not in ' '.join(value if isinstance(value, str) else ''
-                                      for value in searchable).lower():
+    total = 0
+    def matches():
+        nonlocal total
+        for record in rows:
+            row_tags = _query_labels(record, 'tags')
+            row_collections = _query_labels(record, 'collections')
+            tags.update(row_tags)
+            collections.update(row_collections)
+            created = _query_number(record.get('created_at'))
+            if day_start is not None and not day_start <= created < day_end:
                 continue
-        matching.append(record)
+            if tag and tag not in row_tags or collection and collection not in row_collections:
+                continue
+            if needle:
+                name = display_name(record) if display_name is not None else (
+                    record.get('channel_display_name') or record.get('account_display_name'))
+                searchable = (record.get('filename'), name, record.get('account_username'),
+                              record.get('platform'), record.get('stream_title'), *row_tags, *row_collections)
+                if needle not in ' '.join(value if isinstance(value, str) else ''
+                                          for value in searchable).lower():
+                    continue
+            total += 1
+            yield record
 
     def recent_key(record):
         # IDs break timestamp ties deterministically across calls and pages.
         return -_query_number(record.get('created_at')), str(record.get('id', ''))
 
     if sort == 'peak':
-        matching.sort(key=lambda row: (-_query_peak(row), *recent_key(row)))
+        rank = lambda row: (-_query_peak(row), *recent_key(row))
     elif sort == 'played':
-        matching.sort(key=lambda row: (-_query_number(row.get('last_played_at')), *recent_key(row)))
+        rank = lambda row: (-_query_number(row.get('last_played_at')), *recent_key(row))
     elif sort == 'duration':
-        matching.sort(key=lambda row: (-_query_duration(row), *recent_key(row)))
+        rank = lambda row: (-_query_duration(row), *recent_key(row))
     else:
-        matching.sort(key=recent_key)
+        rank = recent_key
+    # Consume once: exact totals/facets across all rows, stable tie behavior
+    # identical to sorted(), but keep only the needed prefix on early pages.
+    # Broadcast ranking needs complete groups. Deep offsets use TimSort rather
+    # than growing a large heap; both paths clamp out-of-range pages as before.
+    take = (page + 1) * page_size
+    if sort != 'broadcast' and take <= 2048:
+        matching = heapq.nsmallest(take, matches(), key=rank)
+    else:
+        matching = sorted(matches(), key=rank)
 
     broadcast_counts = {}
     group_keys = {}
@@ -339,7 +401,6 @@ def query_library(rows, *, q='', tag='', collection='', day_start=None, day_end=
         matching = [record for group in groups.values() for record in group]
         broadcast_counts = {key: len(group) for key, group in groups.items()}
 
-    total = len(matching)
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(page, pages - 1)
     result = matching[page * page_size:(page + 1) * page_size]

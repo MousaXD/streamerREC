@@ -32,7 +32,7 @@ sys.exit(0)
 
 with tempfile.TemporaryDirectory(prefix='streamrec-e2e-') as td:
     root=Path(td); record=root/'recordings'; record.mkdir(); bin_dir=root/'bin'; bin_dir.mkdir()
-    engine=bin_dir/'yt-dlp'; engine.write_text(FIXTURE); engine.chmod(0o755)
+    engine=bin_dir/'yt-dlp'; engine.write_text(FIXTURE.replace('#!/usr/local/bin/python', '#!'+sys.executable, 1)); engine.chmod(0o755)
     # Deliberately unavailable secondary; keep this test on the primary path.
     secondary=bin_dir/'streamlink';secondary.write_text('#!/bin/sh\nexit 1\n');secondary.chmod(0o755)
     # A synthetic room endpoint exercises the fast viewer path, not a real platform.
@@ -51,7 +51,7 @@ else: sys.exit(1)
 # A JSON body alone is deliberately insufficient for the real viewer probe.
 if '--write-out' in sys.argv:
     sys.stderr.write('200 200 0.001000 0.002000 0.003000\\n')
-''');curl.chmod(0o755)
+'''.replace('#!/usr/local/bin/python', '#!'+sys.executable, 1));curl.chmod(0o755)
     env={**os.environ,'RECORDINGS_DIR':str(record),'FIXTURE_ROOT':str(root),'STREAMREC_HARDENED':'1','STREAMREC_EGRESS_PROXY':'http://fixture.invalid:3128','STATIC_DIR':'/app','PATH':str(bin_dir)+':'+os.environ['PATH']}
     log=(root/'server.log').open('w+')
     command=[sys.executable,'-c','import main,uvicorn;main.SAMPLE_INTERVAL=2;main.get_size_poll_interval=lambda:1;uvicorn.run(main.app,host="127.0.0.1",port=18765,log_level="warning")']

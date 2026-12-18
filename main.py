@@ -1,11 +1,15 @@
 import asyncio
 import anyio
+from dashboard_updates import DashboardEvents
+from engagement import viewer_coverage, observed_viewer_peak
+import capture_policy
 import base64
 import hashlib
 import hmac
 import json
 import math
 import state_store
+from operations_runtime import OperationsRuntime
 from recovery import recover_record, publish_recovered_capture
 from library_annotations import normalize_labels
 from highlight_suggestions import suggestions as suggest_highlights
@@ -46,8 +50,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from network_policy import approved_url
 from tiktok_capture import validate_stream as _validate_tiktok_http_stream
 from recording_library import broadcast_key, build_library, media_duration, MEDIA_SUFFIXES, FINISHED, query_library, LIBRARY_PAGE_SIZE, MAX_LIBRARY_PAGE_SIZE, valid_mounted_identity, same_persistent_mount
-from media_metadata import probe_media, validate_media_metadata
-from backup_bridge import call_backup, SOCKET as BACKUP_SOCKET
+from media_metadata import (MAX_DURATION, ThumbnailBusy, ThumbnailCache, media_identity,
+                            probe_media, validate_media_metadata)
+from storage_insights import VolumeTelemetry, cleanup_protected, retention_timestamp
+from backup_bridge import (call_backup, SOCKET as BACKUP_SOCKET,
+                           BackupOperationError, backup_failure_details, backup_retry_state)
 from tiktok_viewers import (note_viewer_extractor, note_viewer_observation,
                             probe_tiktok_viewers, probe_tiktok_user_room, viewer_probe_diagnostics)
 from live_features import validate_viewer_refusal, extractor_viewer_refusal
@@ -98,6 +105,7 @@ _static_dir = os.environ.get("STATIC_DIR", str(Path(__file__).parent))
 # ── Version ───────────────────────────────────────────────────────────────────
 VERSION = "2.5.3"
 START_TIME = time.time()
+_operations = OperationsRuntime()
 
 # ── Login rate limiting ───────────────────────────────────────────────────────
 _login_attempts: dict[str, list[float]] = {}  # IP -> [timestamps]
@@ -129,20 +137,22 @@ async def _owned_lifespan(app: FastAPI):
     _recover_backup_jobs()
     n = _sweep_orphan_recorders()
     if n:
-        logger.warning("Killed %d orphaned recording process(es) from a previous run", n)
+        logger.warning("Capture recovery holds %d channel(s); confirm prior writers stopped before restarting", n)
     logger.info("StreamRec %s starting — %d channels loaded", VERSION, len(channels))
-    task = asyncio.create_task(_supervised_monitor())
-    viewer_task = asyncio.create_task(_viewer_monitor())
-    euler_task = asyncio.create_task(_euler_monitor())
-    signer_task = asyncio.create_task(_local_signer_monitor())
-    signer_health_task = asyncio.create_task(_signer_health_monitor())
-    duration_task = asyncio.create_task(_library_duration_worker())
-    backup_monitor_task = asyncio.create_task(_backup_monitor())
+    task = _operations.launch("channel_monitor", monitor_loop)
+    viewer_task = _operations.launch("viewer_monitor", _viewer_monitor)
+    euler_task = _operations.launch("euler_monitor", _euler_monitor)
+    signer_task = _operations.launch("signer_monitor", _local_signer_monitor)
+    signer_health_task = _operations.launch("signer_health", _signer_health_monitor)
+    duration_task = _operations.launch("media_backfill", _library_duration_worker)
+    backup_monitor_task = _operations.launch("backup_monitor", _backup_monitor)
+    lag_task = _operations.launch("event_loop", _operations.lag_sampler)
     try:
         yield
     finally:
         # Reject admission before awaiting unrelated background shutdown work.
         _capture_shutdown = True
+        lag_task.cancel()
         backup_monitor_task.cancel()
         if _transcription_task and not _transcription_task.done():
             _transcription_task.cancel()
@@ -150,7 +160,7 @@ async def _owned_lifespan(app: FastAPI):
         if _backup_task and not _backup_task.done():
             _backup_task.cancel()
             await asyncio.gather(_backup_task, return_exceptions=True)
-        await asyncio.gather(backup_monitor_task, return_exceptions=True)
+        await asyncio.gather(backup_monitor_task, lag_task, return_exceptions=True)
         viewer_task.cancel()
         euler_task.cancel()
         signer_task.cancel()
@@ -178,17 +188,6 @@ async def _owned_lifespan(app: FastAPI):
         logger.info("StreamRec shutting down")
 
 
-async def _supervised_monitor():
-    """Keep the monitor loop alive even if a single tick raises unexpectedly."""
-    while True:
-        try:
-            await monitor_loop()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.exception("monitor_loop crashed: %s — restarting in 10s", e)
-            await asyncio.sleep(10)
-
 app = FastAPI(title="StreamRec API", version=VERSION, lifespan=lifespan,
               docs_url=None if HARDENED else "/docs",
               redoc_url=None if HARDENED else "/redoc",
@@ -196,69 +195,13 @@ app = FastAPI(title="StreamRec API", version=VERSION, lifespan=lifespan,
 
 
 def _sweep_orphan_recorders() -> int:
-    """Kill recorder leftovers from a previous crashed/stopped instance.
-    On startup no legit recording children exist yet, so any known recorder
-    process whose command line references our recordings dir is an orphan."""
-    killed = 0
-    rec_str = str(RECORDINGS_DIR)
+    """Compatibility hook: report blocked channels, never signal recovered PIDs.
 
-    def _is_recorder_process(name: str, cmdline: str) -> bool:
-        lname = (name or "").lower()
-        return (
-            lname in ("yt-dlp.exe", "yt-dlp", "ffmpeg", "ffmpeg.exe")
-            or (lname.startswith("python") and ("bigo_recorder.py" in cmdline or "tiktok_capture.py" in cmdline))
-        )
-
-    try:
-        import psutil  # optional dependency
-    except ImportError:
-        psutil = None
-    if psutil is not None:
-        for p in psutil.process_iter(["name", "cmdline"]):
-            try:
-                name = p.info["name"] or ""
-                cmdline = " ".join(p.info["cmdline"] or [])
-                if not _is_recorder_process(name, cmdline):
-                    continue
-                if rec_str in cmdline:
-                    p.kill()
-                    killed += 1
-            except Exception:
-                continue
-    elif IS_WINDOWS:
-        try:
-            out = subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 "Get-CimInstance Win32_Process | "
-                 "Where-Object { $_.Name -match '^(yt-dlp|ffmpeg|python)' } | "
-                 "Select-Object Name, ProcessId, CommandLine | ConvertTo-Json"],
-                capture_output=True, text=True, timeout=20,
-            )
-            data = json.loads(out.stdout or "[]")
-            if isinstance(data, dict):
-                data = [data]
-            for entry in data or []:
-                cmdline = entry.get("CommandLine") or ""
-                if rec_str in cmdline and _is_recorder_process(entry.get("Name") or "", cmdline):
-                    subprocess.run(["taskkill", "/F", "/PID", str(entry["ProcessId"])],
-                                   capture_output=True, check=False)
-                    killed += 1
-        except Exception as e:
-            logger.debug("orphan sweep fallback failed: %s", e)
-    else:
-        try:
-            out = subprocess.run(
-                ["pgrep", "-af", "yt-dlp|ffmpeg|bigo_recorder.py"],
-                capture_output=True, text=True, timeout=10,
-            )
-            for line in (out.stdout or "").splitlines():
-                if rec_str in line:
-                    subprocess.run(["kill", "-9", line.split(None, 1)[0]],
-                                   capture_output=True, check=False)
-                    killed += 1
-        except Exception as e:
-            logger.debug("orphan sweep fallback failed: %s", e)
-    return killed
+    A downloader name, a command-line substring or a PID from a previous
+    process is not proof of ownership. New Linux journals can identify a
+    still-held writer guard. Ordinary stops still use the current task's child.
+    """
+    return sum(bool(state.get("orphan_writer_hold")) for state in _monitor_runtime.values())
 
 
 # ── Auth middleware ──────────────────────────────────────────────────────────
@@ -516,6 +459,11 @@ if HARDENED:
 _proc_semaphore = asyncio.Semaphore(3 if PI_MODE else 6)
 # Routine checks must never consume the startup/remux subprocess pool.
 _MONITOR_CONCURRENCY = 2 if PI_MODE else 4
+# Admission settings are optional. Zero preserves the legacy uncapped capture policy.
+_CAPTURE_LIMIT = capture_policy.integer_limit(os.getenv("STREAMREC_MAX_CAPTURES"), 0, 0, 256)
+_PROVIDER_PROBE_LIMIT = capture_policy.integer_limit(os.getenv("STREAMREC_PROVIDER_PROBES"),
+                                                     1 if PI_MODE else 2, 1, 16)
+_capture_admissions: set[str] = set()
 _monitor_probe_slots = asyncio.Semaphore(_MONITOR_CONCURRENCY)
 _monitor_runtime: dict[str, dict] = {}
 # Viewer probes cannot queue behind multi-minute FFmpeg remuxes.
@@ -541,8 +489,7 @@ def _get_recording_lock(ch_id: str) -> asyncio.Lock:
                 del _recording_locks[cid]
     return _recording_locks[ch_id]
 
-_disk_cache:    dict  = {}
-_disk_cache_ts: float = 0
+_volume_telemetry = VolumeTelemetry()
 
 # ── Tuning helpers (Pi vs. normal) ───────────────────────────────────────────
 # These read from `settings["pi_mode"]` at call time so the toggle takes
@@ -953,6 +900,7 @@ def _export_state_json(data, *, durable, saved=None, previous_export=None):
             except FileNotFoundError:
                 pass
 
+@_operations.track_write
 def _save_state_sync(*, durable=False, signer_append=None, backup_policy=None, new_record=None,
                      recording_precondition=None, previous_export=None):
     """Return whether the authoritative SQLite snapshot committed."""
@@ -1142,11 +1090,27 @@ def _load_state():
             if interrupted:
                 rec["status"] = "error"
                 rec["error"] = "Recording interrupted by server restart"
+                rec["capture_outcome"] = "restart_interrupted"
                 rec["ended_at"] = rec.get("last_media_at") or rec.get("created_at")
                 rec.setdefault("log", []).append("[StreamRec] Interrupted recording recovered from disk index")
                 if not rec.get("filepath") and rec.get("capture_path") and "capture_journal" not in rec and "capture_identity" in rec:
                     rec["filepath"] = rec["capture_path"]
                     rec["filename"] = Path(rec["capture_path"]).name
+            guard_record = rec.get("capture_journal") or rec.get("capture_recovery_review")
+            if isinstance(guard_record, dict) and "writer_guard" in guard_record:
+                owned_workspace = _capture_workspace(guard_record, rid)
+                guard = capture_policy.writer_condition(owned_workspace, guard_record)
+                owner_ch = channels.get(rec.get("channel_id"))
+                live_journal = "capture_journal" in rec or rec.get("capture_outcome") == "writer_needs_review"
+                if (guard == "writer_present" or (live_journal and guard == "unconfirmed")) and owner_ch is not None:
+                    _monitor_state(rec["channel_id"], owner_ch)["orphan_writer_hold"] = True
+                    rec["capture_outcome"] = "writer_needs_review"
+                elif guard == "released" and rec.get("capture_outcome") == "writer_needs_review":
+                    # Pin the historical interruption, not a forever hold. A
+                    # subsequent move of a previously reviewed folder is not
+                    # evidence that an old live writer reappeared.
+                    rec["capture_outcome"] = "restart_interrupted"
+                    capture_recovery_changed = True
             if "capture_journal" in rec:
                 capture_recovery_changed = True
                 # An unfinished capture or remux is recovered solely from
@@ -1676,20 +1640,37 @@ def _note_platform_probe(evidence, viewer_only, status, refusal=None):
 
 
 async def _probe_live_with_cookie(url, proxy, cookie_path, *, allow_fallback, viewer_only, room_id, monitor=False, handoff=False):
-    if is_bigo_url(url):
-        info = await _bigo_info(url, proxy, cookie_path)
-        if info.get("alive") and not info.get("hls_src") and not viewer_only:
-            raise BigoError("BIGO live room returned no HLS stream")
-        live = bool(info.get("alive") and (viewer_only or info.get("hls_src")))
-        return {"is_live": live, "viewer_count": viewer_count(info.get("concurrent_view_count")) if live else None, "observed_at": time.time(),
-                "viewer_source": "bigo-room", "room_id": str(info.get("room_id") or ""),
-                "stream_title": info.get("stream_title"), "_bigo_resolution": None if viewer_only else _bigo_resolution(url, proxy, cookie_path, info)}
+    request = capture_policy.ProbeRequest(url, proxy, cookie_path, allow_fallback,
+        viewer_only, room_id, monitor, handoff)
+    return await capture_policy.dispatch_probe(request, is_bigo=is_bigo_url,
+        bigo=_probe_bigo_observation, tiktok=_probe_tiktok_observation, other=_probe_other_observation)
+
+
+async def _probe_bigo_observation(request: capture_policy.ProbeRequest):
+    url, proxy, cookie_path, viewer_only = request.url, request.proxy, request.cookie_path, request.viewer_only
+    info = await _bigo_info(url, proxy, cookie_path)
+    if info.get("alive") and not info.get("hls_src") and not viewer_only:
+        raise BigoError("BIGO live room returned no HLS stream")
+    live = bool(info.get("alive") and (viewer_only or info.get("hls_src")))
+    return {"is_live": live, "viewer_count": viewer_count(info.get("concurrent_view_count")) if live else None, "observed_at": time.time(),
+            "viewer_source": "bigo-room", "room_id": str(info.get("room_id") or ""),
+            "stream_title": info.get("stream_title"), "_bigo_resolution": None if viewer_only else _bigo_resolution(url, proxy, cookie_path, info)}
+
+
+
+async def _probe_other_observation(request: capture_policy.ProbeRequest):
+    url, proxy = request.url, request.proxy
     if not HARDENED and re.search(r"chaturbate\.com", url, re.I):
         result = await _check_chaturbate_live(url, proxy=proxy)
         if result is not None:
             return {"is_live": result, "viewer_count": None, "observed_at": time.time()}
+    return await _extractor_observation(request, None)
+
+
+async def _probe_tiktok_observation(request: capture_policy.ProbeRequest):
+    url, proxy, cookie_path, room_id = request.url, request.proxy, request.cookie_path, request.room_id
     direct = None
-    if viewer_only and platform_key(url) == "tiktok":
+    if request.viewer_only:
         direct = await probe_tiktok_viewers(url, proxy, cookie_path, room_id=room_id, timeout=12)
         # A verified live room is usable for engagement even without a viewer count.
         if (direct.get("viewer_status") == "access_refused"
@@ -1712,6 +1693,12 @@ async def _probe_live_with_cookie(url, proxy, cookie_path, *, allow_fallback, vi
             if direct.get("is_live") and direct.get("room_id") == alternate.get("room_id") and direct.get("like_total") is not None:
                 alternate.update(like_total=direct["like_total"],like_field=direct.get("like_field"),like_observed_at=direct.get("like_observed_at"))
             direct = alternate
+    return await _extractor_observation(request, direct)
+
+
+async def _extractor_observation(request: capture_policy.ProbeRequest, direct):
+    url, proxy, cookie_path, room_id = request.url, request.proxy, request.cookie_path, request.room_id
+    allow_fallback, viewer_only, monitor, handoff = request.allow_fallback, request.viewer_only, request.monitor, request.handoff
     cmd = ["yt-dlp", "--dump-single-json", "--skip-download",
            "--socket-timeout", "8" if viewer_only else "20", "--playlist-items", "1"]
     if viewer_only:
@@ -2197,6 +2184,17 @@ _transcription_task = None
 _metadata_backfill_busy = set()
 
 
+def _capture_capacity_available():
+    if not _CAPTURE_LIMIT:
+        return True
+    # Count scheduled starts, confirmed active pointers and unreleased finalizers.
+    # Do not scan the entire historical recording library to admit one channel.
+    owned = _capture_admissions | _finalizing_ids
+    active = {rid for ch in channels.values() if (rid := ch.get("recording_id")) and
+              recordings.get(rid, {}).get("status") in ("starting", "recording")}
+    return len(owned | active) < _CAPTURE_LIMIT
+
+
 async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoResolution | None = None,
                                        streamlink_resolution: _StreamlinkResolution | None = None,
                                        automatic: bool = False, expected_channel: dict | None = None,
@@ -2222,6 +2220,8 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
         if existing and existing in recordings:
             return None
         state = _monitor_state(ch_id, ch)
+        if state.get("orphan_writer_hold") or not _capture_capacity_available():
+            return None
         if expected_observation is not None and state["observation_token"] is not expected_observation:
             return None
         extra = _storage_resume_headroom() if automatic and state.get("storage_blocked") else 0
@@ -2253,7 +2253,11 @@ async def _start_recording_for_channel(ch_id: str, *, bigo_resolution: _BigoReso
         if retry_attempt:
             recordings[rec_id]["_retry_attempt"] = retry_attempt
         state.update(capture_attempt=rec_id, observation_token=object())
-        asyncio.create_task(run_recording(rec_id, bigo_resolution=bigo_resolution, streamlink_resolution=streamlink_resolution))
+        # There is no await between capacity check and registration. A child
+        # remains counted if the channel is removed while its process is exiting.
+        _capture_admissions.add(rec_id)
+        task = asyncio.create_task(run_recording(rec_id, bigo_resolution=bigo_resolution, streamlink_resolution=streamlink_resolution))
+        task.add_done_callback(lambda _: _capture_admissions.discard(rec_id))
         return rec_id
 
 
@@ -2404,6 +2408,9 @@ def _recover_capture_journal(rid, rec):
     workspace = _capture_workspace(journal, rid)
     if workspace is None:
         return None
+    if capture_policy.writer_condition(workspace, journal) not in ("legacy", "released"):
+        # Never publish a possibly changing file or signal an old/reused PID.
+        return None
     stem, engine = journal["stem"], journal["engine"]
     # A previously observed inode is stronger evidence than directory/name
     # alone. If it was replaced, never fall back to a different candidate.
@@ -2453,11 +2460,16 @@ def _recover_capture_journal(rid, rec):
         return None
 
 
-def _persist_capture_journal(rec, workspace, stem, engine, *, require_evidence=False):
+def _persist_capture_journal(rec, workspace, stem, engine, *, require_evidence=False, writer_fd=None):
     info = workspace.lstat()
     journal = {"version": 1, "workspace": str(workspace),
                "workspace_identity": [info.st_dev, info.st_ino],
                "stem": stem, "engine": engine, "opened_identity": None}
+    if writer_fd is not None:
+        locked = os.fstat(writer_fd)
+        if [locked.st_dev, locked.st_ino] != journal["workspace_identity"]:
+            raise OSError("Capture guard no longer identifies its workspace")
+        journal["writer_guard"] = capture_policy.WRITER_GUARD
     if engine == "bigo" or require_evidence:
         journal["evidence_nonce"] = secrets.token_hex(16)
     if _capture_workspace(journal, rec["id"]) != workspace:
@@ -2665,6 +2677,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 rec["status"] = "error"
                 rec["ended_at"] = time.time()
                 rec["live_check_status"] = result.get("live_check_status", "unknown")
+                rec["capture_outcome"] = ("provider_refused" if result.get("live_check_refused")
+                    else "verified_offline" if rec["live_check_status"] == "offline"
+                    else "no_playable_media" if result.get("is_live") else "probe_unknown")
                 if result.get("live_check_refused"):
                     _monitor_note_refusal(rec["channel_id"], ch)
                 rec["error"] = result.get("live_check_message") or "No playable live stream found"
@@ -2689,6 +2704,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 return
             if alternate and alternate.get("live_check_refused"):
                 # A refusal is not a reason to try another engine.
+                rec["capture_outcome"] = "provider_refused"
                 _monitor_note_refusal(rec["channel_id"], ch)
                 rec.update(status="error", ended_at=time.time(), live_check_status="unknown",
                            error=alternate["live_check_message"], log=["[StreamRec] " + alternate["live_check_message"]])
@@ -2715,6 +2731,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         rec["capture_engine"] = "bigo"
         bigo_proxy = _effective_proxy(ch.get("proxy") or settings.get("proxy", ""))
         status, message = "unknown", None
+        probe_outcome = "probe_unknown"
         try:
             if _usable_bigo_resolution(bigo_resolution, url, bigo_proxy, cookie_path):
                 bigo_info = bigo_resolution.info
@@ -2729,6 +2746,9 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                 status = "live"
         except Exception as e:
             message = _bigo_check_message(e)
+            probe_outcome = ("session_required" if isinstance(e, BigoLoginRequired) else
+                             "unavailable" if isinstance(e, BigoTransportError) else
+                             "provider_refused" if isinstance(e, BigoVerificationError) else "probe_unknown")
             logger.warning("BIGO recording startup could not verify room %s: %s", rec["channel_id"], type(e).__name__)
 
         # The lookup can take several seconds. A stop, deletion or new recording
@@ -2746,6 +2766,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         if status != "unknown":
             ch["is_live"] = status == "live"
         if status != "live":
+            rec["capture_outcome"] = "verified_offline" if status == "offline" else probe_outcome
             rec["status"] = "error"
             rec["ended_at"] = time.time()
             rec["live_check_status"] = status
@@ -2998,8 +3019,11 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         _save_state()
         return
 
+    writer_fd = None
     try:
-        journal = _persist_capture_journal(rec, workspace, stem, "bigo" if platform == "bigo" else capture_engine, require_evidence=used_resolved_video)
+        writer_fd = capture_policy.open_writer_guard(workspace)
+        journal = _persist_capture_journal(rec, workspace, stem, "bigo" if platform == "bigo" else capture_engine,
+                                           require_evidence=used_resolved_video, writer_fd=writer_fd)
         if platform == "bigo":
             cmd += ["--ownership-nonce", journal["evidence_nonce"]]
         elif used_resolved_video:
@@ -3011,6 +3035,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         spawn_task = asyncio.create_task(asyncio.create_subprocess_exec(
             *cmd,
             **({"stdin": asyncio.subprocess.PIPE} if resolved_video is not None else {}),
+            **({"pass_fds": (writer_fd,)} if writer_fd is not None else {}),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             **_subprocess_kwargs(),
@@ -3203,6 +3228,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
                     rec["speed"] = m2.group(1)
         await proc.wait()
         rc = proc.returncode
+        rec["capture_exit_code"] = rc
         file_captured = owned_capture() is not None
         # yt-dlp can return a nonzero exit at a normal broadcast end. The
         # native BIGO reader and Streamlink use a nonzero exit for failures.
@@ -3217,6 +3243,7 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         else:
             rec["status"] = "completed" if (rec.get("stopping") or file_captured) else "error"
         if refused:
+            rec["capture_outcome"] = "provider_refused"
             rec["live_check_status"] = "unknown"
             rec["error"] = "Provider declined the capture request; automatic checks will resume after cooldown"
             _monitor_note_refusal(rec["channel_id"], ch)
@@ -3259,6 +3286,8 @@ async def _run_recording(rec_id: str, cookie_path: str = "", *, bigo_resolution:
         logger.error("Recording %s exception: %s", rec_id, e)
 
     finally:
+        if writer_fd is not None:
+            os.close(writer_fd)  # Child's copy, if any, remains locked independently.
         _finalizing_ids.add(rec_id)
         final_status = rec.get("status")
         if proc is not None and proc.returncode is None:
@@ -3655,7 +3684,7 @@ def _unmanaged_writer_fence(rec):
 
 _UNMANAGED_DELETE_FIELDS = ("backup","backup_copies","backup_error","backup_checksum_required","backup_removal",
     "filepath","local_removed_at","bytes","id","status","capture_recovery_review",
-    "capture_stage_review","capture_journal","is_favorite","created_at")
+    "capture_stage_review","capture_journal","is_favorite","is_pinned","pinned","created_at")
 _UNMANAGED_DELETE_PENDING = "Unmanaged local deletion pending or interrupted; manual review required"
 
 
@@ -3949,7 +3978,7 @@ async def _prune_channel_recordings(ch_id: str):
                 return
             eligible=[(rid,r) for rid,r in recordings.items()
                 if r.get("channel_id")==ch_id and r.get("status") in ("completed","error","archived")
-                and not r.get("is_favorite") and not _unmanaged_removal_protected(r)
+                and not cleanup_protected(r) and not _unmanaged_removal_protected(r)
                 and rid not in _backup_busy and not _recording_finalizing(rid,r)]
             eligible.sort(key=lambda item:item[1].get("created_at",0),reverse=True)
             candidate=next(((rid,r) for rid,r in eligible[max_s:] if rid not in attempted),None)
@@ -3983,9 +4012,10 @@ async def _run_retention_cleanup():
     for rec_id, rec in list(recordings.items()):
         if recordings.get(rec_id) is not rec or rec.get("status") not in ("completed", "error"):
             continue
-        if rec.get("is_favorite") or _unmanaged_removal_protected(rec) or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
+        if cleanup_protected(rec) or _unmanaged_removal_protected(rec) or settings.get("backup_destination") or rec_id in _backup_busy or _recording_finalizing(rec_id, rec):
             continue  # Never prune backup-managed metadata or unsynced media.
-        if rec.get("created_at", time.time()) > cutoff:
+        created = retention_timestamp(rec)
+        if created is None or created > cutoff:
             continue
         if (not _metadata_owner_current() or _maintenance_enabled()
                 or int(settings.get("retention_days", 0)) != days
@@ -4042,7 +4072,12 @@ async def _check_one_channel(ch_id: str) -> None:
             ch["live_check_status"] = "unknown"
             ch["live_check_message"] = _bigo_check_message(e) if is_bigo_url(ch["url"]) else "Live check could not complete. Automatic checks will continue."
             ch["last_checked"] = time.time()
-            _note_live_evidence(ch_id, ch, {}, "unknown")
+            condition = ("session_required" if isinstance(e, BigoLoginRequired) else
+                         "unavailable" if isinstance(e, (BigoTransportError, TimeoutError)) else
+                         "refused" if isinstance(e, BigoVerificationError) else "unknown")
+            _note_live_evidence(ch_id, ch, {"provider_condition": condition}, "unknown")
+            if condition in ("refused", "session_required"):
+                _monitor_note_refusal(ch_id, ch)
             _set_channel_viewers(ch, None, time.time())
         return
 
@@ -4121,6 +4156,7 @@ def _note_live_evidence(ch_id, ch, info, status):
     # short attempt that has already ended when an older probe returns.
     state["observation_token"] = object()
     source = info.get("live_check_source") or info.get("viewer_source") or platform_key(ch.get("url", ""))
+    state["provider_state"] = capture_policy.observation(status, info)
     state["check_source"] = source if source in ("yt-dlp", "streamlink-room", "streamlink-video", "bigo-room", "bigo", "tiktok-room-info", "tiktok-user-room") else "extractor"
     state["capture_ready"] = info.get("capture_ready")
     state["last_refusal"] = None
@@ -4239,6 +4275,7 @@ async def _monitor_check(ch_id, ch, state):
 async def monitor_loop():
     """Bounded independent channel scheduling; no whole-batch barrier."""
     pending = {}
+    owners = {}
     last_retention = 0.0
     try:
         while True:
@@ -4246,6 +4283,7 @@ async def monitor_loop():
             for cid, task in list(pending.items()):
                 if task.done():
                     pending.pop(cid)
+                    owners.pop(cid, None)
                     if not task.cancelled():
                         task.result()
             for cid, state in list(_monitor_runtime.items()):
@@ -4259,10 +4297,12 @@ async def monitor_loop():
                     if cid in pending or ch.get("recording_id"):
                         continue
                     state = _monitor_state(cid, ch)
-                    if max(state["due"], _monitor_retry_deadline(state)) <= time.monotonic():
-                        candidates.append((state["due"], cid, ch, state))
-                for _, cid, ch, state in sorted(candidates, key=lambda item: item[:2])[:max(0, _MONITOR_CONCURRENCY - len(pending))]:
-                    pending[cid] = asyncio.create_task(_monitor_check(cid, ch, state))
+                    if not state.get("orphan_writer_hold") and max(state["due"], _monitor_retry_deadline(state)) <= time.monotonic():
+                        candidates.append(capture_policy.DueProbe(cid, capture_policy.provider_group(ch.get("url", "")), state["due"]))
+                for cid in capture_policy.select_probes(candidates, owners, _MONITOR_CONCURRENCY, _PROVIDER_PROBE_LIMIT):
+                    ch = channels[cid]
+                    owners[cid] = capture_policy.provider_group(ch.get("url", ""))
+                    pending[cid] = asyncio.create_task(_monitor_check(cid, ch, _monitor_state(cid, ch)))
                 if now - last_retention >= 3600:
                     last_retention = now
                     try:
@@ -4271,6 +4311,7 @@ async def monitor_loop():
                     except Exception:
                         # A retention failure must not terminate live monitoring.
                         logger.exception("Retention cleanup failed")
+            _operations.pulse("channel_monitor")
             await asyncio.sleep(1)
     finally:
         for task in pending.values():
@@ -4549,14 +4590,18 @@ def _public_channel(ch: dict) -> dict:
             status="unknown"
     result["live_check_status"]=status
     runtime = _monitor_runtime.get(ch.get("id"))
+    known = runtime.get("provider_state") if runtime and runtime["channel"] is ch else None
+    result["provider_state"] = capture_policy.fresh_observation(
+        capture_policy.observation(status, {}) if status in ("live", "offline") else known, observed, time.time(), max_age)
     if runtime and runtime["channel"] is ch:
         result["monitor_diagnostics"] = {
             "in_flight": runtime["in_flight"],
             "last_duration_ms": runtime.get("duration_ms"),
             "next_check_at": (time.time() + max(0, runtime["due"] - time.monotonic())
-                              if not ch.get("recording_id") and not runtime["in_flight"]
+                              if not ch.get("recording_id") and not runtime["in_flight"] and not runtime.get("orphan_writer_hold")
                               and (ch.get("monitoring", True) or settings.get("record_on_add", False))
                               and not _maintenance_enabled() else None),
+            "orphan_writer_hold": bool(runtime.get("orphan_writer_hold")),
             "access_refusals": runtime["refusals"],
             "source": runtime.get("check_source"),
             "capture_ready": runtime.get("capture_ready"),
@@ -4574,6 +4619,19 @@ def _public_channel(ch: dict) -> dict:
 @app.get("/api/channels")
 async def list_channels():
     result = []
+    # Look up each idle channel's previous session in ONE pass rather than a
+    # full history scan per channel. Skip history if every channel is active.
+    idle_ids = {ch.get("id") for ch in channels.values()
+                if not ch.get("recording_id") or ch.get("recording_id") not in recordings}
+    recent = {}
+    if idle_ids:
+        for row in recordings.values():
+            cid = row.get("channel_id")
+            if cid not in idle_ids or row.get("status") not in ("completed", "error"):
+                continue
+            stamp = row.get("ended_at") or row.get("created_at", 0)
+            if cid not in recent or stamp > recent[cid][0]:
+                recent[cid] = (stamp, row)
     for ch in channels.values():
         c = _public_channel(ch)
         checked_at = c.get("viewer_checked_at")
@@ -4597,7 +4655,7 @@ async def list_channels():
             c["rec_last_media_at"] = r.get("last_media_at")
             c["rec_stopping"] = bool(r.get("stopping"))
             c["rec_id"]      = rec_id
-            c["viewer_peak"] = viewer_summary(r.get("viewer_samples", []))["peak_viewers"]
+            c["viewer_peak"] = observed_viewer_peak(r.get("viewer_samples", []))
         else:
             c["rec_status"] = None; c["rec_bytes"] = 0
             c["rec_speed"]  = None; c["rec_started"] = None; c["rec_id"] = None
@@ -4606,15 +4664,8 @@ async def list_channels():
             c["rec_stopping"] = False
             # Expose the most recent finished session so the UI log viewer
             # can show its log after a recording ends.
-            last = max(
-                (r for r in recordings.values()
-                 if r.get("channel_id") == ch.get("id")
-                 and r.get("status") in ("completed", "error")),
-                key=lambda r: r.get("ended_at") or r.get("created_at", 0),
-                default=None,
-            )
-            if last:
-                c["last_rec_id"] = last["id"]
+            if last := recent.get(ch.get("id")):
+                c["last_rec_id"] = last[1]["id"]
         result.append(c)
     return sorted(result, key=lambda x: (x.get("sort_order", 9999), -x["created_at"]))
 
@@ -4647,6 +4698,8 @@ async def record_channel(ch_id: str):
     existing = ch.get("recording_id")
     if existing and existing in recordings and recordings[existing]["status"] in ("recording", "starting"):
         raise HTTPException(400, "Already recording")
+    if _monitor_state(ch_id, ch).get("orphan_writer_hold"):
+        raise HTTPException(409, "Previous capture writer needs offline review; do not start a duplicate")
     if not _space_available():
         raise HTTPException(507, "Free disk space below recording reserve")
     rec_id = await _start_recording_for_channel(ch_id)
@@ -4654,6 +4707,8 @@ async def record_channel(ch_id: str):
         _require_new_work_allowed()
         if not _space_available():
             raise HTTPException(507, "Free disk space below recording reserve")
+        if not _capture_capacity_available():
+            raise HTTPException(409, "Simultaneous capture limit reached")
         raise HTTPException(409, "Already recording or finalizing")
     return {"rec_id": rec_id}
 
@@ -4695,6 +4750,13 @@ async def kill_channel(ch_id: str):
 async def refresh_channel(ch_id: str):
     ch = channels.get(ch_id)
     if not ch:
+        raise HTTPException(404, "Not found")
+    state = _monitor_state(ch_id, ch)
+    return await capture_policy.shared_refresh(state, lambda: _refresh_channel_once(ch_id, ch))
+
+
+async def _refresh_channel_once(ch_id, ch):
+    if channels.get(ch_id) is not ch:
         raise HTTPException(404, "Not found")
     metadata_started_at = time.time()
     generation = _maintenance_state["generation"]
@@ -4749,8 +4811,10 @@ async def refresh_channel(ch_id: str):
                 rid = await _start_recording_for_channel(ch_id, **options)
                 if rid and rid in recordings:
                     recordings[rid]["auto"] = True
+    if channels.get(ch_id) is not ch:
+        raise HTTPException(404, "Not found")
     _save_state()
-    return _public_channel(channels[ch_id])
+    return _public_channel(ch)
 
 
 @app.delete("/api/channels/{ch_id}")
@@ -4862,22 +4926,36 @@ async def _measure_recording_duration(rec: dict):
 
 
 async def _library_duration_worker():
-    # Backfill old or crash-recovered media gradually, without probing every
-    # recording on every dashboard request. Avoid files still being finalized.
+    # Bound both row visits and subprocess work per tick. A dictionary
+    # mutation invalidates the iterator; retry next tick, never walk every
+    # recording or stat thousands of files in one turn.
+    scan = None
+    owner = None
     while True:
+        _operations.pulse("media_backfill")
         await asyncio.sleep(5)
         if _maintenance_enabled():
             continue
+        if scan is None or owner is not recordings:
+            owner = recordings
+            scan = iter(owner.items())
         busy = {c.get("recording_id") for c in channels.values()}
-        pending = [r for r in recordings.values() if r.get("status") in FINISHED
-                   and r.get("id") not in busy and r.get("id") not in _backup_busy
-                   and not _recording_finalizing(r.get("id"), r)
-                   and not r.get("media_metadata_checked") and not r.get("media_metadata") and _library_media_path(r)]
-        for rec in pending[:8]:
+        pending = []
+        try:
+            for _ in range(256):
+                rid, rec = next(scan)
+                if (rid not in busy and rid not in _backup_busy and rec.get("status") in FINISHED
+                        and not rec.get("media_metadata_checked") and not rec.get("media_metadata")
+                        and not _recording_finalizing(rid, rec) and rec.get("filepath")):
+                    pending.append((rid, rec))
+                    if len(pending) >= 8:
+                        break
+        except (StopIteration, RuntimeError):
+            scan = None
+        for rid, rec in pending:
             if _maintenance_enabled():
                 break
-            if recordings.get(rec.get("id")) is rec:
-                rid = rec.get("id")
+            if recordings.get(rid) is rec and rid not in _backup_busy and not _recording_finalizing(rid, rec):
                 _metadata_backfill_busy.add(rid)
                 try:
                     await _measure_recording_duration(rec)
@@ -4913,6 +4991,7 @@ def _public_recording(rec: dict) -> dict:
     r.pop("chat_replay_source", None)
     local = _library_media_path(rec)
     r["local_available"] = bool(local)
+    r["capture_health"] = capture_policy.capture_summary(rec, finalizing=rec.get("id") in _finalizing_ids, local=bool(local))
     r["backup_status"] = _backup_record_status(rec, local_path=local)
     r["backup_playback"] = _mounted_backup_available(rec, local_path=local)
     r["duration_seconds"] = media_duration(rec.get("duration_seconds"))
@@ -5120,6 +5199,71 @@ def _journal_backup():
 _RESTART_REVIEW = "Application restarted; review and resume remaining files"
 
 
+def _sync_retry_scope():
+    # The logical vault marker survives an authorized remount. A changed
+    # destination, mirror or verification mode starts a new retry generation.
+    def stable(identity):
+        if valid_mounted_identity(identity) and identity.get("marker"):
+            return {"marker": identity["marker"]}
+        return identity
+    legacy = settings.get("backup_legacy_nested_destination") or {}
+    binding = [settings.get("backup_destination"), stable(settings.get("backup_destination_identity")),
+               legacy.get("destination"), stable(legacy.get("identity")),
+               [(t["destination"], stable(t.get("identity"))) for t in _mirror_targets()],
+               _fast_mounted_backup_enabled()]
+    return hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _sync_retry_key(rec, scope):
+    # Only bind to stable, inexpensive evidence; retries after a corrected
+    # policy are isolated from the previous destination. Do not hash local
+    # media as part of queue admission or persist paths in the diagnostic.
+    ref = rec.get("backup") or {}
+    return hashlib.sha256(json.dumps([scope, ref.get("media"), ref.get("md5"), ref.get("metadata_md5")],
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _sync_retry_ready(rec, scope, now):
+    retry = rec.get("backup_retry")
+    if not isinstance(retry, dict) or retry.get("key") != _sync_retry_key(rec, scope):
+        return True
+    retry_at = retry.get("retry_at")
+    return type(retry_at) in (int, float) and retry_at <= now
+
+
+def _sync_retry_public(rec):
+    retry = rec.get("backup_retry")
+    if not isinstance(retry, dict):
+        return None
+    return {key: retry.get(key) for key in ("attempts", "retry_at", "history")}
+
+
+def _settle_sync_retry(rec):
+    prior = rec.get("backup_retry")
+    if isinstance(prior, dict):
+        rec["backup_retry"] = {**prior, "attempts": 0, "retry_at": 0}
+
+
+def _defer_automatic_sync(job):
+    # Only explicit worker-wide failures can close the circuit; a per-object
+    # timeout, missing file or access problem must not starve other recordings.
+    delay = 120
+    now = time.time()
+    prior = _backup_progress.get("deferred")
+    scope = _sync_retry_scope()
+    if isinstance(prior, dict) and prior.get("scope") == scope and prior.get("until", 0) >= now - 3600:
+        delay = min(1800, max(120, (prior.get("delay") or 120) * 2))
+    deferred = {"scope": scope, "until": now + delay, "delay": delay}
+    job["deferred"] = deferred
+    _backup_progress["deferred"] = deferred
+
+
+def _sync_destination_deferred():
+    deferred = _backup_progress.get("deferred")
+    return (isinstance(deferred, dict) and type(deferred.get("until")) in (int, float)
+            and deferred["until"] > time.time() and deferred.get("scope") == _sync_retry_scope())
+
+
 def _replan_sync_after_restart(job):
     if (job.get("action") != "sync" or not settings.get("backup_auto")
             or not job.get("destination") or job["destination"] != settings.get("backup_destination")
@@ -5143,6 +5287,12 @@ def _replan_sync_after_restart(job):
 def _recover_backup_jobs():
     global _backup_job
     for job in state_store.jobs(STATE_FILE):
+        deferred = job.get("deferred")
+        if (isinstance(deferred, dict) and "deferred" not in _backup_progress
+                and type(deferred.get("until")) in (int, float)
+                and deferred["until"] < time.time() + 3600
+                and deferred.get("scope") == _sync_retry_scope()):
+            _backup_progress["deferred"] = deferred
         if _replan_sync_after_restart(job):
             # Never replay stale IDs or proofs. The monitor checks the live
             # destination and rebuilds the queue from current receipt state.
@@ -5483,7 +5633,7 @@ def _backup_record_status(rec, *, ignore_working=False, local_path=_UNOBSERVED_M
 
 def _quick_removal_ready(rec, *, pending=False):
     """A current receipt and unchanged local media, not proof of cloud durability."""
-    if not _fast_mounted_backup_enabled() or rec.get("is_favorite") or not _backup_eligible(rec):
+    if not _fast_mounted_backup_enabled() or cleanup_protected(rec) or not _backup_eligible(rec):
         return False
     local = _library_media_path(rec)
     # Only the already admitted in-process operation can inspect its own
@@ -6153,13 +6303,13 @@ def _check_eviction_policy(rec, job):
             job.get("destination_identity") != settings.get("backup_destination_identity") or
             job.get("mirrors", []) != _mirror_targets()):
         raise EvictionPolicyChanged("Eviction policy changed; local media retained")
-    if job.get("verified_only") and rec.get("is_favorite"):
+    if job.get("verified_only") and cleanup_protected(rec):
         raise EvictionPolicyChanged("Favorite protected; local media retained", stop=False)
     if job.get("quick_remove"):
         if (not _fast_mounted_backup_enabled() or job.get("automatic_cleanup")
                 or job.get("legacy_nested_destination") != settings.get("backup_legacy_nested_destination")):
             raise EvictionPolicyChanged("Mounted removal policy changed; local media retained")
-        if rec.get("is_favorite"):
+        if cleanup_protected(rec):
             raise EvictionPolicyChanged("Favorite protected; local media retained", stop=False)
     if job.get("automatic_cleanup"):
         reserve = _reserve_bytes()
@@ -6167,7 +6317,10 @@ def _check_eviction_policy(rec, job):
         if (not settings.get("backup_auto") or not settings.get("backup_auto_cleanup") or
                 settings.get("backup_destination_kind") != "direct_cloud" or not reserve):
             raise EvictionPolicyChanged("Automatic cleanup policy changed; local media retained")
-        if rec.get("created_at", 0) > cutoff:
+        created = retention_timestamp(rec)
+        if created is None:
+            raise EvictionPolicyChanged("Recording age is unknown; local media retained", stop=False)
+        if created > cutoff:
             raise EvictionPolicyChanged("Recording is within the current retention period; local media retained", stop=False)
         try:
             needs_space = shutil.disk_usage(RECORDINGS_DIR).free < 2 * reserve
@@ -6203,7 +6356,7 @@ _REMOVAL_POLICY_FIELDS = ("backup_destination", "backup_destination_identity", "
 
 
 _REMOVAL_RECORD_FIELDS = ("backup_removal","backup","backup_checksum_required","backup_error","backup_copies",
-    "filepath","local_removed_at","bytes","id","status","is_favorite","created_at")
+    "filepath","local_removed_at","bytes","id","status","is_favorite","is_pinned","pinned","created_at")
 
 
 def _publication_precondition(rec,revision,*,exclusive_path=True):
@@ -6635,8 +6788,10 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             rec.pop("backup_error",None)
             if rec.get("backup",{}).get("verification_method","checksum")=="checksum":
                 rec.pop("backup_checksum_required",None)
+            _settle_sync_retry(rec)
         # No await between the last sample and the guarded SQLite commit.
-        _commit_receipt_state(rec,finish,backup_policy=sync_policy,recording_precondition=precondition)
+        _commit_receipt_state(rec,finish,fields=("backup_error","backup_checksum_required","backup_retry"),
+                              backup_policy=sync_policy,recording_precondition=precondition)
         if not _metadata_owner_current():
             raise RuntimeError("Synchronization commit requires reconciliation")
 
@@ -6920,11 +7075,17 @@ async def _backup_one_owned(rec, destination, action, *, eviction_job=None, oper
             check_owner()
         if reuse:
             candidate = {**initial_ref, "destination_identity": location["identity"]}
-            if not fast and (candidate != initial_ref or rec.get("backup_error")):
+            # Legacy mounts without a persistent marker still require the
+            # old sidecar as independent corroboration when rebinding.
+            if not fast and candidate != initial_ref and not same_persistent_mount(
+                    initial_ref.get("destination_identity"), candidate.get("destination_identity")):
                 if (await call_backup("verify", timeout=240, ref=candidate)).get("verified") is not True:
-                    raise RuntimeError("Existing backup could not be verified; no duplicate media uploaded")
+                    raise BackupOperationError("Existing backup could not be verified; no duplicate media uploaded",
+                                               "media_unverified", "verify")
                 check_owner()
-            # Metadata may be stale, but there is no reason to copy the video.
+            # On the same authorized destination (including approved remount),
+            # the worker verifies media independently and may reconstruct a
+            # missing sidecar. It will not replace a different existing object.
             proof = await call_backup("sync_metadata_fast" if fast else "sync_metadata", timeout=300,
                                       ref=candidate,metadata=metadata,proof_identity=True)
             updated=proof.get("ref")
@@ -7404,9 +7565,39 @@ async def _run_backup(job):
                         job["state"] = "cancelled"
                 job["state"] = {"pausing": "paused", "cancelling": "cancelled"}.get(job["state"], job["state"])
                 return
-        for index in range(job["done"], len(job["ids"])):
+        index = job["done"]
+        auto_sync = job.get("automatic_sync") is True and job["action"] == "sync"
+        known = set(job["ids"]) if auto_sync else set()
+        scan_after = time.monotonic()
+        while index < len(job["ids"]):
             if job["state"] in ("pausing", "cancelling"):
                 break
+            # Interleave up to four fresh recordings per eight completed
+            # operations, but never preempt an active transfer. Bound scans
+            # and only add work under the still-current authorization.
+            if (auto_sync and index > 0 and index % 8 == 0 and time.monotonic() >= scan_after
+                    and settings.get("backup_auto") and not _maintenance_enabled()
+                    and job["destination"] == settings.get("backup_destination")
+                    and job.get("destination_identity") == settings.get("backup_destination_identity")
+                    and job.get("mirrors", []) == _mirror_targets()):
+                from itertools import islice
+                fresh = []
+                for new_id in islice(reversed(recordings), 256):
+                    candidate = recordings[new_id]
+                    if (new_id not in known and not candidate.get("backup") and not candidate.get("backup_error")
+                            and _backup_eligible(candidate)
+                            and _sync_category(candidate, _backup_record_status(candidate), False) == "new"):
+                        fresh.append(new_id)
+                        if len(fresh) == 4:
+                            break
+                if fresh:
+                    job["ids"][index:index] = fresh
+                    known.update(fresh)
+                    job["total"] = len(job["ids"])
+                    job["total_bytes"] = job.get("total_bytes", 0) + sum(
+                        int(recordings[new_id].get("bytes") or 0) for new_id in fresh)
+                    _backup_progress["total"] = job["total"]
+                scan_after = time.monotonic() + 15
             rid = job["ids"][index]
             rec = recordings.get(rid)
             _backup_progress["current"] = rid
@@ -7419,8 +7610,9 @@ async def _run_backup(job):
                 if job["action"] == "recover":
                     job["processed_bytes"] += await _recover_one(rid,job)
                     job["succeeded"] += 1
-                    job["done"] = index + 1
-                    _backup_progress["done"] = job["done"]
+                    index += 1
+                    job["done"] = index
+                    _backup_progress["done"] = index
                     _journal_backup()
                     continue
                 if rec is None:
@@ -7459,8 +7651,27 @@ async def _run_backup(job):
                         # the original job failure.
                         pass
                 job["failed"][rid] = error
+                details = backup_failure_details(exc, job["action"])
+                job.setdefault("failure_details", {})[rid] = details
                 job["error"] = error
                 _backup_progress["error"] = error
+                worker_wide = details["code"] in ("busy", "worker_unavailable", "reply_uncertain")
+                if (job["action"] == "sync" and not worker_wide and rec is not None
+                        and recordings.get(rid) is rec and rid not in _backup_operations
+                        and job["state"] == "running" and not _local_path_requires_review(rec)
+                        and job["destination"] == settings.get("backup_destination")
+                        and job.get("destination_identity") == settings.get("backup_destination_identity")
+                        and job.get("mirrors", []) == _mirror_targets()):
+                    retry = backup_retry_state(rec.get("backup_retry"), details,
+                        key=_sync_retry_key(rec, _sync_retry_scope()), now=time.time(),
+                        interval=max(5, int(settings.get("backup_interval_minutes", 30))) * 60)
+                    try:
+                        _commit_receipt_state(rec, lambda: rec.update(backup_retry=retry), fields=("backup_retry",))
+                    except (RuntimeError, OSError, sqlite3.Error):
+                        logger.warning("Could not persist backup retry diagnostics")
+                if auto_sync and worker_wide and job["state"] == "running":
+                    _defer_automatic_sync(job)
+                    job["state"] = "cancelling"
                 if mounted_sync and job["state"] == "running":
                     # A mount can disappear after the preflight. Distinguish
                     # a destination-wide outage from an individual file error.
@@ -7468,12 +7679,15 @@ async def _run_backup(job):
                     if problem:
                         job["error"] = problem
                         if job["state"] == "running":
+                            if auto_sync:
+                                _defer_automatic_sync(job)
                             job["state"] = "cancelling"
             finally:
                 if owns_busy:
                     _backup_busy.discard(rid)
-            job["done"] = index + 1
-            _backup_progress["done"] = job["done"]
+            index += 1
+            job["done"] = index
+            _backup_progress["done"] = index
             _journal_backup()
         job["state"] = {"pausing":"paused", "cancelling":"cancelled"}.get(job["state"], "completed")
     except asyncio.CancelledError:
@@ -7489,6 +7703,8 @@ async def _run_backup(job):
         job["current"] = None
         job["current_file"] = None
         job["finished_at"] = time.time()
+        job["outcome"] = ("partial" if job.get("succeeded") else "blocked") if job.get("deferred") else (
+            "completed_with_failures" if job["state"] == "completed" and job.get("failed") else job["state"])
         finished = time.time()
         if not job.get("fresh_only"):
             _backup_progress["last_periodic_finished"] = finished
@@ -7511,6 +7727,8 @@ def _launch_backup(job):
         raise HTTPException(409, "Removal mode changed or not authorized; select recordings again")
     _backup_job = job
     job.pop("restart_pending", None)
+    job.pop("deferred", None)
+    job.pop("outcome", None)
     job.update(state="running", finished_at=None, error=None)
     try:
         _journal_backup()
@@ -7660,7 +7878,7 @@ async def backup_bulk(req: BackupBulkRequest):
             raise HTTPException(409, "Selection includes an unavailable or active recording")
         if quick_remove and not _quick_removal_ready(rec):
             raise HTTPException(409, "Select only current quick-checked local copies; favorites are protected")
-        if req.action == "evict" and not quick_remove and (rec.get("is_favorite") or not _library_media_path(rec) or _backup_record_status(rec) != "verified"):
+        if req.action == "evict" and not quick_remove and (cleanup_protected(rec) or not _library_media_path(rec) or _backup_record_status(rec) != "verified"):
             raise HTTPException(409, "Bulk removal requires verified local media; favorites are protected")
         if req.action == "check" and not rec.get("backup"):
             raise HTTPException(409, "Verification requires an existing backup receipt")
@@ -7672,31 +7890,108 @@ async def backup_bulk(req: BackupBulkRequest):
     return {"ok":True, "job":_job_public(_backup_job)}
 
 
-def _cleanup_candidates():
-    if not _reserve_bytes():
-        return []
+def _cleanup_plan(*, preview=False):
+    # Existing direct-cloud emergency policy only; this projection never
+    # grants permission or substitutes for the immediate deletion fences.
+    reserve = _reserve_bytes()
+    result = {"recordings": [], "bytes": 0, "skipped": {}, "truncated": False,
+              "target_bytes": 0, "remaining_target_bytes": 0}
+    if not reserve:
+        result["status"] = "reserve_disabled"
+        return result
     try:
-        shortage=max(0,2*_reserve_bytes()-shutil.disk_usage(RECORDINGS_DIR).free)
+        shortage = max(0, 2 * reserve - shutil.disk_usage(RECORDINGS_DIR).free)
     except OSError:
-        return []
-    cutoff=time.time()-max(0,int(settings.get("backup_keep_local_days",7)))*86400
-    chosen=[]
-    for rec in sorted(recordings.values(),key=lambda r:r.get("created_at",0)):
-        if shortage<=0: break
-        if rec.get("is_favorite") or rec.get("created_at",0)>cutoff or not _backup_eligible(rec) or _backup_record_status(rec)!="verified":
+        result["status"] = "volume_unavailable"
+        return result
+    result["target_bytes"] = shortage
+    result["status"] = "review" if shortage else "space_target_met"
+    if not shortage:
+        return result
+    cutoff = time.time() - max(0, int(settings.get("backup_keep_local_days", 7))) * 86400
+
+    def skip(reason):
+        result["skipped"][reason] = result["skipped"].get(reason, 0) + 1
+
+    # A path may be indexed twice, even if its inode has only one link.
+    # Lexical normalization uses the same alias rule as the deletion guard.
+    path_key = _removal_path_key()
+    paths = {}
+    for rec in recordings.values():
+        if rec.get("filepath") not in (None, ""):
+            try:
+                key = path_key(rec["filepath"])
+                paths[key] = paths.get(key, 0) + 1
+            except (ValueError, TypeError, state_store.SnapshotConflict):
+                # The commit guard would refuse an invalid indexed owner.
+                # Don't advertise potentially destructive candidates either.
+                result["status"] = "index_requires_review"
+                result["remaining_target_bytes"] = shortage
+                return result
+
+    for examined, rec in enumerate(sorted(recordings.values(), key=lambda r: retention_timestamp(r) or float("inf"))):
+        if shortage <= 0:
+            break
+        if preview and examined >= 10_000:
+            result["truncated"] = True
+            break
+        if cleanup_protected(rec):
+            skip("favorite_or_pin")
             continue
-        local=_library_media_path(rec)
-        if not local: continue
-        size=local.stat().st_size
-        chosen.append({"id":rec["id"],"filename":rec.get("filename"),"bytes":size})
-        shortage-=size
-    return chosen
+        created = retention_timestamp(rec)
+        if created is None:
+            skip("retention_age_unknown")
+            continue
+        if created > cutoff:
+            skip("retention_window")
+            continue
+        rid = rec.get("id")
+        if rec.get("status") not in FINISHED or rid in _backup_busy or _recording_finalizing(rid, rec):
+            skip("active_or_unavailable")
+            continue
+        if _local_path_requires_review(rec) or _removal_unresolved(rec) or _private_capture_indexed(rec):
+            skip("requires_reconciliation")
+            continue
+        if not rec.get("backup"):
+            skip("no_verified_copy")
+            continue
+        local = _library_media_path(rec)
+        if not local:
+            skip("no_local_copy")
+            continue
+        try:
+            # Do not follow a link or count an alternate name of this media.
+            info = local.lstat()
+            if (_removal_path(rec) != local or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1 or paths.get(path_key(rec["filepath"]), 0) != 1):
+                skip("path_not_exclusive")
+                continue
+        except (OSError, RuntimeError, ValueError, TypeError, state_store.SnapshotConflict):
+            skip("path_not_exclusive")
+            continue
+        if _backup_record_status(rec, local_path=local) != "verified":
+            skip("no_verified_copy")
+            continue
+        size = info.st_size
+        result["recordings"].append({"id": rid, "filename": rec.get("filename"), "bytes": size,
+                                     "reason": "older_verified_local_copy"})
+        result["bytes"] += size
+        shortage -= size
+    result["remaining_target_bytes"] = max(0, shortage)
+    return result
+
+
+def _cleanup_candidates():
+    return _cleanup_plan()["recordings"]
 
 
 @app.get("/api/backup/cleanup-plan")
 async def backup_cleanup_plan():
-    rows=_cleanup_candidates()
-    return {"recordings":rows,"bytes":sum(r["bytes"] for r in rows),"automatic_allowed":settings.get("backup_destination_kind")=="direct_cloud","enabled":bool(settings.get("backup_auto_cleanup"))}
+    direct = settings.get("backup_destination_kind") == "direct_cloud"
+    return {**_cleanup_plan(preview=True), "policy": "low_space_backup_cleanup",
+            "automatic_allowed": direct, "enabled": bool(settings.get("backup_auto_cleanup")),
+            "automatic_blocked_reason": None if direct else "requires_direct_cloud",
+            "estimate_only": True}
 
 
 def _backup_interval_elapsed():
@@ -7746,11 +8041,15 @@ def _sync_category(rec, status, fast):
     return "retry" if status == "unverified" else "review"
 
 
-def _sync_queue(*, fresh_only=False):
-    """Prioritize first copies over retries and potentially large remount sweeps."""
+def _sync_queue(*, fresh_only=False, automatic=False):
+    """One incremental planner; explicit manual sync bypasses automatic backoff."""
     fast = _fast_mounted_backup_enabled()
     groups = {"new": [], "retry": [], "update": []}
+    scope = _sync_retry_scope() if automatic else None
+    now = time.time()
     for rid, rec in recordings.items():
+        if automatic and not _sync_retry_ready(rec, scope, now):
+            continue
         if fresh_only and (rec.get("backup") or rec.get("backup_error")):
             continue
         if not _backup_eligible(rec):
@@ -7763,8 +8062,11 @@ def _sync_queue(*, fresh_only=False):
 
 async def _backup_monitor():
     while True:
+        _operations.pulse("backup_monitor")
         await asyncio.sleep(30)
         try:
+            if _sync_destination_deferred():
+                continue
             # Recognition runs even with automatic uploads disabled. Never
             # change an active or destructive job's saved authorization.
             if _has_persistent_mount(settings.get("backup_destination_identity")):
@@ -7786,7 +8088,7 @@ async def _backup_monitor():
                     if candidates:
                         _start_backup("evict",[r["id"] for r in candidates],verified_only=True,automatic_cleanup=True)
                         continue
-            pending = _sync_queue(fresh_only=not periodic)
+            pending = _sync_queue(fresh_only=not periodic, automatic=True)
             if pending:
                 snapshot = _mounted_backup_snapshot()
                 if snapshot[0].startswith("/"):
@@ -7835,8 +8137,13 @@ async def backup_status():
             worker=await call_backup("ping", timeout=2)
             transfer=worker.get("transfer") if _backup_progress["running"] else None
             catalog_fast_available=_catalog_fast_supported(worker)
+            protocol = worker.get("worker_status_protocol")
+            _operations.note_worker("reachable", type(protocol) is int and protocol == 1)
         except RuntimeError:
             worker_available = False
+            _operations.note_worker("unreachable")
+    else:
+        _operations.note_worker("socket_absent")
     # Construct the view after the only await. Reuse observations within this
     # response, never across polls or in destructive action admission.
     rows = []
@@ -7858,7 +8165,8 @@ async def backup_status():
                      "bytes": rec.get("bytes", 0), "status": status, "local_available": bool(local),
                      "backup": rec.get("backup"), "copies": rec.get("backup_copies", []), "error": rec.get("backup_error"), "favorite": bool(rec.get("is_favorite")),
                      "publication_required": _private_capture_indexed(rec), "quick_removal_ready": ready,
-                     "removal_review": _removal_status(rec,local)})
+                     "removal_review": _removal_status(rec,local),
+                     "retry": _sync_retry_public(rec)})
         if status in counts:
             counts[status] += 1
     blocker = _backup_blocker()
@@ -8777,7 +9085,8 @@ async def recording_viewers(rec_id: str):
     backup_playback = backup_playback_mode is not None
     suffix = available_path.suffix if playable else Path(rec.get("filename") or "").suffix
     raw_flv = (playable or backup_playback) and suffix.lower() == ".flv"
-    return {"samples": samples, "summary": viewer_summary(samples), "interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
+    return {"samples": samples, "summary": viewer_summary(samples),
+            "sample_spacing": viewer_coverage(samples, rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL)), "interval_seconds": rec.get("viewer_target_interval_seconds", SAMPLE_INTERVAL),
             "viewer_probe_policy":{"adaptive_used":rec.get("viewer_adaptive_sampling") is True,
                 "current_interval_seconds":_viewer_probe_interval(rec) if rec.get("status")=="recording" and not _viewer_access_refused(rec) else None,
                 "room_user_semantics":"unverified",
@@ -9097,68 +9406,38 @@ async def recording_playback(rec_id: str, req: PlaybackPositionRequest):
     return await future
 
 
-_thumbnail_slots = asyncio.Semaphore(1)
-_thumbnail_cache = OrderedDict()
+_thumbnail_cache = ThumbnailCache()
 
 
 @app.get("/api/recordings/{rec_id}/thumbnail")
-async def recording_thumbnail(rec_id: str):
-    rec=recordings.get(rec_id)
-    if not rec or rec.get("status") not in FINISHED or _recording_finalizing(rec_id,rec):
-        raise HTTPException(404,"Thumbnail unavailable")
-    path=_library_media_path(rec)
-    if not path or path.suffix.lower() in (".mp3",".m4a",".aac",".wav",".ogg"):
-        raise HTTPException(404,"Thumbnail requires local video")
+async def recording_thumbnail(rec_id: str, at: int = 0):
+    if type(at) is not int or not 0 <= at < MAX_DURATION:
+        raise HTTPException(400, "Invalid thumbnail timestamp")
+    rec = recordings.get(rec_id)
+    if not rec or rec.get("status") not in FINISHED or _recording_finalizing(rec_id, rec):
+        raise HTTPException(404, "Thumbnail unavailable")
+    path = _library_media_path(rec)
+    if not path or path.suffix.lower() in (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus"):
+        raise HTTPException(404, "Thumbnail requires local video")
+    duration = media_duration(rec.get("duration_seconds"))
+    if at and duration is not None and at >= duration:
+        raise HTTPException(400, "Thumbnail timestamp is outside the recording")
+    require_current = _local_delivery_guard(rec)
     try:
-        path=_media_path(str(path))
-        signature=tuple(_backup_signature(path))
-    except (ValueError,OSError):
-        raise HTTPException(404,"Thumbnail unavailable") from None
-    key=(str(path),signature)
-    if key in _thumbnail_cache:
-        _thumbnail_cache.move_to_end(key)
-        return Response(_thumbnail_cache[key],media_type="image/jpeg")
-    try:
-        await asyncio.wait_for(_thumbnail_slots.acquire(),timeout=2)
-    except asyncio.TimeoutError:
-        raise HTTPException(503,"Thumbnail generator busy") from None
-    proc=None
-    try:
-        if key in _thumbnail_cache:
-            _thumbnail_cache.move_to_end(key)
-            return Response(_thumbnail_cache[key],media_type="image/jpeg")
-        # Decode one small frame, no external protocols, no persisted image file.
-        # Keep a single decoder and bounded output in memory.
-        proc=await asyncio.create_subprocess_exec("ffmpeg","-nostdin","-v","error",
-            "-protocol_whitelist","file","-format_whitelist","mov,matroska,webm,mpegts,flv",
-            "-threads","1","-ss","0","-i",str(path),"-map","0:v:0","-frames:v","1",
-            "-vf","scale=320:320:force_original_aspect_ratio=decrease","-threads","1",
-            "-c:v","mjpeg","-q:v","5","-f","image2pipe","pipe:1",
-            stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
-        async def output():
-            data=await proc.stdout.read(256*1024+1)
-            if len(data)>256*1024:
-                raise ValueError("Oversize thumbnail")
-            # read(n) may return a partial pipe buffer; collect until EOF.
-            while chunk:=await proc.stdout.read(65536):
-                data+=chunk
-                if len(data)>256*1024: raise ValueError("Oversize thumbnail")
-            await proc.wait()
-            return data
-        data=await asyncio.wait_for(output(),timeout=12)
-        if proc.returncode!=0 or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9") or tuple(_backup_signature(path))!=signature:
+        bounded_path = _media_path(str(path))
+        identity = media_identity(bounded_path)
+        data = await _thumbnail_cache.get(bounded_path, identity, at)
+        require_current()
+        if (not data or rec.get("status") not in FINISHED or _recording_finalizing(rec_id, rec)
+                or _library_media_path(rec) != path or _media_path(str(path)) != bounded_path
+                or media_identity(bounded_path) != identity):
             raise ValueError("Thumbnail unavailable")
-        _thumbnail_cache[key]=data
-        while len(_thumbnail_cache)>64: _thumbnail_cache.popitem(last=False)
-        return Response(data,media_type="image/jpeg")
-    except (ValueError,OSError,asyncio.TimeoutError):
-        raise HTTPException(404,"Thumbnail unavailable") from None
-    finally:
-        if proc is not None and proc.returncode is None:
-            try: proc.kill()
-            except ProcessLookupError: pass
-            await proc.communicate()
-        _thumbnail_slots.release()
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+    except ThumbnailBusy:
+        raise HTTPException(503, "Thumbnail generator busy",
+                            headers={"Retry-After": "2", "Cache-Control": "no-store"}) from None
+    except (ValueError, OSError, RuntimeError):
+        raise HTTPException(404, "Thumbnail unavailable") from None
 
 
 @app.post("/api/recordings/{rec_id}/favorite")
@@ -9475,6 +9754,9 @@ async def cut_recording(rec_id: str, req: CutRecordingRequest):
     ffmpeg_threads = get_ffmpeg_threads()
     if dst_path.exists():
         raise HTTPException(409,"Clip path already exists")
+    # Bound requests waiting on the shared media process lane.
+    if len(_clip_busy) >= (1 if _is_pi() else 3):
+        raise HTTPException(429, "Clip capacity is busy; retry later", headers={"Retry-After": "5"})
     _clip_busy.add(rec_id)
     clip_rec_id=None
 
@@ -9893,6 +10175,8 @@ async def version():
         "hardened": HARDENED,
         "egress_policy": "public-web" if HARDENED else "compatibility",
         "settings_cas_version": 1,
+        "dashboard_events_version": 1,
+        "capture_outcomes_version": 1,
     }
 
 
@@ -9906,6 +10190,40 @@ async def operations_status():
             1 for rec in recordings.values() if rec.get("capture_recovery_review")
         ),
     }
+
+
+@app.get("/api/operations/readiness")
+async def operations_readiness(request: Request):
+    """Authenticated, bounded observation; never contacts the worker."""
+    _require_maintenance_auth(request)
+    telemetry = _operations.summary()
+    monitor = telemetry["loops"].get("channel_monitor", {})
+    lifecycle = bool(_state_owner_check is not None and not _capture_shutdown)
+    state_ok = bool(lifecycle and not _state_load_failed and _metadata_owner_current())
+    checkpoint = None
+    if state_ok and _state_removal_checkpoint is not None:
+        try:
+            checkpoint = _state_removal_checkpoint.capacity()
+        except (OSError, state_store.SnapshotConflict):
+            state_ok = False
+    age = monitor.get("progress_age_seconds")
+    monitor_ok = monitor.get("state") == "running" and age is not None and age <= 60
+    ready = state_ok and monitor_ok and telemetry["last_state_save"] != "failed"
+    pending = max(0, _backup_progress.get("total", 0) - _backup_progress.get("done", 0))
+    body = {
+        **telemetry, "ready": ready,
+        "accepting_new_work": ready and not _maintenance_enabled(),
+        "metadata": {"owner_current": state_ok, "rollback_export_current": bool(_state_export_current),
+                     "removal_checkpoint": checkpoint},
+        "capture": {"finalizing": len(_finalizing_ids)},
+        "batch": {"backup_running": bool(_backup_progress["running"]), "backup_remaining": pending,
+                  "backup_worker": "socket_present_unverified" if BACKUP_SOCKET.exists() else "socket_absent",
+                  "worker_observation": _operations.worker_summary(),
+                  "backup_monitor": telemetry["loops"].get("backup_monitor", {}).get("state", "unknown"),
+                  "transcription_active": len(_transcription_busy), "clips_active": len(_clip_busy),
+                  "metadata_active": len(_metadata_backfill_busy)},
+    }
+    return JSONResponse(body, status_code=200 if ready else 503, headers={"Cache-Control": "no-store"})
 
 
 class MaintenanceDrainRequest(BaseModel):
@@ -9938,6 +10256,25 @@ def _require_maintenance_auth(request):
     if not _load_account():
         raise HTTPException(401, "Authentication required")
     require_auth(request)
+
+
+_dashboard_events = DashboardEvents()
+
+
+@app.get("/api/operations/events")
+async def dashboard_events(request: Request):
+    """An authenticated invalidation hint, never a data or control channel."""
+    _require_maintenance_auth(request)
+    token = _request_session(request)
+    response = _dashboard_events.response(
+        lambda: _is_valid_session(token),
+        lambda: (_state_owner_revision, _state_load_failed, _state_export_current,
+                 _maintenance_state["generation"], len(channels), len(recordings)),
+    )
+    if response is None:
+        raise HTTPException(429, "Dashboard stream capacity reached; use polling",
+                            headers={"Retry-After": "20", "Cache-Control": "no-store"})
+    return response
 
 
 @app.get("/api/operations/maintenance")
@@ -10361,25 +10698,17 @@ async def storage_review():
 
 @app.get("/api/disk")
 async def disk_usage():
-    global _disk_cache, _disk_cache_ts
-    now = time.time()
-    if _disk_cache and now - _disk_cache_ts < get_disk_cache_ttl():
-        return {**_disk_cache, "reserve_bytes": _reserve_bytes(), "reserve_reached": _disk_cache["free"] < _reserve_bytes()}
-    try:
-        usage     = shutil.disk_usage(str(RECORDINGS_DIR))
-        rec_bytes = sum(
-            f.stat().st_size for f in RECORDINGS_DIR.rglob("*")
-            if f.is_file() and f.name != "state.json"
-        )
-        _disk_cache = {
-            "total": usage.total, "used": usage.used,
-            "free":  usage.free,  "recordings_bytes": rec_bytes,
-            "reserve_bytes": _reserve_bytes(), "reserve_reached": usage.free < _reserve_bytes(),
-        }
-        _disk_cache_ts = now
-        return _disk_cache
-    except Exception:
-        return {"total": 0, "used": 0, "free": 0, "recordings_bytes": 0}
+    # Use the active per-channel ids, not a scan of the historical catalog.
+    active = {}
+    for ch in channels.values():
+        rid = ch.get("recording_id")
+        rec = recordings.get(rid)
+        if rec is not None and rec.get("status") in ("recording", "starting"):
+            active[rid] = rec.get("bytes")
+    other_writers = bool(_finalizing_ids or _clip_busy or _backup_busy)
+    return await _volume_telemetry.get(RECORDINGS_DIR, ttl=get_disk_cache_ttl(),
+                                       reserve=_reserve_bytes(), captures=active,
+                                       other_writers=other_writers)
 
 
 @app.get("/api/export")

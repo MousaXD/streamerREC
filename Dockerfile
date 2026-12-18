@@ -41,7 +41,7 @@ COPY requirements.lock .
 # public wheel before resolving the locked application dependencies.
 RUN printf '%s\n' 'pip==26.3 --hash=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13' \
     | python -m pip install --no-cache-dir --require-hashes --no-deps --only-binary=:all: -r /dev/stdin
-COPY main.py tiktok_capture.py bigo.py bigo_recorder.py capture_evidence.py network_policy.py live_features.py recording_library.py media_metadata.py tiktok_viewers.py backup_bridge.py state_store.py recovery.py library_annotations.py highlight_suggestions.py transcript_tools.py engagement.py euler_events.py local_signer_events.py chat_replay.py index.html curl_content_policy.py fixed_curl_build.py fixed_curl_inputs.py ./
+COPY main.py tiktok_capture.py bigo.py bigo_recorder.py capture_evidence.py network_policy.py live_features.py recording_library.py media_metadata.py tiktok_viewers.py backup_bridge.py state_store.py recovery.py library_annotations.py highlight_suggestions.py transcript_tools.py engagement.py euler_events.py local_signer_events.py chat_replay.py index.html curl_content_policy.py fixed_curl_build.py fixed_curl_inputs.py operations_runtime.py capture_policy.py dashboard_updates.py storage_insights.py ./
 # Keep the official cross-platform lock for host tests. For this exact Linux
 # build, replace only the curl-cffi artifact with the verified local wheel.
 # Retain build provenance and upstream notices; keep HTTP containment too.

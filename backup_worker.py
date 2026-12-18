@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import math
@@ -84,6 +85,40 @@ WORKER_SOURCE_FINGERPRINT = _source_fingerprint()
 # Public process-instance discriminator, not a credential or an attestation.
 # Only returned on an explicit identity request within legacy-safe ping.
 WORKER_INSTANCE = os.urandom(16).hex()
+
+
+class BackupEvidenceError(RuntimeError):
+    """Safe fixed diagnostic about an observed failure, never a receipt."""
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def _failure_code(exc):
+    if isinstance(exc, BackupEvidenceError):
+        return exc.code
+    if isinstance(exc, FileNotFoundError):
+        return 'object_missing'
+    if isinstance(exc, PermissionError):
+        return 'permission'
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return 'timeout'
+    if isinstance(exc, OSError):
+        return 'no_space' if exc.errno in (errno.ENOSPC, errno.EDQUOT) else 'destination_io'
+    if isinstance(exc, (ValueError, KeyError, TypeError, RecursionError)):
+        return 'invalid_request'
+    message=str(exc).lower()
+    if 'busy' in message or 'already running' in message or 'has not stopped' in message:
+        return 'busy'
+    if 'timed out' in message:
+        return 'timeout'
+    if 'destination filesystem changed' in message or 'destination marker' in message:
+        return 'destination_changed'
+    if 'destination unavailable' in message:
+        return 'destination_io'
+    if 'checksum mismatch' in message or 'size differs' in message or 'timestamp changed' in message:
+        return 'media_unverified'
+    return 'unexpected'
 
 def _strict_json(raw):
     def unique(pairs):
@@ -167,6 +202,12 @@ def component(value):
 class BackupWorker:
     def __init__(self, root, control, executable='rclone'):
         self.root = Path(root).resolve(); self.control = Path(control).resolve(); self.executable = executable
+        limit = os.environ.get('STREAMREC_BACKUP_LIMIT_KIB', '')
+        if limit and (not re.fullmatch(r'[1-9][0-9]{0,6}', limit) or int(limit) > 1_000_000):
+            raise ValueError('STREAMREC_BACKUP_LIMIT_KIB must be an integer from 1 to 1000000')
+        # Host administrator option only. Socket callers do not control rclone
+        # flags, and this does not throttle a FUSE mount's independent uploader.
+        self.copy_limit = ['--bwlimit', limit + 'K'] if limit else []
         self.playback_cache = {}
         self.playback_generation = 0
         self.fast_metadata_cache = {}
@@ -324,7 +365,7 @@ class BackupWorker:
                 finally:
                     pending.clear();dropping=False
         try:
-            self._stream_command([*prefix,self.executable,'--retries','1','--low-level-retries','2',
+            self._stream_command([*prefix,self.executable,*self.copy_limit,'--retries','1','--low-level-retries','2',
                 '--contimeout','10s','--timeout','60s','--stats','1s','--stats-log-level','NOTICE',
                 '--transfers','1','--checkers','2','--multi-thread-streams','2','--buffer-size','8Mi',
                 '--use-json-log',*args],timeout,read_stats,progress=True)
@@ -597,11 +638,11 @@ class BackupWorker:
                 # Do not retry writing to a known existing immutable object.
                 try: Path(self.target_file(destination,relative)).lstat()
                 except FileNotFoundError: pass
-                else: raise RuntimeError('Existing immutable backup could not verify; local file retained')
+                else: raise BackupEvidenceError('immutable_conflict','Existing immutable backup could not verify; local file retained')
             self.run('copyto','--immutable','--checksum','--',str(path),self.target_file(destination,relative),timeout=7200)
             verified,identity=observe()
             if not verified:
-                raise RuntimeError('Destination could not verify size and MD5; local file retained')
+                raise BackupEvidenceError('media_unverified','Destination could not verify size and MD5; local file retained')
         return identity
 
     def mounted_media_stat(self, destination, relative, size, mtime_ns=None):
@@ -1466,9 +1507,14 @@ class BackupWorker:
             media_identity=self.mounted_object_identity(target,ref['media'],ref['bytes'])
             if media_identity[3]!=stamp: raise RuntimeError('Mounted backup changed during check')
             # Only read the small JSON sidecar, never the video bytes.
-            metadata_identity=self.mounted_object_identity(target,ref['metadata'],ref['metadata_bytes'])
+            try:
+                metadata_identity=self.mounted_object_identity(target,ref['metadata'],ref['metadata_bytes'])
+            except FileNotFoundError:
+                raise BackupEvidenceError('object_missing','Backup sidecar not observed; explicit sync can recheck it') from None
+            except RuntimeError:
+                raise BackupEvidenceError('metadata_invalid','Backup metadata missing or changed; sync required') from None
             if not self.stat_matches(target,ref['metadata'],ref['metadata_md5'],ref['metadata_bytes']):
-                raise RuntimeError('Backup metadata missing or changed; sync required')
+                raise BackupEvidenceError('metadata_invalid','Backup metadata missing or changed; sync required')
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during check')
             self.mounted_media_stat(target,ref['media'],ref['bytes'],stamp)
             if self.mounted_object_identity(target,ref['media'],ref['bytes'])!=media_identity:
@@ -1484,6 +1530,12 @@ class BackupWorker:
         if op=='catalog_record_fast': return self.catalog_record_fast(req['destination'],req['metadata'],req.get('destination_identity'))
         if op in ('check_metadata','sync_metadata','sync_metadata_fast'):
             ref=req['ref']; self.validate_receipt(ref)
+            if not isinstance(req['metadata'],dict) or req['metadata'].get('id')!=ref['media'].split('/')[3]:
+                # Preserve the legacy read-only negative contract and the
+                # execute() proof invalidation path. Only repair may write.
+                if op=='check_metadata':
+                    return {'verified':False}
+                raise ValueError('Recording metadata does not match backup receipt owner')
             target,identity=self.checked_destination_snapshot(ref['destination'],ref.get('destination_identity')); payload=self.metadata_payload(ref,req['metadata']); md5=hashlib.md5(payload,usedforsecurity=False).hexdigest()
             if op=='check_metadata':
                 # Compare the generated sidecar to its receipt, not the
@@ -1501,8 +1553,9 @@ class BackupWorker:
                 except FileNotFoundError: pass
                 else:
                     if not self.stat_matches(target,ref['metadata'],ref['metadata_md5'],ref['metadata_bytes']):
-                        raise RuntimeError('Backup metadata could not be verified; video left untouched')
-            elif not self.stat_matches(target,ref['media'],ref['md5'],ref['bytes']): raise RuntimeError('Backup media could not be verified')
+                        raise BackupEvidenceError('metadata_invalid','Backup metadata could not be verified; video left untouched')
+            elif not self.stat_matches(target,ref['media'],ref['md5'],ref['bytes']):
+                raise BackupEvidenceError('media_unverified','Backup media could not be verified')
             relative=ref['media'].rsplit('/',1)[0]+'/recording-'+md5+'.json'
             if self.identity(target)!=identity: raise RuntimeError('Destination filesystem changed during backup')
             if self.mounted_object_identity(target,ref['media'],ref['bytes'])!=media_identity:
@@ -1716,7 +1769,7 @@ class BoundedBackupServer(socketserver.ThreadingUnixStreamServer):
             try:
                 # This runs in the accept loop, not a bounded worker thread.
                 request.settimeout(BUSY_REPLY_TIMEOUT)
-                request.sendall(b'{"ok":false,"error":"Backup worker busy"}\n')
+                request.sendall(b'{"ok":false,"error":"Backup worker busy","error_code":"busy"}\n')
             except OSError: pass
             finally: self.shutdown_request(request)
             return
@@ -1846,7 +1899,9 @@ class Handler(socketserver.StreamRequestHandler):
                     result['proof_identity']={'schema':1,'instance':WORKER_INSTANCE,'epoch':proof_epoch}
             response={'ok':True,**result}
         except (ValueError,KeyError,TypeError,RuntimeError,OSError,subprocess.TimeoutExpired,RecursionError) as exc:
-            response={'ok':False,'error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else 'Backup operation failed'}
+            # Do not return OSError details: they can contain host paths.
+            response={'ok':False,'error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else 'Backup operation failed',
+                      'error_code':_failure_code(exc)}
         try:
             # Catalog metadata is bounded UTF-8 on disk. ASCII escaping can
             # expand it beyond the bridge's frame limit despite valid input.

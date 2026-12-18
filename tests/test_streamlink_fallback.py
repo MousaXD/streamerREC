@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -114,7 +115,7 @@ args=sys.argv[1:]; assert '--no-config' in args and '--no-plugin-sideloading' in
 assert args[args.index('--http-proxy')+1]=='http://egress:3128'
 out=args[args.index('--output')+1]; assert out.endswith('.flv')
 raise SystemExit(subprocess.call(['ffmpeg','-hide_banner','-loglevel','error','-f','lavfi','-i','color=c=black:s=64x64:r=5','-t','3','-c:v','libx264','-threads','1','-f','flv',out]))
-''');exe.chmod(0o755)
+'''.replace('#!/usr/local/bin/python', '#!'+sys.executable, 1));exe.chmod(0o755)
             ch={'id':'testch','url':URL,'platform':'TikTok','display_name':'Fixture','recording_id':'testrec','capture_engine':'yt-dlp','engine_checked_at':time.time(),'monitoring':False}
             rec={'id':'testrec','channel_id':'testch','url':URL,'platform':'TikTok','quality':'best','format':'mp4','status':'starting','created_at':time.time(),'bytes':0,'log':[],'viewer_samples':[]}
             with patch.object(main,'channels',{'testch':ch}),patch.object(main,'recordings',{'testrec':rec}),patch.object(main,'RECORDINGS_DIR',recordings_dir),patch.object(main,'STATE_FILE',root/'state.json'),patch.object(main,'_state_export_current',False),patch.object(main,'HARDENED',True),patch.object(main,'EGRESS_PROXY','http://egress:3128'),patch.dict(main.settings,{'auto_retry':False,'auto_convert_mp4':False,'webhook_url':''}),patch.dict(os.environ,{'PATH':str(bin_dir)+':'+os.environ['PATH']}),patch('main._save_state'),patch('main._probe_tiktok_streamlink',AsyncMock(return_value={'is_live':True,'capture_engine':'streamlink'})) as choose:

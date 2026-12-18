@@ -1081,7 +1081,7 @@ input:focus-visible,select:focus-visible,.fg input:focus,.fg select:focus,.searc
 <!-- Creator comparison -->
 <div class="ov" id="compareOv" onclick="if(event.target===this)closeCreatorComparison()">
   <div class="modal player-modal" role="dialog" aria-modal="true" aria-labelledby="compareTitle"><div class="player-head"><h2 id="compareTitle">Compare creators</h2><button class="btn btn-ghost" onclick="closeCreatorComparison()">Close</button></div>
-    <p class="helptext">Finished live recording files only, excluding clips. Measured duration is captured media time, not total broadcast time. Viewer peaks are observed values; sampling coverage varies. Only confirmed TikTok room IDs are grouped.</p><div id="compareRows" style="overflow:auto"></div>
+    <p class="helptext">Finished live recording files only, excluding clips. Measured duration is captured media time, not total broadcast time. Viewer peaks are observed values; sampling coverage varies. Only confirmed TikTok room IDs are grouped. Completion counts refer to terminal recording segments with evidence they started, not all broadcasts. The peak trend compares the last two complete seven-day UTC windows.</p><div id="compareRows" style="overflow:auto"></div>
   </div>
 </div>
 <!-- Recording labels -->
@@ -1192,6 +1192,8 @@ input:focus-visible,select:focus-visible,.fg input:focus,.fg select:focus,.searc
 <script>
 const API='';
 let channels={}, recs={}, settings={}, acc={exists:false,authed:false}, hardened=false;
+let dashboardEventsVersion=0,eventFeed=null,eventHealthy=false,eventRetryAt=0,eventPollAt=0;
+let logLoad=null;
 let pollTimer=null, logCh=null, playerId=null, playerData=null, pendingSeek=null, pairTimer=null;
 let channelPollBusy=false,channelReceivedAt=0,channelPollFailed=false,channelLoaded=false,playerRequest=null,playerGeneration=0,playerMediaError=false,playerFetchFailed=false;
 let libraryAccounts=[], libraryAccount=null, librarySelected=null, libraryRequest=0, libraryLoaded=false,libraryController=null;
@@ -1574,16 +1576,19 @@ function closeCh(){$('chOv').classList.remove('open')}
 async function saveCh(){const id=$('chId').value;try{await api(`/api/channels/${id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({quality:$('chQ').value||null,format:$('chF').value||null,max_streams:+$('chKeep').value||0,max_duration:+$('chDur').value||0,notes:$('chNotes').value.trim()||null})});toast('Saved');closeCh();fetchChannels()}catch(e){toast(e.message,true)}}
 
 /* logs */
-function openLog(id){logCh=id;const c=channels[id];$('logTitle').textContent='LOG · '+((c?.display_name||id).toUpperCase());$('logDrawer').classList.add('open');refreshLog()}
-function closeLog(){$('logDrawer').classList.remove('open');logCh=null}
+function openLog(id){closeLog();logCh=id;const c=channels[id];$('logTitle').textContent='LOG · '+((c?.display_name||id).toUpperCase());$('logDrawer').classList.add('open');refreshLog()}
+function closeLog(){logLoad?.abort();logLoad=null;$('logDrawer').classList.remove('open');$('logBody').textContent='';logCh=null}
 async function refreshLog(){
-  if(!logCh)return;const c=channels[logCh];const rid=c?.rec_id||c?.last_rec_id;
-  const b=$('logBody');
-  if(!rid){b.innerHTML='<span style="color:var(--mut)">No recording session for this channel.</span>';return}
-  try{const d=await api(`/api/recordings/${rid}/log`);const l=d.log||[];
-    b.innerHTML=l.length?l.map(x=>`<div class="${x.toLowerCase().includes('error')?'err':''}">${esc(x)}</div>`).join(''):'<span style="color:var(--mut)">Waiting for output…</span>';
+  if(!logCh)return;const id=logCh,ch=channels[id],rid=ch?.rec_id||ch?.last_rec_id;
+  const b=$('logBody'),generation=authGeneration;
+  if(!rid){logLoad?.abort();logLoad=null;b.textContent='No recording session for this channel.';return}
+  if(logLoad?.streamrecKey===rid)return;logLoad?.abort();const controller=new AbortController();controller.streamrecKey=rid;logLoad=controller;
+  const timer=setTimeout(()=>controller.abort(),10000);
+  try{const d=await api('/api/recordings/'+encodeURIComponent(rid)+'/log',{signal:controller.signal});
+    const now=channels[id];if(logLoad!==controller||logCh!==id||generation!==authGeneration||(now?.rec_id||now?.last_rec_id)!==rid)return;
+    const l=d.log||[];b.innerHTML=l.length?l.map(x=>`<div class="${x.toLowerCase().includes('error')?'err':''}">${esc(x)}</div>`).join(''):'<span style="color:var(--mut)">Waiting for output…</span>';
     b.scrollTop=b.scrollHeight;
-  }catch{}
+  }catch{}finally{clearTimeout(timer);if(logLoad===controller)logLoad=null}
 }
 
 /* Account-first recordings library */
@@ -1684,7 +1689,7 @@ async function openCreatorComparison(){
     finally{clearTimeout(timeout);if(compareRequest===controller)compareRequest=null}
   }
   const accounts=source.filter(a=>a.live_recordings>0);
-  $('compareRows').innerHTML=accounts.length?'<table style="width:100%;text-align:left;border-collapse:collapse;font-size:12px"><thead><tr><th>Creator</th><th>Files</th><th>Capture time</th><th>Observed peak</th><th>Sampled files</th><th>Identified broadcasts</th></tr></thead><tbody>'+accounts.sort((a,b)=>(b.live_peak_viewers??-1)-(a.live_peak_viewers??-1)).map(a=>`<tr><td style="padding:10px 6px;border-bottom:1px solid var(--line)">${esc(a.name)}<br><small>${esc(a.platform)}</small></td><td>${a.live_recordings}</td><td>${a.unknown_live_durations?'≥ ':''}${libraryTime(a.known_live_seconds||0)}</td><td>${fmtViews(a.live_peak_viewers)}</td><td>${a.sampled_live_recordings||0}/${a.live_recordings}<br><small>${a.live_viewer_samples||0} samples</small></td><td>${a.identified_broadcasts||0}<br><small>${a.unidentified_live_recordings??a.live_recordings} unidentified files</small></td></tr>`).join('')+'</tbody></table>':'No finished live recordings to compare.';
+  $('compareRows').innerHTML=accounts.length?'<table style="width:100%;text-align:left;border-collapse:collapse;font-size:12px"><thead><tr><th>Creator</th><th>Files</th><th>Capture time</th><th>Observed peak</th><th>Sampled files</th><th>Identified broadcasts</th><th>Completed / started</th><th>Observed weekly peaks</th></tr></thead><tbody>'+accounts.sort((a,b)=>(b.live_peak_viewers??-1)-(a.live_peak_viewers??-1)).map(a=>`<tr><td style="padding:10px 6px;border-bottom:1px solid var(--line)">${esc(a.name)}<br><small>${esc(a.platform)}</small></td><td>${a.live_recordings}</td><td>${a.unknown_live_durations?'≥ ':''}${libraryTime(a.known_live_seconds||0)}</td><td>${fmtViews(a.live_peak_viewers)}</td><td>${a.sampled_live_recordings||0}/${a.live_recordings}<br><small>${a.live_viewer_samples||0} samples</small></td><td>${a.identified_broadcasts||0}<br><small>${a.unidentified_live_recordings??a.live_recordings} unidentified files</small></td><td>${a.capture_outcomes?fmtViews(a.capture_outcomes.completed_with_media)+' / '+fmtViews(a.capture_outcomes.terminal_started):'—'}<br><small>${a.capture_outcomes?fmtViews(a.capture_outcomes.unclassified_pre_start)+' pre-start or unknown, excluded':''}</small></td><td>${fmtViews(a.capture_outcomes?.previous_peak)} → ${fmtViews(a.capture_outcomes?.recent_peak)}<br><small>${fmtViews(a.capture_outcomes?.previous_sampled_files)} → ${fmtViews(a.capture_outcomes?.recent_sampled_files)} sampled files</small></td></tr>`).join('')+'</tbody></table>':'No finished live recordings to compare.';
   $('compareOv').classList.add('open');
 }
 function labelOptions(id,field){
@@ -2089,6 +2094,8 @@ function renderViewerData(){
   const coverage=refused||adaptive?`${samples.length} measured observations`:elapsed>=interval?`${samples.length} of ~${expected} target observations`:`${samples.length} observations`;
   const observedRange=samples.length?' · First '+fmtClock(samples[0].seconds)+' / last '+fmtClock(samples.at(-1).seconds)+' of '+fmtClock(elapsed):elapsed?' · Full timeline '+fmtClock(elapsed):'';
   $('viewerCoverage').textContent=coverage+observedRange+(attempts!=null?` · ${misses||0} unavailable of ${attempts} completed checks`:' · historical attempt data unavailable')+(adaptive?' · Adaptive sampling; event gauge not validated as concurrent viewers.':elapsed>=interval&&samples.length/expected<.5?' · Sparse data — peak and average may not represent this recording.':'');
+  const spacing=d.sample_spacing;
+  if(spacing&&Number.isSafeInteger(spacing.spacing_gaps)&&spacing.spacing_gaps>0)$('viewerCoverage').textContent+=' · '+spacing.spacing_gaps+' gaps over 1.5× the target interval. Longest observed spacing: '+fmtClock(spacing.longest_spacing_seconds)+'.';
   $('jumpPeak').disabled=!(d.playable&&!playerMediaError&&summary.peak_seconds!=null&&(!Number.isFinite(d.media_duration_seconds)||summary.peak_seconds<=d.media_duration_seconds));
   if(!samples.length){
     $('viewerChartBox').className='viewer-empty';
@@ -2102,7 +2109,7 @@ function renderViewerData(){
   let grid='';for(const n of new Set([0,Math.round(max/2),max])){const py=y(n);grid+=`<line x1="${left}" x2="${width-right}" y1="${py}" y2="${py}" stroke="var(--line2)"/><text x="${left-8}" y="${py+4}" text-anchor="end" font-size="11" fill="var(--dim)">${fmtViews(n)}</text>`}
   for(const fraction of (width<450?[0,.5,1]:[0,.25,.5,.75,1]))grid+=`<text x="${x(end*fraction)}" y="${height-9}" text-anchor="${fraction===0?'start':fraction===1?'end':'middle'}" font-size="11" fill="var(--dim)">${fmtClock(end*fraction)}</text>`;
   // Preserve gaps and all actual peaks; decimate only densely plotted points.
-  let paths=[],part=[],prev=null;const stride=Math.max(1,Math.ceil(samples.length/1800));samples.forEach((p,i)=>{if(prev&&p.seconds-prev.seconds>interval*1.5){if(part.length)paths.push(part);part=[]}if(i%stride===0||i===samples.length-1||p.viewers===summary.peak_viewers||part.length===0)part.push(p);prev=p});if(part.length)paths.push(part);
+  let paths=[],part=[],prev=null;const stride=Math.max(1,Math.ceil(samples.length/1800));samples.forEach((p,i)=>{if(prev&&(p.seconds<prev.seconds||p.room_id!==prev.room_id||p.seconds-prev.seconds>interval*1.5)){if(part.length)paths.push(part);part=[]}if(i%stride===0||i===samples.length-1||p.viewers===summary.peak_viewers||part.length===0)part.push(p);prev=p});if(part.length)paths.push(part);
   let lines=paths.map(points=>points.length===1?`<circle cx="${x(points[0].seconds)}" cy="${y(points[0].viewers)}" r="3" fill="var(--blue)"/>`:`<polyline points="${points.map(p=>`${x(p.seconds).toFixed(1)},${y(p.viewers).toFixed(1)}`).join(' ')}" fill="none" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`).join('');
   const peaks=(summary.top_moments||[]);lines+=peaks.map((p,i)=>`<circle cx="${x(p.seconds)}" cy="${y(p.viewers)}" r="${i===0?5:3}" fill="${i===0?'var(--ok)':'var(--blue)'}" stroke="var(--panel)" stroke-width="2"/>`).join('');
   $('viewerChartBox').className='';$('viewerChartBox').innerHTML=`<svg id="viewerChart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Concurrent viewers over recording time">${grid}${lines}<line id="chartCursor" x1="${left}" x2="${left}" y1="${top}" y2="${top+plotH}" stroke="var(--text)" stroke-dasharray="3 3" opacity=".75"/></svg>`;
@@ -2730,11 +2737,13 @@ async function importCfg(inp){const f=inp.files[0];if(!f)return;try{const d=JSON
 
 /* account */
 async function loadAcc(){
-  try{const d=await api('/api/account');acc.exists=!!d.exists;
+  const generation=authGeneration;
+  try{const d=await api('/api/account');if(generation!==authGeneration)return;acc.exists=!!d.exists;
     if(d.exists){acc.username=d.username;acc.avatar=d.avatar;acc.created_at=d.created_at;
-      try{await api('/api/channels');acc.authed=true}catch{acc.authed=false}}
+      try{await api('/api/channels');if(generation!==authGeneration)return;acc.authed=true}catch{if(generation!==authGeneration)return;acc.authed=false}}
   }catch{}
-  renderAcc();
+  if(generation!==authGeneration)return;
+  renderAcc();syncDashboardEvents();
   if(acc.exists&&!acc.authed){renderChannels();openAcc()}else if(acc.authed)fetchMaintenance()
   if(!acc.exists&&(hardened||!localStorage.streamrecGuestSkip))openAcc();
 }
@@ -2753,7 +2762,7 @@ function openAcc(){
 }
 function clearPasswordFields(){for(const id of ['pcCur','pcNew','pcNew2','alPass','acPass','acPass2'])$(id).value=''}
 function closeAcc(){if(hardened&&!acc.authed)return;clearPasswordFields();$('accOv').classList.remove('open');localStorage.streamrecGuestSkip='1'}
-function clearAccountViews(){channelScope='all';$('q').value='';authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;resetBackupAttention();closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;$('backupSaved').textContent='';$('backupHeadline').textContent='Sign in to view backups';$('backupReview').hidden=true;$('backupCleanupPlan').textContent='';backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
+function clearAccountViews(){closeLog();stopDashboardEvents();eventRetryAt=0;eventPollAt=0;channelScope='all';$('q').value='';authGeneration++;playbackWrites.clear();platformStatusRequest++;$('platformRefresh').disabled=false;$('platformAccounts').textContent='Sign in to check platform sessions.';$('platformCheckNotice').textContent='';resetSettings();libraryRequest++;libraryController?.abort();libraryController=null;libraryPagingMode=null;rootPagingMode=null;serverRootPage=null;operationsData=null;operationsFailed=false;resetMaintenance();resetCaptureReview();resetCapturePublication();resetStorageReview();renderOperations();closeTranscriptSearch();$('backupAlerts').checked=false;backupAlertSeen=null;resetBackupAttention();closeLabels();closeCreatorComparison();resetThumbnails();invalidateBackupLoad();backupData=null;backupStale=true;backupPage=0;$('backupSaved').textContent='';$('backupHeadline').textContent='Sign in to view backups';$('backupReview').hidden=true;$('backupCleanupPlan').textContent='';backupFilterKey='';$('backupPages').hidden=true;$('backupPageInfo').textContent='';$('backupRows').textContent='';$('backupCounts').textContent='';backupDraft='';backupRemotes=[];backupMirrorDraft=[];resetBackupCatalog();backupCatalogMutation=null;backupCatalogSettingsSaving=false;$('backupCatalogScope').value='root';$('backupCatalog').open=false;backupSelected.clear();$('backupJob').hidden=true;$('backupHistoryRows').textContent='';$('backupHistory').open=false;$('folderShowHidden').checked=false;backupFolderPath=null;closeBackupFolder();renderBackupDestination();renderBackupRows();$('backupNotice').textContent='Sign in to view backup status.';closePair();closePlayer(false);channels={};channelLoaded=false;channelPollFailed=false;recs=[];libraryAccounts=[];libraryAccount=null;librarySelected=null;libraryLoaded=false;libraryDetailLoaded=false;libraryError=null;resetLibraryFilters();$('rq').value='';$('recSort').value='recent';renderChannels();renderRecordings()}
 async function createAcc(){try{await api('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('acUser').value.trim(),password:$('acPass').value,confirm_password:$('acPass2').value})});toast('Account created');await loadAcc();closeAcc()}catch(e){toast(e.message,true)}}
 async function loginAcc(){try{await api('/api/account/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('alUser').value.trim(),password:$('alPass').value})});toast('Logged in');await loadAcc();closeAcc();fetchChannels();if($('view-recordings').classList.contains('active'))fetchRecordings()}catch(e){toast(e.message,true)}}
 async function saveAcc(){const cur=$('pcCur').value,nw=$('pcNew').value,confirm=$('pcNew2').value,b=$('pcSave');if(!cur)return toast('Enter current password',true);if(nw.length<(hardened?12:4))return toast(`Password must be at least ${hardened?12:4} characters`,true);if(nw!==confirm)return toast('New passwords do not match',true);if(b.disabled)return;b.disabled=true;try{await api('/api/account',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:cur,new_password:nw,confirm_new_password:confirm})});clearPasswordFields();acc.authed=false;clearAccountViews();renderAcc();await loadAcc();openAcc();$('alUser').value=acc.username||'';toast('Password changed — sign in again')}catch(e){toast(e.message,true)}finally{b.disabled=false}}
@@ -2784,10 +2793,27 @@ async function pollBackupAlerts(){
     backupAlertSeen=keys;
   }catch{}finally{backupAlertPolling=false}
 }
+/* Events contain only invalidations. HTTP reads still enforce auth and supply
+   the data. Keep a slower reconciliation poll for in-memory fields which
+   do not publish a durable revision, and the original poll on older servers. */
+function stopDashboardEvents(){const feed=eventFeed;eventFeed=null;eventHealthy=false;if(feed)feed.close()}
+function syncDashboardEvents(){
+  if(!acc.authed||document.hidden||dashboardEventsVersion!==1||typeof EventSource!=='function'){stopDashboardEvents();return}
+  if(eventFeed||Date.now()<eventRetryAt)return;
+  const generation=authGeneration;let feed;
+  try{feed=new EventSource('/api/operations/events')}catch{eventRetryAt=Date.now()+30000;return}
+  eventFeed=feed;
+  const valid=()=>eventFeed===feed&&generation===authGeneration&&acc.authed&&!document.hidden;
+  feed.addEventListener('invalidate',()=>{if(valid()){eventHealthy=true;eventPollAt=Date.now();fetchChannels()}});
+  feed.addEventListener('session-end',()=>{if(valid())sessionExpired()});
+  feed.onerror=()=>{if(eventFeed!==feed)return;stopDashboardEvents();eventRetryAt=Date.now()+30000};
+}
+document.addEventListener('visibilitychange',()=>{syncDashboardEvents();if(!document.hidden&&acc.authed)fetchChannels()});
 /* polling — pauses when tab hidden to stay light on resources */
 function startPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(()=>{
   if(document.hidden)return;
-  fetchSlots();if(acc.exists&&!acc.authed)return;fetchChannels();pollBackupAlerts();pollBackupAttention();
+  syncDashboardEvents();fetchSlots();if(acc.exists&&!acc.authed)return;
+  if(!eventHealthy||Date.now()-eventPollAt>=15000||Object.values(channels).some(ch=>ch.rec_id)){eventPollAt=Date.now();fetchChannels()}else renderChannels();pollBackupAlerts();pollBackupAttention();
   if(logCh&&$('logDrawer').classList.contains('open'))refreshLog();
   if($('view-recordings').classList.contains('active'))fetchRecordings(true);
   if(playerId&&!$('transcriptPanel').hidden)updateTranscriptControls();
@@ -2796,7 +2822,7 @@ function startPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval
 },5000)}
 
 /* init */
-(async()=>{try{const v=await api('/api/version');hardened=!!v.hardened;$('egressNotice').hidden=v.egress_policy!=='public-web'}catch{}$('guestBtn').hidden=hardened;await Promise.allSettled([fetchChannels(),loadAcc(),fetchSlots()]);startPoll();pollBackupAttention()})();
+(async()=>{try{const v=await api('/api/version');hardened=!!v.hardened;dashboardEventsVersion=v.dashboard_events_version||0;$('egressNotice').hidden=v.egress_policy!=='public-web'}catch{}$('guestBtn').hidden=hardened;await Promise.allSettled([fetchChannels(),loadAcc(),fetchSlots()]);startPoll();pollBackupAttention()})();
 </script>
 </body>
 </html>

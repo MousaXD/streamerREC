@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 MAX_SIGNER_EVENTS = 250_000
+MAX_METADATA_SCHEMA = 1
 _UNSPECIFIED_REVISION = object()
 
 
@@ -25,6 +26,10 @@ class SnapshotConflict(ValueError):
 
 class OwnerConflict(RuntimeError):
     """The application owner lock is no longer valid."""
+
+
+class PlaybackDeltaUnavailable(ValueError):
+    """A playback row is not yet in the durable recording catalog."""
 
 
 # Cache only exact, immutable SQLite recording payloads, never a mutable
@@ -91,6 +96,9 @@ def _require_safe_schema(db):
     # a complete authentication of a locally writable database.
     if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view') LIMIT 1").fetchone():
         raise SnapshotConflict('Unauthorized metadata schema object')
+    version = db.execute('PRAGMA user_version').fetchone()[0]
+    if not 0 <= version <= MAX_METADATA_SCHEMA:
+        raise SnapshotConflict('Unsupported metadata schema version; use the corresponding binary or verified snapshot')
 
 
 @contextmanager
@@ -265,6 +273,10 @@ def _save_snapshot(db, data, *, reuse_revision=None):
             ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload
             WHERE entities.payload != excluded.payload''',
                        ((kind, str(key), _encode(value)) for key,value in entities.items()))
+    return _advance_revision(db, reuse_revision=reuse_revision if db.total_changes == before_changes else None)
+
+
+def _advance_revision(db, *, reuse_revision=None):
     # This legacy REAL timestamp is also the compatibility-export snapshot
     # identity. Clock rollback or two saves within the same representable
     # tick must not let an old export accept a different committed snapshot.
@@ -274,9 +286,9 @@ def _save_snapshot(db, data, *, reuse_revision=None):
         prior = previous[0]
         if type(prior) not in (int, float) or not math.isfinite(prior):
             raise ValueError('Invalid persisted snapshot revision')
-        # Only an explicitly identified, already exported revision can be
-        # reused, and only after a complete comparison under the writer lock.
-        if reuse_revision == prior and db.total_changes == before_changes:
+        # The snapshot caller only supplies a reuse candidate after a full
+        # comparison found no changes under the writer lock.
+        if reuse_revision == prior:
             return prior
         if saved <= prior:
             saved = math.nextafter(prior, math.inf)
@@ -358,6 +370,22 @@ def _require_recording_preimage(db, rid, fields, field_names, path_key=None):
         _require_exclusive_path(db,rid,path_key(rec['filepath']),path_key)
 
 
+def _verify_committed_checkpoint(db, checkpoint):
+    # Keep the existing, full protection scan: a same-revision local edit
+    # does not get to erase receipts or revoke evidence unnoticed.
+    old = {'settings': {}, 'recordings': {}}
+    marker = db.execute("SELECT payload FROM entities WHERE kind='settings' AND id=?",
+                        (REMOVAL_CHECKPOINT_KEY,)).fetchone()
+    if marker is not None:
+        old['settings'][REMOVAL_CHECKPOINT_KEY] = _strict_snapshot_json(marker[0])
+    placeholders = ','.join('?' for _ in _PROTECTED_BACKUP_FIELDS)
+    predicate = "EXISTS (SELECT 1 FROM json_each(entities.payload) WHERE key IN (" + placeholders + "))"
+    for rid, payload in db.execute("SELECT id,payload FROM entities WHERE kind='recordings' AND (" + predicate + ")",
+                                   _PROTECTED_BACKUP_FIELDS):
+        old['recordings'][rid] = _strict_snapshot_json(payload)
+    checkpoint.verify(old)
+
+
 def save(state_file, data, *, signer_append=None, reuse_revision=None,
          expected_revision=_UNSPECIFIED_REVISION, owner=None, checkpoint=None,
          backup_policy=None, new_record=None, recording_precondition=None):
@@ -385,16 +413,7 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
             # the same writer transaction, before appending any new intent.
             # SQLite-only edits that did not advance the revision cannot
             # silently erase committed revocations.
-            old={'settings':{},'recordings':{}}
-            marker=db.execute("SELECT payload FROM entities WHERE kind='settings' AND id=?",
-                              (REMOVAL_CHECKPOINT_KEY,)).fetchone()
-            if marker is not None:
-                old['settings'][REMOVAL_CHECKPOINT_KEY]=_strict_snapshot_json(marker[0])
-            placeholders=','.join('?' for _ in _PROTECTED_BACKUP_FIELDS)
-            predicate="EXISTS (SELECT 1 FROM json_each(entities.payload) WHERE key IN ("+placeholders+"))"
-            for rid,payload in db.execute("SELECT id,payload FROM entities WHERE kind='recordings' AND ("+predicate+")",_PROTECTED_BACKUP_FIELDS):
-                old['recordings'][rid]=_strict_snapshot_json(payload)
-            checkpoint.verify(old)
+            _verify_committed_checkpoint(db, checkpoint)
             checkpoint.advance(data)
         saved = _save_snapshot(db, data, reuse_revision=reuse_revision if signer_append is None else None)
         if signer_append is not None:
@@ -406,6 +425,55 @@ def save(state_file, data, *, signer_append=None, reuse_revision=None,
         db.execute("""DELETE FROM signer_event_journals WHERE NOT EXISTS
             (SELECT 1 FROM entities e WHERE e.kind='recordings' AND e.id=signer_event_journals.recording_id)""")
     return saved
+
+
+_PLAYBACK_FIELDS = frozenset(('playback_position', 'last_played_at', 'playback_revision'))
+
+
+def save_playback_positions(state_file, changes, *, expected_revision, owner, checkpoint):
+    """Commit up to 16 playback-only changes without serializing the library.
+
+    Each change is (recording ID, exact prior playback subset, new subset).
+    Playback fields are not part of the removal projection. Keep the existing
+    committed protection check and full export; never infer deletion authority
+    from this operation. The caller still publishes JSON and checks identity.
+    """
+    if not callable(owner) or checkpoint is None:
+        raise ValueError('Playback delta requires the authoritative owner and protection checkpoint')
+    if type(expected_revision) not in (int, float) or not -math.inf < expected_revision < math.inf:
+        raise PlaybackDeltaUnavailable('Initial metadata snapshot is not committed')
+    if not 1 <= len(changes) <= 16:
+        raise ValueError('Invalid playback delta size')
+    with connect(state_file, owner=owner) as db:
+        db.execute('BEGIN IMMEDIATE')
+        _require_safe_schema(db)
+        if db.execute('SELECT saved FROM revisions WHERE id=1').fetchone() != (expected_revision,):
+            raise SnapshotConflict('Playback metadata revision changed before save')
+        _verify_committed_checkpoint(db, checkpoint)
+        for rid, before, after in changes:
+            if not isinstance(rid, str) or not rid or not isinstance(before, dict) or not isinstance(after, dict):
+                raise ValueError('Invalid playback delta shape')
+            prior_revision = before.get('playback_revision', 0)
+            revision = after.get('playback_revision')
+            seconds, played_at = after.get('playback_position'), after.get('last_played_at')
+            if (not before.keys() <= _PLAYBACK_FIELDS or after.keys() != _PLAYBACK_FIELDS
+                    or type(prior_revision) is not int or type(revision) is not int
+                    or not 0 <= prior_revision < revision < 2**53
+                    or type(seconds) not in (int, float) or not 0 <= seconds <= 100 * 365 * 86400
+                    or type(played_at) not in (int, float) or not 0 <= played_at <= 1e12):
+                raise ValueError('Invalid playback delta values')
+            row = db.execute("SELECT payload FROM entities WHERE kind='recordings' AND id=?", (rid,)).fetchone()
+            if row is None:
+                raise PlaybackDeltaUnavailable('Playback recording not yet committed')
+            rec = _strict_snapshot_json(row[0])
+            if not isinstance(rec, dict) or rec.get('status') not in ('completed', 'archived', 'error'):
+                raise PlaybackDeltaUnavailable('Playback recording completion not yet committed')
+            if _exact_json({key: rec[key] for key in _PLAYBACK_FIELDS if key in rec}) != _exact_json(before):
+                raise SnapshotConflict('Playback recording preimage changed before save')
+            rec.update(after)
+            db.execute("UPDATE entities SET payload=? WHERE kind='recordings' AND id=?", (_encode(rec), rid))
+        checkpoint.check()
+        return _advance_revision(db)
 
 
 @contextmanager
@@ -591,21 +659,26 @@ def _read_legacy(path):
 
 def load(state_file, *, with_revision=False, owner=None, verify=None):
     path = Path(state_file)
+    database = path.with_suffix('.sqlite3')
+    removal_journal = path.with_suffix('.sqlite3.removals')
     legacy = None
     def result(data,revision=None):
         if verify is not None:
             verify(data)
         return (data,revision) if with_revision else data
     def verify_legacy(data):
+        # A checkpoint-bearing export is not a complete SQLite backup:
+        # job and signer journals may have no equivalent JSON rows.
+        if REMOVAL_CHECKPOINT_KEY in data['settings']:
+            raise SnapshotConflict('Authoritative database missing; checkpoint-bearing export requires review')
         if verify is not None:
-            # A checkpoint-bearing export is not a complete SQLite backup:
-            # job and signer journals may have no equivalent JSON rows.
-            if REMOVAL_CHECKPOINT_KEY in data['settings']:
-                raise SnapshotConflict('Authoritative database missing; checkpoint-bearing export requires review')
             verify(data)
-    if not path.with_suffix('.sqlite3').exists():
-        if path.with_suffix('.sqlite3').is_symlink():
+    if not database.exists():
+        if database.is_symlink():
             raise OSError('Unsafe database path')
+        if os.path.lexists(removal_journal) or any(os.path.lexists(str(database) + suffix)
+                                                  for suffix in ('-journal', '-wal', '-shm')):
+            raise SnapshotConflict('Authoritative database missing; preserve existing checkpoint or SQLite sidecars for review')
         if not path.exists() and not path.is_symlink(): return result(None)
         # Validate before creating a database for an invalid legacy index.
         legacy = _read_legacy(path)
@@ -621,6 +694,14 @@ def load(state_file, *, with_revision=False, owner=None, verify=None):
             for kind,key,payload in db.execute('SELECT kind,id,payload FROM entities'):
                 data[kind][key] = _strict_snapshot_json(payload)
             return result(data,revision[0])
+        # A genuinely new database or pre-index job journal may have no
+        # revision. Never treat unexplained committed entity or event rows
+        # without a revision as empty, or overwrite them from the export.
+        for table in ('entities', 'signer_event_journals', 'signer_events'):
+            if db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() is not None:
+                raise SnapshotConflict('Metadata rows have no committed revision; preserve the complete state set')
+        if os.path.lexists(removal_journal):
+            raise SnapshotConflict('Removal history exists without a committed revision; preserve it for review')
         # A job journal may exist before the first state save. Apply the same
         # validation and defaults as migration into a brand new database.
         if legacy is None:
@@ -722,6 +803,29 @@ def removal_projection(data, *, version=2):
     return digest.digest()
 
 
+class _DigestSequence:
+    """Compact fixed-width digests without discarding historical anchors."""
+
+    def __init__(self):
+        self._packed = bytearray()
+
+    def __len__(self):
+        return len(self._packed) // 32
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        start = index * 32
+        return bytes(self._packed[start:start + 32])
+
+    def append(self, digest):
+        if type(digest) is not bytes or len(digest) != 32:
+            raise ValueError('Invalid removal checkpoint digest width')
+        self._packed.extend(digest)
+
+
 class RemovalCheckpoint:
     """Local crash/rollback tripwire, never an independent deletion grant.
 
@@ -734,8 +838,8 @@ class RemovalCheckpoint:
         parent=self.path.parent.stat()
         self.parent=(parent.st_dev,parent.st_ino)
         self.stamp=None
-        self.chain=[]
-        self.projections=[]
+        self.chain=_DigestSequence()
+        self.projections=_DigestSequence()
         self.projection=None
         self._journal_hash=hashlib.sha256()
         self.failed=False
@@ -776,6 +880,18 @@ class RemovalCheckpoint:
                 raise SnapshotConflict('Removal checkpoint changed during read')
             self.stamp=before
             self.check()
+
+    def capacity(self):
+        """A checked, aggregate diagnostic; never an authorization to prune."""
+        self.check()
+        used = len(self.chain)
+        limit = MAX_REMOVAL_CHECKPOINTS
+        remaining = max(0, limit - used)
+        level = ('exhausted' if not remaining else 'critical' if used * 10 >= limit * 9
+                 else 'warning' if used * 4 >= limit * 3 else 'ok')
+        return {'checkpoint_entries': used, 'checkpoint_limit': limit,
+                'checkpoint_remaining': remaining, 'checkpoint_bytes': self.stamp[2] if self.stamp else 0,
+                'checkpoint_capacity': level}
 
     @staticmethod
     def _identity(st):
@@ -881,7 +997,7 @@ class RemovalCheckpoint:
                 self.check()
                 return False
             if len(self.chain)>=MAX_REMOVAL_CHECKPOINTS:
-                raise SnapshotConflict('Removal checkpoint capacity exhausted')
+                raise SnapshotConflict('Removal checkpoint capacity exhausted; retain SQLite, rollback JSON and full removal journal for offline review')
             previous=self.chain[-1] if self.chain else bytes(32)
             entry=_REMOVAL_RECORD.pack(len(self.chain)+1,previous,projected)
             creating=not self.chain
@@ -1020,3 +1136,35 @@ def jobs(state_file, limit=100):
                          ORDER BY updated DESC, id DESC LIMIT ?)
             ORDER BY updated DESC, id DESC
         """, (limit,))]
+
+
+def job(state_file, job_id, *, timeout=1):
+    """Read one exact job by primary key without mutating the database."""
+    if not isinstance(job_id, str) or not job_id or len(job_id) > 128:
+        return None
+    path = Path(state_file).with_suffix('.sqlite3').absolute()
+    try:
+        opened = path.lstat()
+    except FileNotFoundError:
+        return None
+    def identity(info):
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (os.name == 'posix' and (info.st_uid != os.getuid() or info.st_mode & 0o077))):
+            raise SnapshotConflict('Unsafe job database identity')
+        return info.st_dev, info.st_ino
+    expected = identity(opened)
+    db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout)
+    try:
+        db.execute('BEGIN')
+        _require_safe_schema(db)
+        row = db.execute('SELECT payload FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if identity(path.lstat()) != expected:
+            raise SnapshotConflict('Job database identity changed')
+        if row is None:
+            return None
+        data = _strict_snapshot_json(row[0])
+        if not isinstance(data, dict) or data.get('id') != job_id:
+            raise SnapshotConflict('Invalid committed job')
+        return data
+    finally:
+        db.close()

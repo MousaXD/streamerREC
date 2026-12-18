@@ -26,7 +26,16 @@ def _regular(path: Path) -> None:
 
 def _read_only(path: Path):
     _regular(path)
-    return sqlite3.connect(path.resolve(strict=True).as_uri() + '?mode=ro', timeout=3)
+    initial = path.lstat()
+    connection = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=3)
+    try:
+        named = path.lstat()
+        if not stat.S_ISREG(named.st_mode) or (initial.st_dev, initial.st_ino) != (named.st_dev, named.st_ino):
+            raise ValueError('Database identity changed at snapshot open')
+        return connection
+    except BaseException:
+        connection.close()
+        raise
 
 
 def _summary(db: sqlite3.Connection) -> dict:
