@@ -9,6 +9,7 @@ import secrets
 import struct
 import time
 
+from state_store import MAX_REMOVAL_CHECKPOINTS
 from scripts import check_encrypted_upload_evidence as evidence
 
 
@@ -18,7 +19,7 @@ def current_tip_message(installation, nonce, anchor):
                          for v in (installation, nonce)))
     evidence.require(isinstance(anchor,dict) and set(anchor)=={'schema','sequence','sha256'}
                      and type(anchor['schema']) is int and anchor['schema']==1
-                     and type(anchor['sequence']) is int and 1<=anchor['sequence']<=65536
+                     and type(anchor['sequence']) is int and 1<=anchor['sequence']<=MAX_REMOVAL_CHECKPOINTS
                      and type(anchor['sha256']) is str and evidence.SHA.fullmatch(anchor['sha256']) is not None)
     return (b'StreamRec independent removal checkpoint current v1\0'
             +bytes.fromhex(installation)+bytes.fromhex(nonce)

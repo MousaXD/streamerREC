@@ -674,7 +674,9 @@ def valid_removal_review(review):
 # Every entry commits the entire removal projection, not the full library.
 _REMOVAL_MAGIC = b'StreamRec local removal checkpoint v1\0'
 _REMOVAL_RECORD = struct.Struct('!Q32s32s')
-MAX_REMOVAL_CHECKPOINTS = 65536
+# Large remount reconciliations can append several intents per recording.
+# Keep the v1 chain intact and bounded at 72 MiB plus its header.
+MAX_REMOVAL_CHECKPOINTS = 1_048_576
 REMOVAL_CHECKPOINT_KEY = "_removal_checkpoint"
 
 
@@ -746,25 +748,32 @@ class RemovalCheckpoint:
             maximum=len(_REMOVAL_MAGIC)+MAX_REMOVAL_CHECKPOINTS*_REMOVAL_RECORD.size
             if not len(_REMOVAL_MAGIC)<before[2]<=maximum:
                 raise SnapshotConflict('Invalid removal checkpoint length')
-            raw=stream.read(maximum+1)
-            if len(raw)!=before[2] or not raw.startswith(_REMOVAL_MAGIC):
+            if stream.read(len(_REMOVAL_MAGIC)) != _REMOVAL_MAGIC:
                 raise SnapshotConflict('Invalid removal checkpoint header')
-            body=raw[len(_REMOVAL_MAGIC):]
-            if len(body)%_REMOVAL_RECORD.size:
+            remaining = before[2] - len(_REMOVAL_MAGIC)
+            if remaining % _REMOVAL_RECORD.size:
                 raise SnapshotConflict('Incomplete removal checkpoint')
-            previous=bytes(32)
-            for offset in range(0,len(body),_REMOVAL_RECORD.size):
-                entry=body[offset:offset+_REMOVAL_RECORD.size]
-                sequence, predecessor, projection=_REMOVAL_RECORD.unpack(entry)
-                if sequence!=len(self.chain)+1 or predecessor!=previous:
-                    raise SnapshotConflict('Invalid removal checkpoint chain')
-                previous=hashlib.sha256(_REMOVAL_MAGIC+entry).digest()
-                self.chain.append(previous)
-                self.projections.append(projection)
-                self.projection=projection
-            if before!=self._identity(os.fstat(stream.fileno())):
+            self._journal_hash.update(_REMOVAL_MAGIC)
+            previous = bytes(32)
+            # Stream aligned blocks so startup never holds two full file copies.
+            while remaining:
+                size = min(remaining, 1024 * _REMOVAL_RECORD.size)
+                block = stream.read(size)
+                if len(block) != size:
+                    raise SnapshotConflict('Incomplete removal checkpoint')
+                self._journal_hash.update(block)
+                remaining -= size
+                for offset in range(0, size, _REMOVAL_RECORD.size):
+                    entry = block[offset:offset + _REMOVAL_RECORD.size]
+                    sequence, predecessor, projection = _REMOVAL_RECORD.unpack(entry)
+                    if sequence != len(self.chain) + 1 or predecessor != previous:
+                        raise SnapshotConflict('Invalid removal checkpoint chain')
+                    previous = hashlib.sha256(_REMOVAL_MAGIC + entry).digest()
+                    self.chain.append(previous)
+                    self.projections.append(projection)
+                    self.projection = projection
+            if stream.read(1) or before != self._identity(os.fstat(stream.fileno())):
                 raise SnapshotConflict('Removal checkpoint changed during read')
-            self._journal_hash.update(raw)
             self.stamp=before
             self.check()
 
@@ -932,6 +941,8 @@ class RemovalCheckpoint:
             return True
         except Exception as exc:
             self.failed=True
+            if isinstance(exc, SnapshotConflict):
+                raise
             raise SnapshotConflict('Removal checkpoint publication failed; manual review required') from exc
 
 

@@ -322,6 +322,29 @@ with application_owner(p):
             self.assertEqual(checkpoint.path.read_bytes(),raw)
             self.assertEqual(state_store.load(self.path),self.snapshot)
 
+    def test_full_legacy_checkpoint_extends_without_losing_anchors(self):
+        import hashlib
+        checkpoint = state_store.RemovalCheckpoint(self.path)
+        checkpoint.advance(self.snapshot)
+        first = checkpoint.tip()
+        previous = bytes.fromhex(first['sha256'])
+        magic = state_store._REMOVAL_MAGIC
+        with checkpoint.path.open('ab') as stream:
+            for sequence in range(2, 65537):
+                entry = state_store._REMOVAL_RECORD.pack(sequence, previous, checkpoint.projection)
+                stream.write(entry)
+                previous = hashlib.sha256(magic + entry).digest()
+        full = state_store.RemovalCheckpoint(self.path)
+        old = full.tip()
+        self.assertEqual(old['sequence'], 65536)
+        data = self.removal_fixture()
+        self.assertTrue(full.advance(data))
+        reopened = state_store.RemovalCheckpoint(self.path)
+        reopened.verify(data)
+        reopened.require_anchor(first)
+        reopened.require_anchor(old)
+        self.assertEqual(reopened.tip()['sequence'], 65537)
+
     def test_checkpoint_refuses_torn_chain_capacity_and_substitution(self):
         checkpoint=state_store.RemovalCheckpoint(self.path)
         checkpoint.advance(self.snapshot)
