@@ -97,7 +97,7 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
              patch.object(main.asyncio,'sleep',side_effect=[None,asyncio.CancelledError]):
             with self.assertRaises(asyncio.CancelledError):
                 await main._backup_monitor()
-            start.assert_called_once_with('sync',['r1'],fresh_only=False)
+            start.assert_called_once_with('sync',['r1'],automatic_sync=True,fresh_only=False)
 
     async def test_mount_warning_clears_only_after_validation_or_configuration_change(self):
         job=self.mounted_sync_job(); current={'device':64,'inode':88}
@@ -164,6 +164,72 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(main.settings,before)
         self.assertTrue(self.media.exists())
 
+    async def test_shutdown_only_marks_active_automatic_sync_for_retry(self):
+        main.settings.update(backup_auto=True)
+        socket = self.root / 'worker.sock'
+        socket.touch()
+        with patch.multiple(main, BACKUP_SOCKET=socket, _backup_task=None, _backup_job=None,
+                            _backup_progress={'running':False}, _capture_shutdown=True):
+            for state in ('running', 'pausing', 'cancelling'):
+                job = self.mounted_sync_job()
+                job.update(automatic_sync=True)
+                main._backup_job = job
+                async def shutdown(*args, **kwargs):
+                    job['state'] = state
+                    raise asyncio.CancelledError
+                with patch.object(main, '_mounted_sync_problem', AsyncMock(return_value=None)), \
+                     patch.object(main, '_backup_one', shutdown), self.assertRaises(asyncio.CancelledError):
+                    await main._run_backup(job)
+                main._backup_job = None
+                main._recover_backup_jobs()
+                self.assertEqual(main._automatic_backup_ready(), state == 'running')
+
+    async def test_restart_replans_automatic_sync_from_live_receipts(self):
+        job = self.mounted_sync_job()
+        old = {**job['destination_identity'], 'mount_id':11, 'marker':'a'*64}
+        new = {**old, 'inode':88, 'mount_id':22}
+        main.settings.update(backup_destination_identity=new, backup_auto=True)
+        job.update(destination_identity=old, state='interrupted', error=main._RESTART_REVIEW, done=1)
+        socket = self.root / 'worker.sock'
+        socket.touch()
+        with patch.multiple(main, BACKUP_SOCKET=socket, _backup_task=None, _backup_job=None,
+                            _backup_progress={'running':False}, _backup_operations=set()), \
+             patch.object(main, 'call_backup', AsyncMock(return_value={'destination':job['destination'], 'identity':new})), \
+             patch.object(main, '_backup_one', AsyncMock()) as transfer:
+            for row in (job, dict(job, automatic_sync=True, state='running'),
+                        dict(job, automatic_sync=True, restart_pending=True)):
+                state_store.write_job(main.STATE_FILE, row)
+                main._backup_job = None
+                main._recover_backup_jobs()
+                self.assertTrue(main._automatic_backup_ready())
+                self.assertEqual(state_store.jobs(main.STATE_FILE)[0]['state'], 'cancelled')
+                with patch.object(main.asyncio, 'sleep', side_effect=[None, asyncio.CancelledError]):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await main._backup_monitor()
+                await main._backup_task
+                self.assertTrue(main._backup_job['automatic_sync'])
+                self.assertEqual(main._backup_job['ids'], ['r1'])
+                self.assertEqual(main._backup_job['destination_identity'], new)
+            self.assertEqual(transfer.await_count, 3)
+
+    async def test_restart_keeps_review_gates_across_repeated_boots(self):
+        job = self.mounted_sync_job()
+        identity = {**job['destination_identity'], 'mount_id':11, 'marker':'a'*64}
+        main.settings.update(backup_destination_identity=identity, backup_auto=True)
+        job.update(destination_identity=identity, automatic_sync=True)
+        with patch.multiple(main, _backup_job=None, _backup_progress={}):
+            for changes in (dict(state='paused'), dict(state='pausing'), dict(state='cancelling'),
+                            dict(automatic_sync=False), dict(action='evict'), dict(action='check'),
+                            dict(destination_identity={**identity, 'marker':'b'*64}),
+                            dict(mirrors=['other']), dict(state='interrupted', error='journal failed')):
+                state_store.write_job(main.STATE_FILE, {**job, **changes})
+                for _ in range(2):
+                    main._backup_job = None
+                    main._recover_backup_jobs()
+                    self.assertIn(main._backup_job['state'], ('paused', 'interrupted'))
+            main.settings['backup_auto'] = False
+            self.assertFalse(main._replan_sync_after_restart(job))
+
     async def test_persistent_mount_automatic_monitor_reconnects_and_reconciles(self):
         job=self.mounted_sync_job()
         old={**job['destination_identity'],'mount_id':11,'marker':'a'*64}
@@ -178,7 +244,7 @@ class BackupApiTests(unittest.IsolatedAsyncioTestCase):
              patch.object(main.asyncio,'sleep',side_effect=[None,asyncio.CancelledError]):
             with self.assertRaises(asyncio.CancelledError):
                 await main._backup_monitor()
-            start.assert_called_once_with('sync',['r1'],fresh_only=False)
+            start.assert_called_once_with('sync',['r1'],automatic_sync=True,fresh_only=False)
         self.assertEqual(main.settings['backup_destination_identity'],new)
 
     async def test_save_destination_enrolls_once_and_preserves_marker_on_subsequent_saves(self):

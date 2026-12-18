@@ -419,7 +419,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(main,'_backup_record_status',wraps=main._backup_record_status) as status:
                     await tick()
                     self.assertEqual([call.args[0]['id'] for call in status.call_args_list],['finished','disconnected'])
-                start.assert_called_once_with('sync',['finished','disconnected'],fresh_only=True)
+                start.assert_called_once_with('sync',['finished','disconnected'],automatic_sync=True,fresh_only=True)
                 start.reset_mock()
                 state_store.write_job(path,{'id':'paused','state':'paused'})
                 await tick()
@@ -431,7 +431,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 settings['backup_auto']=True
                 main._backup_progress['last_periodic_finished']=now-3600
                 await tick()
-                start.assert_called_once_with('sync',['finished','disconnected','failed','backed'],fresh_only=False)
+                start.assert_called_once_with('sync',['finished','disconnected','failed','backed'],automatic_sync=True,fresh_only=False)
 
     async def test_quick_upload_does_not_postpone_periodic_retries(self):
         with tempfile.TemporaryDirectory() as d:
@@ -440,7 +440,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             before=__import__('time').time()-60
             progress={'last_finished':before}
             with patch.object(main,'STATE_FILE',path),patch.object(main,'BACKUP_SOCKET',socket),patch.object(main,'_backup_job',None),patch.object(main,'_backup_task',None),patch.object(main,'_backup_progress',progress),patch.object(main,'_backup_busy',set()),patch.object(main,'settings',{'backup_destination':'gdrive:fixture'}),patch.object(main,'recordings',{'r':rec}),patch.object(main,'_backup_one',AsyncMock(side_effect=RuntimeError('Remote unavailable'))),patch.object(main,'_save_state'),patch.object(main,'_save_state_sync',return_value=True):
-                main._start_backup('sync',['r'],fresh_only=True)
+                main._start_backup('sync',['r'],automatic_sync=True,fresh_only=True)
                 await main._backup_task
                 self.assertEqual(progress['last_periodic_finished'],before)
                 self.assertGreater(progress['last_finished'],before)

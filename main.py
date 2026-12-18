@@ -5117,12 +5117,44 @@ def _journal_backup():
         _write_backup_job(_backup_job)
 
 
+_RESTART_REVIEW = "Application restarted; review and resume remaining files"
+
+
+def _replan_sync_after_restart(job):
+    if (job.get("action") != "sync" or not settings.get("backup_auto")
+            or not job.get("destination") or job["destination"] != settings.get("backup_destination")
+            or job.get("mirrors", []) != _mirror_targets()):
+        return False
+    old = job.get("destination_identity")
+    current = settings.get("backup_destination_identity")
+    enrolled = same_persistent_mount(old, current)
+    if old != current and not enrolled:
+        return False
+    # Older journals didn't distinguish periodic from manual sync. Limit
+    # migration to restart records for the same explicitly enrolled vault.
+    if "automatic_sync" not in job:
+        return enrolled and job.get("state") == "interrupted" and job.get("error") == _RESTART_REVIEW
+    return job["automatic_sync"] is True and (
+        job.get("state") == "running" or
+        (job.get("state") == "interrupted" and job.get("restart_pending") is True)
+    )
+
+
 def _recover_backup_jobs():
     global _backup_job
     for job in state_store.jobs(STATE_FILE):
+        if _replan_sync_after_restart(job):
+            # Never replay stale IDs or proofs. The monitor checks the live
+            # destination and rebuilds the queue from current receipt state.
+            job.update(state="cancelled", current=None, current_file=None, finished_at=time.time(),
+                       error="Restarted. Automatic sync will recheck eligible recordings.")
+            _write_backup_job(job)
+            _backup_progress["last_periodic_finished"] = None
+            continue
         if job.get("state") in ("running", "pausing", "cancelling"):
             job["state"] = "interrupted"
-            job["error"] = "Application restarted; review and resume remaining files"
+            job.setdefault("automatic_sync", False)
+            job["error"] = _RESTART_REVIEW
             _write_backup_job(job)
         if _backup_job is None and job.get("state") in ("paused", "interrupted"):
             _backup_job = job
@@ -7445,6 +7477,8 @@ async def _run_backup(job):
             _journal_backup()
         job["state"] = {"pausing":"paused", "cancelling":"cancelled"}.get(job["state"], "completed")
     except asyncio.CancelledError:
+        if job.get("automatic_sync") and job["state"] == "running" and _capture_shutdown:
+            job["restart_pending"] = True
         job["state"] = "interrupted"
         raise
     except Exception:
@@ -7476,6 +7510,7 @@ def _launch_backup(job):
     if job.get("action") == "evict" and (bool(job.get("quick_remove")) != _fast_mounted_backup_enabled() or (job.get("quick_remove") and (job.get("automatic_cleanup") or job.get("legacy_nested_destination") != settings.get("backup_legacy_nested_destination")))):
         raise HTTPException(409, "Removal mode changed or not authorized; select recordings again")
     _backup_job = job
+    job.pop("restart_pending", None)
     job.update(state="running", finished_at=None, error=None)
     try:
         _journal_backup()
@@ -7486,7 +7521,7 @@ def _launch_backup(job):
     _backup_task = asyncio.create_task(_run_backup(job))
 
 
-def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=False, fresh_only=False, quick_remove=False, quick_recover=False, catalog_legacy=False):
+def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=False, automatic_sync=False, fresh_only=False, quick_remove=False, quick_recover=False, catalog_legacy=False):
     _require_new_work_allowed()
     catalog_fields = {}
     if action == "recover":
@@ -7513,7 +7548,7 @@ def _start_backup(action, ids=None, *, verified_only=False, automatic_cleanup=Fa
         _backup_progress.setdefault("last_periodic_finished", _backup_progress.get("last_finished"))
     from copy import deepcopy
     _launch_backup(deepcopy({**catalog_fields, "id":uuid.uuid4().hex, "action":action, "ids":ids, "destination":destination,
-                    "fresh_only":fresh_only,
+                    "fresh_only":fresh_only, "automatic_sync":automatic_sync,
                     "quick_remove":bool(quick_remove), "legacy_nested_destination":settings.get("backup_legacy_nested_destination") if quick_remove else None,
                     "destination_identity":settings.get("backup_destination_identity"), "mirrors":_mirror_targets(), "verified_only":verified_only, "automatic_cleanup":automatic_cleanup,
                     "done":0, "succeeded":0, "failed":{}, "processed_bytes":0,
@@ -7737,7 +7772,7 @@ async def _backup_monitor():
                     # admission may have changed while validation was running.
                     if snapshot != _mounted_backup_snapshot() or not _automatic_backup_ready(ignore_interval=not periodic):
                         continue
-                _start_backup("sync", pending, fresh_only=not periodic)
+                _start_backup("sync", pending, automatic_sync=True, fresh_only=not periodic)
         except (HTTPException,RuntimeError,OSError):
             pass
 
