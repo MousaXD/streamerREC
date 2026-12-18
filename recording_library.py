@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import heapq
-from itertools import chain
+from itertools import chain, islice
 import json
 import math
 import re
@@ -349,8 +349,7 @@ def query_library(rows, *, q='', tag='', collection='', day_start=None, day_end=
             row_collections = _query_labels(record, 'collections')
             tags.update(row_tags)
             collections.update(row_collections)
-            created = _query_number(record.get('created_at'))
-            if day_start is not None and not day_start <= created < day_end:
+            if day_start is not None and not day_start <= _query_number(record.get('created_at')) < day_end:
                 continue
             if tag and tag not in row_tags or collection and collection not in row_collections:
                 continue
@@ -380,9 +379,20 @@ def query_library(rows, *, q='', tag='', collection='', day_start=None, day_end=
     # Consume once: exact totals/facets across all rows, stable tie behavior
     # identical to sorted(), but keep only the needed prefix on early pages.
     # Broadcast ranking needs complete groups. Deep offsets use TimSort rather
-    # than growing a large heap; both paths clamp out-of-range pages as before.
+    # than retaining a large prefix; both paths clamp out-of-range pages as before.
     take = (page + 1) * page_size
-    if sort != 'broadcast' and take <= 2048:
+    if sort == 'recent' and take <= 2048:
+        # Recordings usually arrive oldest first, the worst order for a
+        # smallest-k heap. Sort bounded runs and retain only the prefix.
+        # Earlier matches stay first on ties, even across run boundaries.
+        remaining = matches()
+        matching = []
+        while batch := list(islice(remaining, 4096)):
+            matching.extend(batch)
+            matching.sort(key=rank)
+            del matching[take:]
+    elif sort != 'broadcast' and take <= 2048:
+        # Peak and duration can be expensive to compute. Rank each row once.
         matching = heapq.nsmallest(take, matches(), key=rank)
     else:
         matching = sorted(matches(), key=rank)

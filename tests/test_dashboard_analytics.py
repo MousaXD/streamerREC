@@ -16,7 +16,7 @@ class Analytics(unittest.TestCase):
     def test_streaming_top_k_matches_stable_full_rank_deep_clamp_and_facets(self):
         # Duplicate sort keys as well as IDs: stably preserve underlying order.
         rows=[{"id":str(i%17),"created_at":i%11, "seq":i, "tags":["all" if i%3 else "extra"],
-               "last_played_at": i%7, "duration_seconds": i%5} for i in range(4000)]
+               "last_played_at": i%7, "duration_seconds": i%5} for i in range(10000)]
         for kind,field in (("recent",None),("played","last_played_at"),("duration","duration_seconds")):
             rank=lambda r: ((-(r[field] or -1),) if field=="duration_seconds" else
                             (-r[field],) if field else ()) + (-r["created_at"],r["id"])
